@@ -118,6 +118,8 @@
       <div class="top-actions">
         <button type="button" class="btn-secondary" id="btn-start-relay" disabled>▶ リレー開始</button>
         <button type="button" class="btn-secondary" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
+        <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled>🎞 振り返り再生</button>
+        <button type="button" class="btn-secondary" id="btn-export-html" disabled>📄 HTML書き出し</button>
         <button type="button" class="btn-stop" id="btn-stop" disabled>■ 停止（即キャンセル）</button>
       </div>
     </header>
@@ -127,6 +129,23 @@
       <div class="approval-actions">
         <button type="button" class="btn-approve" id="btn-approve-post">✓ 投稿を許可</button>
         <button type="button" class="btn-mini" id="btn-dismiss-approval">× 却下</button>
+      </div>
+    </div>
+
+    <div class="replay-bar hidden" id="replay-bar" aria-label="振り返り再生コントロール">
+      <div class="replay-bar-main">
+        <span class="replay-tag">🎞 振り返り再生</span>
+        <button type="button" class="btn-mini" id="btn-replay-play-pause">⏸ 一時停止</button>
+        <button type="button" class="btn-mini" id="btn-replay-stop">■ 終了</button>
+        <input type="range" id="replay-seek" class="replay-seek" min="0" max="0" value="0" step="50" aria-label="振り返り再生位置">
+        <span class="replay-time" id="replay-time">00:00 / 00:00</span>
+      </div>
+      <div class="replay-bar-sub">
+        <label class="toggle-inline">
+          <input type="checkbox" id="replay-audio-toggle" checked>
+          <span>🔊 音声あり (chibi-tts)</span>
+        </label>
+        <span class="replay-hint">読み取り専用（JSONL非書込・レスクリックで頭出し）</span>
       </div>
     </div>
 
@@ -142,12 +161,16 @@
         <div class="notice-banner hidden" id="notice-banner"></div>
       </section>
 
-      <aside class="stage-pane" aria-label="参加メンバーのステージ">
+      <aside class="stage-pane theme-stage_dark" id="stage-pane" aria-label="参加メンバーのステージ">
         <div class="stage-header">
           <div class="stage-title">🎤 ステージ</div>
           <div class="stage-sub" id="stage-sub">participants 配列から動的描画・口パク連動</div>
         </div>
         <div class="stage-grid" id="stage-grid"></div>
+        <div class="stage-subtitle hidden" id="stage-subtitle" aria-live="polite">
+          <div class="stage-subtitle-speaker" id="stage-subtitle-speaker">振り返り字幕</div>
+          <div class="stage-subtitle-text" id="stage-subtitle-text"></div>
+        </div>
         <div class="sync-note" id="stage-note">
           投稿は JSONL へ追記保存され、chibi-tts（mio / yamato）で順に読み上げられます。<br>
           ※初回のみ Hugging Face から約10MBを自動取得してキャッシュします。オフラインや音声失敗時も投稿と表示は止まりません。

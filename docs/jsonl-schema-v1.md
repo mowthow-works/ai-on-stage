@@ -39,3 +39,12 @@ AI on Stage のすべてのスレッド記録は、`%LOCALAPPDATA%\AIonStage\thr
 | `timeout` | `send_timeout`, `reply_total_timeout` | `true`（自動再送禁止） |
 | `login_required` | `login_or_challenge` | `false` |
 | `host_error` | `storage_write_failed`, `mcp_initialize_failed`, `participant_offline`, `adapter_disconnected`, `no_relay_partner` | `false` |
+
+## 振り返りタイムライン（M4）と共有安全静的 HTML 書き出し
+
+JSONL 正本から読み取り専用で構築されるタイムライン（`schema_version: 1`）を、アプリ内振り返り再生と静的 HTML 書き出しの共通基盤とします。
+
+- **発話時間決定**: `speech_result.duration_ms` が記録されている場合は実測値（600ms〜120,000ms に丸め）を採用し、未記録・省略時は字幕文字数から決定論的に推定します（キュー間ギャップ 450ms）。
+- **静的 HTML 書き出し DTO の最小化**: OS のダウンロードフォルダ（取得不可時は `%LOCALAPPDATA%\AIonStage\exports\`）へ `aionstage_<thread_id>.html` として原子書き出しします（同一スレッドの再書き出し時は同名ファイルを上書き更新）。埋め込む JSON（`ExportTimeline`）は共有安全な許可リスト項目のみとし、認証トークン・内部 `participant_id`・`session_id`・`idempotency_key`・ローカルファイルパス・`voice_snapshot` 内部構造・`media_ref` は一切出力しません。参加者は公開連番キー（`sp_1`, `sp_2`, ...）へ写像します。
+- **静的 HTML の音声方針**: 外部通信ゼロ・音声モデル非同梱の**無音自己完結プレイヤー**（字幕・決定論的口パク・感情背景テーマ・シーク・速度変更・字幕シアター切替）として書き出します。`chibi-tts` による音声付き振り返り再生はアプリ本体で実行します。
+- **件数・容量上限**: 静的 HTML 書き出しは最大 `500` レス・最大 `4MB` を上限とし、500 レス超過時は先頭 500 レスを書き出したうえで HTML ヘッダーおよび UI 通知に「全 N レス中 500 レスを表示」を明示します。4MB 超過時は fail-closed でエラーを返します。

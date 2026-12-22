@@ -1,8 +1,10 @@
 pub mod emotion;
+pub mod export_html;
 pub mod prefix;
 pub mod rate_pacer;
 pub mod stop_reason;
 pub mod store;
+pub mod timeline;
 
 use std::path::PathBuf;
 
@@ -48,4 +50,8 @@ pub fn default_mcp_info_path() -> PathBuf {
 
 pub fn default_adapters_path() -> PathBuf {
     default_data_root().join("adapters.json")
+}
+
+pub fn default_exports_dir() -> PathBuf {
+    default_data_root().join("exports")
 }

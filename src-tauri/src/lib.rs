@@ -4,13 +4,16 @@ use stage_audio::{
     SpeechConfig, SpeechEnqueueRequest, SpeechOrchestrator, SpeechProgressStage,
     SpeechRuntimeStatus, SpeechTimeouts, SpeechUiEvent,
 };
+use stage_core::export_html::{export_thread_to_html_file, ExportHtmlSummary};
 use stage_core::rate_pacer::RatePacerConfig;
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{
     ConversationStore, NewPostInput, PostRecord, ThreadDetail, ThreadSummary,
 };
+use stage_core::timeline::{build_replay_timeline, ParticipantVisualMeta, ReplayTimeline};
 use stage_core::{
-    default_adapters_path, default_mcp_info_path, default_threads_dir, DEFAULT_MAX_ROUNDS,
+    default_adapters_path, default_exports_dir, default_mcp_info_path, default_threads_dir,
+    DEFAULT_MAX_ROUNDS,
 };
 use stage_mcp::server::{
     start_mcp_http_server, McpPublicStatus, McpServerConfig, McpServerEvent, McpServerHandle,
@@ -436,6 +439,49 @@ fn list_threads(state: State<'_, AppState>) -> Vec<ThreadSummary> {
 #[tauri::command]
 fn load_thread(state: State<'_, AppState>, thread_id: String) -> Result<ThreadDetail, String> {
     state.store.load_thread(&thread_id)
+}
+
+fn collect_participant_visual_meta(
+    registry: &Arc<Mutex<ParticipantRegistry>>,
+) -> HashMap<String, ParticipantVisualMeta> {
+    let mut map = HashMap::new();
+    if let Ok(reg) = registry.lock() {
+        for p in reg.list() {
+            map.insert(
+                p.participant_id.clone(),
+                ParticipantVisualMeta {
+                    accent_color: p.manifest.accent_color.clone(),
+                    voice_id: p.manifest.voice_id.clone(),
+                    avatar_label: p.manifest.avatar_label.clone(),
+                },
+            );
+        }
+    }
+    map
+}
+
+#[tauri::command]
+fn get_replay_timeline(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<ReplayTimeline, String> {
+    let detail = state.store.load_thread(&thread_id)?;
+    let visual_meta = collect_participant_visual_meta(&state.registry);
+    Ok(build_replay_timeline(&detail, &visual_meta))
+}
+
+#[tauri::command]
+fn export_thread_html(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<ExportHtmlSummary, String> {
+    let visual_meta = collect_participant_visual_meta(&state.registry);
+    let target_dir = app
+        .path()
+        .download_dir()
+        .unwrap_or_else(|_| default_exports_dir());
+    export_thread_to_html_file(&state.store, &target_dir, &thread_id, &visual_meta)
 }
 
 #[tauri::command]
@@ -932,6 +978,8 @@ pub fn run() {
             start_relay_conversation,
             list_threads,
             load_thread,
+            get_replay_timeline,
+            export_thread_html,
             create_thread,
             submit_post,
             start_demo_dialogue,

@@ -214,3 +214,64 @@ export interface InitialStateResponse {
   mascot_adapters: MascotAdapterPublicInfo[];
   demo_running: boolean;
 }
+
+export interface TimelineParticipant {
+  participant_id: string;
+  display_name: string;
+  accent_color: string;
+  avatar_label: string;
+  voice_id: string;
+}
+
+export interface TimelineCue {
+  cue_index: number;
+  post_id: string;
+  res_no: number;
+  speaker: string;
+  speaker_name: string;
+  accent_color: string;
+  voice_id: string;
+  is_demo: boolean;
+  emotion_tags: string[];
+  subtitle_text: string;
+  body: string;
+  start_ms: number;
+  duration_ms: number;
+  speech_status?: string | null;
+  speech_reason?: string | null;
+  lip_sync_step_ms: number;
+  lip_sync_track: number[];
+  background_theme: "stage_dark" | "warm_talk" | "serious_focus" | string;
+  created_at: string;
+}
+
+export interface TimelineStopped {
+  reason: string;
+  sub_reason?: string | null;
+  possible_sent: boolean;
+  detail: string;
+  round: number;
+  created_at: string;
+}
+
+export interface ReplayTimeline {
+  schema_version: number;
+  thread_id: string;
+  title: string;
+  topic: string;
+  mode: string;
+  created_at: string;
+  total_duration_ms: number;
+  total_post_count: number;
+  participants: TimelineParticipant[];
+  cues: TimelineCue[];
+  stopped?: TimelineStopped | null;
+}
+
+export interface ExportHtmlSummary {
+  file_path: string;
+  bytes: number;
+  total_post_count: number;
+  exported_post_count: number;
+  truncated: boolean;
+}

@@ -1,7 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
+import {
+  findActiveCueIndex,
+  findSeekTargetCueIndex,
+  formatReplayTime,
+  sampleLipSyncLevel,
+} from "./replay/helpers";
 import type {
+  ExportHtmlSummary,
   InitialStateResponse,
   MascotAdapterPublicInfo,
   McpPublicStatus,
@@ -10,6 +17,7 @@ import type {
   PostApprovalRequestEvent,
   PostRecord,
   RelayRuntimeStatus,
+  ReplayTimeline,
   SpeechCancelPayload,
   SpeechConfig,
   SpeechDispatchPayload,
@@ -18,6 +26,7 @@ import type {
   StoppedRecord,
   ThreadDetail,
   ThreadSummary,
+  TimelineCue,
 } from "./types/stage";
 
 export function escapeHtml(str: string): string {
@@ -36,6 +45,19 @@ export function formatShortTime(iso: string): string {
   return d.toLocaleTimeString("ja-JP", { hour12: false });
 }
 
+interface ReplayUiState {
+  active: boolean;
+  playing: boolean;
+  audioEnabled: boolean;
+  timeline: ReplayTimeline | null;
+  currentMs: number;
+  activeCueIndex: number | null;
+  rafId: number | null;
+  lastTickTs: number | null;
+  audioRunId: number;
+  audioProgressRafId: number | null;
+}
+
 interface UiState {
   dataDir: string;
   threads: ThreadSummary[];
@@ -52,6 +74,7 @@ interface UiState {
   lipSyncLevels: Record<string, number>;
   renderedStageKey: string;
   latestAddedPostId: string | null;
+  replay: ReplayUiState;
 }
 
 const APPROVAL_DISMISS_COOLDOWN_MS = 60_000;
@@ -77,6 +100,18 @@ const state: UiState = {
   lipSyncLevels: {},
   renderedStageKey: "",
   latestAddedPostId: null,
+  replay: {
+    active: false,
+    playing: false,
+    audioEnabled: true,
+    timeline: null,
+    currentMs: 0,
+    activeCueIndex: null,
+    rafId: null,
+    lastTickTs: null,
+    audioRunId: 0,
+    audioProgressRafId: null,
+  },
 };
 
 const els = {
@@ -116,12 +151,20 @@ const els = {
   queuePill: document.getElementById("queue-pill") as HTMLElement,
   btnStartRelay: document.getElementById("btn-start-relay") as HTMLButtonElement,
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
+  btnReplayToggle: document.getElementById("btn-replay-toggle") as HTMLButtonElement,
+  btnExportHtml: document.getElementById("btn-export-html") as HTMLButtonElement,
   btnStop: document.getElementById("btn-stop") as HTMLButtonElement,
   boardScroll: document.getElementById("board-scroll") as HTMLElement,
   approvalBanner: document.getElementById("approval-banner") as HTMLElement,
   approvalBannerText: document.getElementById("approval-banner-text") as HTMLElement,
   btnApprovePost: document.getElementById("btn-approve-post") as HTMLButtonElement,
   btnDismissApproval: document.getElementById("btn-dismiss-approval") as HTMLButtonElement,
+  replayBar: document.getElementById("replay-bar") as HTMLElement,
+  btnReplayPlayPause: document.getElementById("btn-replay-play-pause") as HTMLButtonElement,
+  btnReplayStop: document.getElementById("btn-replay-stop") as HTMLButtonElement,
+  replaySeek: document.getElementById("replay-seek") as HTMLInputElement,
+  replayTime: document.getElementById("replay-time") as HTMLElement,
+  replayAudioToggle: document.getElementById("replay-audio-toggle") as HTMLInputElement,
   threadTitle: document.getElementById("thread-title") as HTMLElement,
   threadMetaLine: document.getElementById("thread-meta-line") as HTMLElement,
   resList: document.getElementById("res-list") as HTMLElement,
@@ -129,7 +172,11 @@ const els = {
   stopBannerText: document.getElementById("stop-banner-text") as HTMLElement,
   stopBannerCode: document.getElementById("stop-banner-code") as HTMLElement,
   noticeBanner: document.getElementById("notice-banner") as HTMLElement,
+  stagePane: document.getElementById("stage-pane") as HTMLElement,
   stageGrid: document.getElementById("stage-grid") as HTMLElement,
+  stageSubtitle: document.getElementById("stage-subtitle") as HTMLElement,
+  stageSubtitleSpeaker: document.getElementById("stage-subtitle-speaker") as HTMLElement,
+  stageSubtitleText: document.getElementById("stage-subtitle-text") as HTMLElement,
   postForm: document.getElementById("post-form") as HTMLFormElement,
   speakerSelect: document.getElementById("speaker-select") as HTMLSelectElement,
   postBodyInput: document.getElementById("post-body-input") as HTMLInputElement,
@@ -334,6 +381,17 @@ function renderParticipantsSidebar(): void {
 }
 
 function getStageStatusText(p: Participant): { text: string; isSpeaking: boolean } {
+  if (state.replay.active && state.replay.timeline) {
+    const activeCue =
+      state.replay.activeCueIndex !== null
+        ? state.replay.timeline.cues[state.replay.activeCueIndex]
+        : null;
+    const isReplaySpeaking = Boolean(activeCue && activeCue.speaker === p.participant_id);
+    return {
+      text: isReplaySpeaking ? "🎞 振り返り発話中…" : "🎞 振り返り待機中",
+      isSpeaking: isReplaySpeaking,
+    };
+  }
   const speakingId = state.speechStatus.speaking_speaker;
   const activeRelaySpeaker = state.relayStatus.running
     ? state.relayStatus.active_speaker
@@ -353,9 +411,42 @@ function getStageStatusText(p: Participant): { text: string; isSpeaking: boolean
   return { text, isSpeaking };
 }
 
+function getEffectiveStageParticipants(): Participant[] {
+  if (!state.replay.active || !state.replay.timeline) {
+    return state.participants;
+  }
+  const existing = new Map(state.participants.map((p) => [p.participant_id, p]));
+  const list: Participant[] = [];
+  for (const tp of state.replay.timeline.participants) {
+    const live = existing.get(tp.participant_id);
+    if (live) {
+      list.push(live);
+    } else {
+      list.push({
+        participant_id: tp.participant_id,
+        display_name: tp.display_name,
+        client_kind: "agent",
+        permissions: { can_read: true, can_post: false, can_relay: false, tts_enabled: true },
+        presence: "online",
+        manifest: {
+          avatar_label: tp.avatar_label,
+          accent_color: tp.accent_color,
+          voice_id: tp.voice_id,
+          voice_engine: "chibi-tts",
+          role_tagline: "振り返り参加者",
+          emotions: [],
+        },
+        last_seen_at: "",
+      });
+    }
+  }
+  return list.length > 0 ? list : state.participants;
+}
+
 function updateStageStatusOnly(): void {
+  const effective = getEffectiveStageParticipants();
   const cards = els.stageGrid.querySelectorAll<HTMLElement>(".stage-card");
-  const pMap = new Map(state.participants.map((p) => [p.participant_id, p]));
+  const pMap = new Map(effective.map((p) => [p.participant_id, p]));
   for (const card of cards) {
     const pid = card.dataset.participantId;
     if (!pid) continue;
@@ -371,17 +462,18 @@ function updateStageStatusOnly(): void {
 }
 
 function renderStage(): void {
-  const key = state.participants
+  const effective = getEffectiveStageParticipants();
+  const key = effective
     .map((p) => `${p.participant_id}:${p.display_name}:${p.manifest.voice_id}:${p.manifest.accent_color}`)
     .join("|");
-  if (key === state.renderedStageKey && els.stageGrid.childElementCount === state.participants.length) {
+  if (key === state.renderedStageKey && els.stageGrid.childElementCount === effective.length) {
     updateStageStatusOnly();
     return;
   }
   state.renderedStageKey = key;
   els.stageGrid.innerHTML = "";
 
-  for (const p of state.participants) {
+  for (const p of effective) {
     const { text: statusLabel, isSpeaking } = getStageStatusText(p);
     const card = document.createElement("div");
     card.className = `stage-card${isSpeaking ? " speaking" : ""}`;
@@ -504,11 +596,14 @@ function formatSpeechFooter(post: PostRecord): { text: string; cls: string } | n
 function renderThreadDetail(): void {
   const detail = state.currentThread;
   const hasThread = detail !== null;
-  const busy = state.demoRunning || state.relayStatus.running;
-  els.postBodyInput.disabled = !hasThread;
-  els.btnSubmitPost.disabled = !hasThread;
+  const hasPosts = Boolean(detail && detail.posts.length > 0);
+  const busy = state.demoRunning || state.relayStatus.running || state.replay.active;
+  els.postBodyInput.disabled = !hasThread || state.replay.active;
+  els.btnSubmitPost.disabled = !hasThread || state.replay.active;
   els.btnDemoDialogue.disabled = !hasThread || busy;
   els.btnStartRelay.disabled = !hasThread || busy;
+  els.btnReplayToggle.disabled = !hasPosts || state.demoRunning || state.relayStatus.running;
+  els.btnExportHtml.disabled = !hasThread;
 
   if (!detail) {
     els.threadTitle.textContent =
@@ -582,15 +677,25 @@ function renderTopbarStatus(): void {
   const isSpeaking = Boolean(state.speechStatus.speaking_speech_id);
   const hasQueued = state.speechStatus.queue_len > 0;
   const relayRunning = state.relayStatus.running;
-  const active = relayRunning || state.demoRunning || isSpeaking || hasQueued;
+  const replayRunning = state.replay.active;
+  const hasPosts = Boolean(state.currentThread && state.currentThread.posts.length > 0);
+  const active = relayRunning || state.demoRunning || isSpeaking || hasQueued || replayRunning;
 
   els.btnStop.disabled = !active;
-  els.btnStartRelay.disabled = !state.currentThread || relayRunning || state.demoRunning;
-  els.btnDemoDialogue.disabled = !state.currentThread || relayRunning || state.demoRunning;
+  els.btnStartRelay.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
+  els.btnDemoDialogue.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
+  els.btnReplayToggle.disabled = !hasPosts || relayRunning || state.demoRunning;
+  els.btnReplayToggle.textContent = replayRunning ? "🎞 振り返り中…" : "🎞 振り返り再生";
+  els.btnExportHtml.disabled = !state.currentThread;
   els.queuePill.textContent = `キュー ${state.speechStatus.queue_len} / ${state.speechStatus.max_queue_len}`;
   els.relayRoundPill.textContent = `往復 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds}`;
 
-  if (relayRunning) {
+  if (replayRunning) {
+    els.stageStatePill.textContent = state.replay.playing
+      ? "🎞 振り返り再生中（読取専用）"
+      : "🎞 振り返り一時停止";
+    els.stageStatePill.className = "pill tts-ready";
+  } else if (relayRunning) {
     const who = state.relayStatus.active_speaker_name ?? "";
     if (state.relayStatus.phase === "cooldown") {
       els.stageStatePill.textContent = `⏱ クールダウン (${who}・残り ${state.relayStatus.cooldown_remaining_secs ?? 0}s)`;
@@ -620,6 +725,9 @@ async function refreshThreads(): Promise<void> {
 }
 
 async function selectThread(threadId: string): Promise<void> {
+  if (state.replay.active) {
+    exitReplayMode();
+  }
   showNotice(null);
   state.currentThread = await invoke<ThreadDetail>("load_thread", { threadId });
   renderThreadList();
@@ -627,8 +735,345 @@ async function selectThread(threadId: string): Promise<void> {
   renderTopbarStatus();
 }
 
+function setStageTheme(theme: string): void {
+  els.stagePane.classList.remove("theme-stage_dark", "theme-warm_talk", "theme-serious_focus");
+  if (theme === "warm_talk" || theme === "serious_focus") {
+    els.stagePane.classList.add(`theme-${theme}`);
+  } else {
+    els.stagePane.classList.add("theme-stage_dark");
+  }
+}
+
+function stopReplayLoopsOnly(): void {
+  state.replay.audioRunId += 1;
+  if (state.replay.rafId !== null) {
+    window.cancelAnimationFrame(state.replay.rafId);
+    state.replay.rafId = null;
+  }
+  if (state.replay.audioProgressRafId !== null) {
+    window.cancelAnimationFrame(state.replay.audioProgressRafId);
+    state.replay.audioProgressRafId = null;
+  }
+  state.replay.lastTickTs = null;
+  speechPlayer.stopReplayAudio();
+}
+
+function updateReplayBoardHighlight(activePostId: string | null, scrollIntoView: boolean): void {
+  const items = els.resList.querySelectorAll<HTMLElement>(".res-item");
+  for (const item of items) {
+    item.classList.toggle("replay-clickable", state.replay.active);
+    const isMatch = Boolean(state.replay.active && activePostId && item.dataset.postId === activePostId);
+    item.classList.toggle("replay-active", isMatch);
+    const head = item.querySelector(".res-head");
+    if (head) {
+      const existing = head.querySelector(".replay-badge");
+      if (isMatch && !existing) {
+        const b = document.createElement("span");
+        b.className = "replay-badge";
+        b.textContent = "🎞 再生中";
+        head.appendChild(b);
+      } else if (!isMatch && existing) {
+        existing.remove();
+      }
+    }
+    if (isMatch && scrollIntoView) {
+      item.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+}
+
+function updateReplayReadout(): void {
+  const tl = state.replay.timeline;
+  const total = tl?.total_duration_ms ?? 0;
+  const clamped = Math.min(total, Math.max(0, Math.round(state.replay.currentMs)));
+  els.replaySeek.max = String(total);
+  els.replaySeek.value = String(clamped);
+  els.replayTime.textContent = `${formatReplayTime(clamped)} / ${formatReplayTime(total)}`;
+  els.btnReplayPlayPause.textContent = state.replay.playing ? "⏸ 一時停止" : "▶ 再生";
+}
+
+function applyReplayCueVisual(cue: TimelineCue | null, scrollIntoView: boolean, driveLipSyncFromTrack: boolean): void {
+  updateReplayReadout();
+  if (!cue) {
+    state.replay.activeCueIndex = null;
+    updateReplayBoardHighlight(null, false);
+    updateStageStatusOnly();
+    if (driveLipSyncFromTrack) {
+      for (const k of Object.keys(state.lipSyncLevels)) {
+        state.lipSyncLevels[k] = 0;
+      }
+      updateMouthSvgs();
+    }
+    return;
+  }
+
+  const changed = state.replay.activeCueIndex !== cue.cue_index;
+  state.replay.activeCueIndex = cue.cue_index;
+  setStageTheme(cue.background_theme);
+  els.stageSubtitle.classList.remove("hidden");
+  els.stageSubtitleSpeaker.style.color = cue.accent_color || "#fb923c";
+  els.stageSubtitleSpeaker.textContent = `#${cue.res_no} ${cue.speaker_name}${cue.is_demo ? " [DEMO]" : ""}`;
+  els.stageSubtitleText.textContent = cue.subtitle_text || cue.body;
+
+  if (changed) {
+    updateReplayBoardHighlight(cue.post_id, scrollIntoView);
+    updateStageStatusOnly();
+  }
+
+  if (driveLipSyncFromTrack) {
+    for (const k of Object.keys(state.lipSyncLevels)) {
+      state.lipSyncLevels[k] = 0;
+    }
+    state.lipSyncLevels[cue.speaker] = sampleLipSyncLevel(cue, state.replay.currentMs);
+    updateMouthSvgs();
+  }
+}
+
+function startSilentReplayLoop(): void {
+  stopReplayLoopsOnly();
+  const tl = state.replay.timeline;
+  if (!tl || tl.cues.length === 0) return;
+
+  const tick = (ts: number) => {
+    if (!state.replay.active || !state.replay.playing || state.replay.audioEnabled) {
+      return;
+    }
+    if (state.replay.lastTickTs !== null) {
+      state.replay.currentMs += ts - state.replay.lastTickTs;
+    }
+    state.replay.lastTickTs = ts;
+
+    if (state.replay.currentMs >= tl.total_duration_ms) {
+      state.replay.currentMs = tl.total_duration_ms;
+      state.replay.playing = false;
+      applyReplayCueVisual(null, false, true);
+      els.stageSubtitleSpeaker.textContent = "振り返り再生完了";
+      els.stageSubtitleText.textContent = `全 ${tl.cues.length} レスの振り返り再生が完了しました。`;
+      updateReplayReadout();
+      renderTopbarStatus();
+      return;
+    }
+
+    const idx = findActiveCueIndex(tl.cues, state.replay.currentMs);
+    const cue = idx !== null ? tl.cues[idx] : null;
+    applyReplayCueVisual(cue, true, true);
+    state.replay.rafId = window.requestAnimationFrame(tick);
+  };
+
+  state.replay.lastTickTs = null;
+  state.replay.rafId = window.requestAnimationFrame(tick);
+}
+
+async function runAudioReplayFromCue(startIndex: number): Promise<void> {
+  stopReplayLoopsOnly();
+  const tl = state.replay.timeline;
+  if (!tl || tl.cues.length === 0) return;
+  const runId = state.replay.audioRunId;
+
+  for (let i = Math.max(0, startIndex); i < tl.cues.length; i += 1) {
+    if (runId !== state.replay.audioRunId || !state.replay.active || !state.replay.playing) {
+      return;
+    }
+    const cue = tl.cues[i];
+    state.replay.currentMs = cue.start_ms;
+    applyReplayCueVisual(cue, true, true);
+
+    let audioLive = false;
+    const cueWallStart = performance.now();
+    const tickProgress = () => {
+      if (runId !== state.replay.audioRunId || !state.replay.active || !state.replay.playing) {
+        return;
+      }
+      const elapsed = performance.now() - cueWallStart;
+      state.replay.currentMs = Math.min(cue.start_ms + cue.duration_ms, cue.start_ms + elapsed);
+      updateReplayReadout();
+      if (!audioLive) {
+        for (const k of Object.keys(state.lipSyncLevels)) {
+          state.lipSyncLevels[k] = 0;
+        }
+        state.lipSyncLevels[cue.speaker] = sampleLipSyncLevel(cue, state.replay.currentMs);
+        updateMouthSvgs();
+      }
+      state.replay.audioProgressRafId = window.requestAnimationFrame(tickProgress);
+    };
+    state.replay.audioProgressRafId = window.requestAnimationFrame(tickProgress);
+
+    const outcome = await speechPlayer.playReplayCue(
+      cue.post_id,
+      cue.speaker,
+      cue.subtitle_text,
+      cue.voice_id,
+      {
+        onAudioStart() {
+          audioLive = true;
+        },
+        onAudioError(detail) {
+          showNotice(`振り返り音声を省略して字幕再生を継続します: ${detail}`);
+        },
+      },
+    );
+
+    if (state.replay.audioProgressRafId !== null) {
+      window.cancelAnimationFrame(state.replay.audioProgressRafId);
+      state.replay.audioProgressRafId = null;
+    }
+
+    if (runId !== state.replay.audioRunId || !state.replay.active || !state.replay.playing) {
+      return;
+    }
+
+    if (outcome === "error") {
+      // 音声失敗時も字幕表示を止めず、残り表示時間だけ待って次へ進む
+      const elapsed = performance.now() - cueWallStart;
+      const remain = Math.max(400, Math.min(2500, cue.duration_ms - elapsed));
+      await new Promise<void>((resolve) => window.setTimeout(resolve, remain));
+      if (runId !== state.replay.audioRunId || !state.replay.active || !state.replay.playing) {
+        return;
+      }
+    }
+
+    state.replay.currentMs = cue.start_ms + cue.duration_ms;
+    updateReplayReadout();
+
+    if (i + 1 < tl.cues.length) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 350));
+    }
+  }
+
+  if (runId === state.replay.audioRunId && state.replay.active) {
+    state.replay.currentMs = tl.total_duration_ms;
+    state.replay.playing = false;
+    applyReplayCueVisual(null, false, true);
+    els.stageSubtitleSpeaker.textContent = "振り返り再生完了";
+    els.stageSubtitleText.textContent = `全 ${tl.cues.length} レスの振り返り再生が完了しました。`;
+    updateReplayReadout();
+    renderTopbarStatus();
+  }
+}
+
+function seekReplayToMs(targetMs: number, forcePlay: boolean): void {
+  const tl = state.replay.timeline;
+  if (!state.replay.active || !tl || tl.cues.length === 0) return;
+
+  const targetIdx = findSeekTargetCueIndex(tl.cues, targetMs);
+  if (targetIdx < 0) return;
+  const targetCue = tl.cues[targetIdx];
+
+  // 音声付き振り返り中のシークは現行音声を即キャンセルし、対象レスの先頭から再生し直す
+  if (state.replay.audioEnabled) {
+    stopReplayLoopsOnly();
+    state.replay.currentMs = targetCue.start_ms;
+    applyReplayCueVisual(targetCue, true, true);
+    if (forcePlay || state.replay.playing) {
+      state.replay.playing = true;
+      renderTopbarStatus();
+      updateReplayReadout();
+      void runAudioReplayFromCue(targetIdx);
+    } else {
+      updateReplayReadout();
+    }
+    return;
+  }
+
+  state.replay.currentMs = Math.max(0, Math.min(tl.total_duration_ms, targetMs));
+  const activeIdx = findActiveCueIndex(tl.cues, state.replay.currentMs);
+  applyReplayCueVisual(activeIdx !== null ? tl.cues[activeIdx] : targetCue, true, true);
+  if (forcePlay && !state.replay.playing) {
+    state.replay.playing = true;
+    renderTopbarStatus();
+    updateReplayReadout();
+    startSilentReplayLoop();
+  }
+}
+
+async function enterReplayMode(): Promise<void> {
+  if (!state.currentThread) return;
+  if (state.relayStatus.running || state.demoRunning) {
+    showNotice("リレーまたはデモが進行中のため、停止してから振り返り再生を開始してください。");
+    return;
+  }
+  showNotice(null);
+  try {
+    const timeline = await invoke<ReplayTimeline>("get_replay_timeline", {
+      threadId: state.currentThread.meta.thread_id,
+    });
+    if (timeline.cues.length === 0) {
+      showNotice("このスレッドにはまだ再生できるレスがありません。");
+      return;
+    }
+
+    stopReplayLoopsOnly();
+    state.replay.active = true;
+    state.replay.playing = true;
+    state.replay.audioEnabled = els.replayAudioToggle.checked;
+    state.replay.timeline = timeline;
+    state.replay.currentMs = 0;
+    state.replay.activeCueIndex = null;
+
+    els.replayBar.classList.remove("hidden");
+    els.stageSubtitle.classList.remove("hidden");
+    renderStage();
+    renderThreadDetail();
+    renderTopbarStatus();
+    updateReplayReadout();
+
+    if (state.replay.audioEnabled) {
+      void runAudioReplayFromCue(0);
+    } else {
+      startSilentReplayLoop();
+    }
+  } catch (err) {
+    showNotice(`振り返りタイムラインの読み込みに失敗しました: ${String(err)}`);
+  }
+}
+
+function exitReplayMode(): void {
+  if (!state.replay.active) return;
+  stopReplayLoopsOnly();
+  state.replay.active = false;
+  state.replay.playing = false;
+  state.replay.timeline = null;
+  state.replay.currentMs = 0;
+  state.replay.activeCueIndex = null;
+
+  els.replayBar.classList.add("hidden");
+  els.stageSubtitle.classList.add("hidden");
+  setStageTheme("stage_dark");
+  updateReplayBoardHighlight(null, false);
+  for (const k of Object.keys(state.lipSyncLevels)) {
+    state.lipSyncLevels[k] = 0;
+  }
+  state.renderedStageKey = "";
+  renderStage();
+  renderThreadDetail();
+  renderTopbarStatus();
+}
+
+async function exportCurrentThreadHtml(): Promise<void> {
+  if (!state.currentThread) return;
+  showNotice(null);
+  els.btnExportHtml.disabled = true;
+  try {
+    const res = await invoke<ExportHtmlSummary>("export_thread_html", {
+      threadId: state.currentThread.meta.thread_id,
+    });
+    const kb = (res.bytes / 1024).toFixed(1);
+    const truncNote = res.truncated
+      ? `（※上限のため全 ${res.total_post_count} レス中 ${res.exported_post_count} レスを表示）`
+      : `（全 ${res.exported_post_count} レス）`;
+    showNotice(
+      `📄 静的HTML（無音・自己完結版）を書き出しました ${truncNote} [${kb} KB]: ${res.file_path}`,
+    );
+  } catch (err) {
+    showNotice(`静的HTML書き出しエラー: ${String(err)}`);
+  } finally {
+    els.btnExportHtml.disabled = !state.currentThread;
+  }
+}
+
 async function startRelayForCurrentThread(): Promise<void> {
   if (!state.currentThread) return;
+  if (state.replay.active) exitReplayMode();
   showNotice(null);
   const firstSpeakerId = els.relayFirstSelect.value;
   if (!firstSpeakerId) {
@@ -854,6 +1299,7 @@ function bindEvents(): void {
 
   els.btnDemoDialogue.addEventListener("click", async () => {
     if (!state.currentThread) return;
+    if (state.replay.active) exitReplayMode();
     showNotice(null);
     try {
       await invoke("start_demo_dialogue", {
@@ -865,7 +1311,79 @@ function bindEvents(): void {
     }
   });
 
+  els.btnReplayToggle.addEventListener("click", () => {
+    if (state.replay.active) {
+      exitReplayMode();
+    } else {
+      void enterReplayMode();
+    }
+  });
+
+  els.btnExportHtml.addEventListener("click", () => {
+    void exportCurrentThreadHtml();
+  });
+
+  els.btnReplayPlayPause.addEventListener("click", () => {
+    const tl = state.replay.timeline;
+    if (!state.replay.active || !tl || tl.cues.length === 0) return;
+    if (state.replay.playing) {
+      state.replay.playing = false;
+      stopReplayLoopsOnly();
+      updateReplayReadout();
+      renderTopbarStatus();
+    } else {
+      if (state.replay.currentMs >= tl.total_duration_ms) {
+        state.replay.currentMs = 0;
+      }
+      state.replay.playing = true;
+      updateReplayReadout();
+      renderTopbarStatus();
+      if (state.replay.audioEnabled) {
+        const idx = Math.max(0, findSeekTargetCueIndex(tl.cues, state.replay.currentMs));
+        void runAudioReplayFromCue(idx);
+      } else {
+        startSilentReplayLoop();
+      }
+    }
+  });
+
+  els.btnReplayStop.addEventListener("click", () => {
+    exitReplayMode();
+  });
+
+  els.replaySeek.addEventListener("input", () => {
+    seekReplayToMs(Number(els.replaySeek.value || 0), false);
+  });
+
+  els.replayAudioToggle.addEventListener("change", () => {
+    state.replay.audioEnabled = els.replayAudioToggle.checked;
+    const tl = state.replay.timeline;
+    if (!state.replay.active || !tl) return;
+    stopReplayLoopsOnly();
+    if (state.replay.playing) {
+      if (state.replay.audioEnabled) {
+        const idx = Math.max(0, findSeekTargetCueIndex(tl.cues, state.replay.currentMs));
+        void runAudioReplayFromCue(idx);
+      } else {
+        startSilentReplayLoop();
+      }
+    }
+  });
+
+  els.resList.addEventListener("click", (ev) => {
+    if (!state.replay.active || !state.replay.timeline) return;
+    const target = (ev.target as HTMLElement).closest<HTMLElement>(".res-item");
+    const postId = target?.dataset.postId;
+    if (!postId) return;
+    const cue = state.replay.timeline.cues.find((c) => c.post_id === postId);
+    if (!cue) return;
+    seekReplayToMs(cue.start_ms, true);
+  });
+
   els.btnStop.addEventListener("click", async () => {
+    if (state.replay.active) {
+      exitReplayMode();
+    }
     try {
       await invoke("stop_stage", {
         threadId: state.currentThread?.meta.thread_id ?? null,

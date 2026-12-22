@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { computeLipSyncEnvelope } from "../../ui/src/audio/envelope";
+import {
+  findActiveCueIndex,
+  findSeekTargetCueIndex,
+  formatReplayTime,
+  sampleLipSyncLevel,
+} from "../../ui/src/replay/helpers";
+import type { TimelineCue } from "../../ui/src/types/stage";
 
 describe("computeLipSyncEnvelope", () => {
   it("returns empty array for empty audio", () => {
@@ -27,5 +34,68 @@ describe("computeLipSyncEnvelope", () => {
       expect(v).toBeGreaterThanOrEqual(0);
       expect(v).toBeLessThanOrEqual(1);
     }
+  });
+});
+
+describe("replay helpers", () => {
+  const sampleCues: TimelineCue[] = [
+    {
+      cue_index: 0,
+      post_id: "post_1",
+      res_no: 1,
+      speaker: "p_mio",
+      speaker_name: "ミオ",
+      accent_color: "#fb923c",
+      voice_id: "mio",
+      is_demo: true,
+      emotion_tags: ["happy"],
+      subtitle_text: "こんにちは",
+      body: "[happy] こんにちは",
+      start_ms: 0,
+      duration_ms: 2000,
+      lip_sync_step_ms: 60,
+      lip_sync_track: [2, 8, 10, 0],
+      background_theme: "warm_talk",
+      created_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      cue_index: 1,
+      post_id: "post_2",
+      res_no: 2,
+      speaker: "p_yamato",
+      speaker_name: "ヤマト",
+      accent_color: "#38bdf8",
+      voice_id: "yamato",
+      is_demo: false,
+      emotion_tags: ["serious"],
+      subtitle_text: "了解",
+      body: "[serious] 了解",
+      start_ms: 2450,
+      duration_ms: 1500,
+      lip_sync_step_ms: 60,
+      lip_sync_track: [5, 9, 0],
+      background_theme: "serious_focus",
+      created_at: "2026-01-01T00:00:03Z",
+    },
+  ];
+
+  it("formats replay time as MM:SS", () => {
+    expect(formatReplayTime(0)).toBe("00:00");
+    expect(formatReplayTime(65_900)).toBe("01:05");
+  });
+
+  it("finds active cue and seek target cue across gaps", () => {
+    expect(findActiveCueIndex(sampleCues, 500)).toBe(0);
+    expect(findActiveCueIndex(sampleCues, 2200)).toBeNull();
+    expect(findActiveCueIndex(sampleCues, 2600)).toBe(1);
+
+    expect(findSeekTargetCueIndex(sampleCues, 2200)).toBe(1);
+    expect(findSeekTargetCueIndex(sampleCues, 99_000)).toBe(1);
+  });
+
+  it("samples normalized deterministic lip sync level", () => {
+    expect(sampleLipSyncLevel(sampleCues[0], 0)).toBeCloseTo(0.2);
+    expect(sampleLipSyncLevel(sampleCues[0], 65)).toBeCloseTo(0.8);
+    expect(sampleLipSyncLevel(sampleCues[0], 130)).toBeCloseTo(1.0);
   });
 });

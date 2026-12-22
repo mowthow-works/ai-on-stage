@@ -1,0 +1,505 @@
+use crate::emotion::strip_emotion_tags_for_speech;
+use crate::store::{PostRecord, SpeechResultRecord, ThreadDetail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const TIMELINE_SCHEMA_VERSION: u32 = 1;
+pub const INTER_CUE_GAP_MS: u64 = 450;
+pub const LIP_SYNC_STEP_MS: u64 = 60;
+pub const MAX_LIP_SYNC_FRAMES_PER_CUE: usize = 200;
+
+const FALLBACK_COLORS: &[&str] = &[
+    "#38bdf8", "#fb923c", "#a78bfa", "#34d399", "#f472b6", "#facc15",
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct ParticipantVisualMeta {
+    pub accent_color: String,
+    pub voice_id: String,
+    pub avatar_label: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TimelineParticipant {
+    pub participant_id: String,
+    pub display_name: String,
+    pub accent_color: String,
+    pub avatar_label: String,
+    pub voice_id: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TimelineCue {
+    pub cue_index: usize,
+    pub post_id: String,
+    pub res_no: u32,
+    pub speaker: String,
+    pub speaker_name: String,
+    pub accent_color: String,
+    pub voice_id: String,
+    pub is_demo: bool,
+    pub emotion_tags: Vec<String>,
+    pub subtitle_text: String,
+    pub body: String,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub speech_status: Option<String>,
+    pub speech_reason: Option<String>,
+    pub lip_sync_step_ms: u64,
+    pub lip_sync_track: Vec<u8>,
+    pub background_theme: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TimelineStopped {
+    pub reason: String,
+    pub sub_reason: Option<String>,
+    pub possible_sent: bool,
+    pub detail: String,
+    pub round: u32,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ReplayTimeline {
+    pub schema_version: u32,
+    pub thread_id: String,
+    pub title: String,
+    pub topic: String,
+    pub mode: String,
+    pub created_at: String,
+    pub total_duration_ms: u64,
+    pub total_post_count: usize,
+    pub participants: Vec<TimelineParticipant>,
+    pub cues: Vec<TimelineCue>,
+    pub stopped: Option<TimelineStopped>,
+}
+
+/// `#RGB` または `#RRGGBB` 形式の色コードのみ許可し、不正値はフォールバック色を返す。
+pub fn sanitize_hex_color(raw: &str, fallback_seed: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_string();
+        }
+    }
+    let idx = fallback_seed
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
+        % FALLBACK_COLORS.len();
+    FALLBACK_COLORS[idx].to_string()
+}
+
+/// voice_id を安全な短い識別子へ正規化する。
+pub fn sanitize_voice_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "mio".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 感情タグ列からステージ背景テーマを決定する。
+pub fn resolve_background_theme(emotion_tags: &[String]) -> &'static str {
+    for tag in emotion_tags {
+        match tag.as_str() {
+            "serious" | "warning" | "alert" | "angry" | "sad" | "thinking" | "tense" => {
+                return "serious_focus";
+            }
+            _ => {}
+        }
+    }
+    for tag in emotion_tags {
+        match tag.as_str() {
+            "happy" | "gentle" | "excited" | "warm" | "joy" | "laugh" | "cheerful" => {
+                return "warm_talk";
+            }
+            _ => {}
+        }
+    }
+    "stage_dark"
+}
+
+/// 文字数ベースの発話時間推定（speech_result.duration_ms が無い場合のフォールバック）。
+pub fn estimate_duration_ms(subtitle_text: &str) -> u64 {
+    let char_count = subtitle_text.chars().count() as u64;
+    (1200 + char_count.saturating_mul(130)).clamp(1500, 12_000)
+}
+
+/// 字幕テキストと再生時間から決定論的な口パク包絡（0..=10, 60ms刻み, 最大200フレーム）を生成する。
+pub fn build_deterministic_lip_sync(subtitle_text: &str, duration_ms: u64) -> Vec<u8> {
+    let raw_frames = ((duration_ms + LIP_SYNC_STEP_MS - 1) / LIP_SYNC_STEP_MS).max(1) as usize;
+    let frame_count = raw_frames.min(MAX_LIP_SYNC_FRAMES_PER_CUE);
+    let chars: Vec<char> = subtitle_text.chars().collect();
+    if chars.is_empty() {
+        return vec![0; frame_count];
+    }
+
+    let mut track = Vec::with_capacity(frame_count);
+    for idx in 0..frame_count {
+        if idx + 1 == frame_count && frame_count > 2 {
+            track.push(0);
+            continue;
+        }
+        let char_idx = (idx * chars.len()) / frame_count;
+        let ch = chars[char_idx.min(chars.len() - 1)];
+        let base: u8 = if ch.is_whitespace() {
+            0
+        } else if matches!(
+            ch,
+            '。' | '、' | '！' | '？' | '.' | ',' | '!' | '?' | '…' | '・' | '「' | '」' | '(' | ')' | '（' | '）'
+        ) {
+            1
+        } else {
+            let code = ch as u32;
+            let wave = ((idx as u32).wrapping_mul(5).wrapping_add(code)) % 7;
+            // 発話フレームは 4..=10 の範囲で自然な開閉リズムを作る
+            let level = 4 + wave as u8;
+            if idx % 4 == 3 {
+                level.saturating_sub(2)
+            } else {
+                level
+            }
+        };
+        let clamped = if idx == 0 && frame_count > 2 {
+            base.min(5)
+        } else {
+            base.min(10)
+        };
+        track.push(clamped);
+    }
+    track
+}
+
+fn find_best_speech_result<'a>(
+    post: &PostRecord,
+    speech_results: &'a [SpeechResultRecord],
+) -> Option<&'a SpeechResultRecord> {
+    let mut fallback: Option<&'a SpeechResultRecord> = None;
+    for sr in speech_results {
+        if sr.post_id == post.post_id || (sr.res_no == post.res_no && sr.speaker == post.speaker) {
+            if sr.status == "completed" && sr.duration_ms.unwrap_or(0) > 0 {
+                return Some(sr);
+            }
+            fallback = Some(sr);
+        }
+    }
+    fallback
+}
+
+/// JSONL正本の `ThreadDetail` から決定論的な振り返りタイムラインを構築する（読み取り専用）。
+pub fn build_replay_timeline(
+    detail: &ThreadDetail,
+    visual_meta: &HashMap<String, ParticipantVisualMeta>,
+) -> ReplayTimeline {
+    let mut participants_map: HashMap<String, TimelineParticipant> = HashMap::new();
+    let mut participant_order: Vec<String> = Vec::new();
+
+    // thread_created に記録された参加者順を優先して登録
+    for pid in &detail.meta.participants {
+        let display_name = detail
+            .meta
+            .display_names
+            .get(pid)
+            .cloned()
+            .unwrap_or_else(|| pid.clone());
+        let vm = visual_meta.get(pid);
+        let accent_color = sanitize_hex_color(
+            vm.map(|v| v.accent_color.as_str()).unwrap_or(""),
+            pid,
+        );
+        let voice_id = sanitize_voice_id(vm.map(|v| v.voice_id.as_str()).unwrap_or("mio"));
+        let avatar_label = vm
+            .map(|v| v.avatar_label.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(2).collect())
+            .unwrap_or_else(|| {
+                display_name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "A".to_string())
+            });
+        participants_map.insert(
+            pid.clone(),
+            TimelineParticipant {
+                participant_id: pid.clone(),
+                display_name,
+                accent_color,
+                avatar_label,
+                voice_id,
+            },
+        );
+        participant_order.push(pid.clone());
+    }
+
+    let mut cues: Vec<TimelineCue> = Vec::with_capacity(detail.posts.len());
+    let mut cursor_ms: u64 = 0;
+
+    for (idx, post) in detail.posts.iter().enumerate() {
+        let vm = visual_meta.get(&post.speaker);
+        let snapshot_voice = post
+            .voice_snapshot
+            .get("voice_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let voice_id = if !snapshot_voice.trim().is_empty() {
+            sanitize_voice_id(snapshot_voice)
+        } else if let Some(v) = vm {
+            sanitize_voice_id(&v.voice_id)
+        } else {
+            "mio".to_string()
+        };
+
+        let entry = participants_map
+            .entry(post.speaker.clone())
+            .or_insert_with(|| {
+                participant_order.push(post.speaker.clone());
+                let accent_color = sanitize_hex_color(
+                    vm.map(|v| v.accent_color.as_str()).unwrap_or(""),
+                    &post.speaker,
+                );
+                let avatar_label = vm
+                    .map(|v| v.avatar_label.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(2).collect())
+                    .unwrap_or_else(|| {
+                        post.speaker_name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "A".to_string())
+                    });
+                TimelineParticipant {
+                    participant_id: post.speaker.clone(),
+                    display_name: post.speaker_name.clone(),
+                    accent_color,
+                    avatar_label,
+                    voice_id: voice_id.clone(),
+                }
+            });
+
+        let accent_color = entry.accent_color.clone();
+
+        let stripped = strip_emotion_tags_for_speech(&post.body);
+        let subtitle_text = if stripped.trim().is_empty() {
+            post.body.trim().to_string()
+        } else {
+            stripped
+        };
+
+        let speech_rec = find_best_speech_result(post, &detail.speech_results);
+        let duration_ms = speech_rec
+            .and_then(|sr| sr.duration_ms)
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms.clamp(600, 120_000))
+            .unwrap_or_else(|| estimate_duration_ms(&subtitle_text));
+
+        let speech_status = post
+            .speech_status
+            .clone()
+            .or_else(|| speech_rec.map(|sr| sr.status.clone()));
+        let speech_reason = post
+            .speech_reason
+            .clone()
+            .or_else(|| speech_rec.and_then(|sr| sr.reason.clone()));
+
+        let lip_sync_track = build_deterministic_lip_sync(&subtitle_text, duration_ms);
+        let background_theme = resolve_background_theme(&post.emotion_tags).to_string();
+
+        cues.push(TimelineCue {
+            cue_index: idx,
+            post_id: post.post_id.clone(),
+            res_no: post.res_no,
+            speaker: post.speaker.clone(),
+            speaker_name: post.speaker_name.clone(),
+            accent_color,
+            voice_id,
+            is_demo: post.is_demo,
+            emotion_tags: post.emotion_tags.clone(),
+            subtitle_text,
+            body: post.body.clone(),
+            start_ms: cursor_ms,
+            duration_ms,
+            speech_status,
+            speech_reason,
+            lip_sync_step_ms: LIP_SYNC_STEP_MS,
+            lip_sync_track,
+            background_theme,
+            created_at: post.created_at.clone(),
+        });
+
+        cursor_ms = cursor_ms
+            .saturating_add(duration_ms)
+            .saturating_add(INTER_CUE_GAP_MS);
+    }
+
+    let total_duration_ms = cues
+        .last()
+        .map(|c| c.start_ms.saturating_add(c.duration_ms))
+        .unwrap_or(0);
+
+    let participants = participant_order
+        .into_iter()
+        .filter_map(|pid| participants_map.remove(&pid))
+        .collect();
+
+    let stopped = detail.stopped.as_ref().map(|s| TimelineStopped {
+        reason: s.reason.clone(),
+        sub_reason: s.sub_reason.clone(),
+        possible_sent: s.possible_sent,
+        detail: s.detail.clone(),
+        round: s.round,
+        created_at: s.created_at.clone(),
+    });
+
+    ReplayTimeline {
+        schema_version: TIMELINE_SCHEMA_VERSION,
+        thread_id: detail.meta.thread_id.clone(),
+        title: detail.meta.title.clone(),
+        topic: detail.meta.topic.clone(),
+        mode: detail.meta.mode.clone(),
+        created_at: detail.meta.created_at.clone(),
+        total_duration_ms,
+        total_post_count: detail.posts.len(),
+        participants,
+        cues,
+        stopped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{ConversationStore, NewPostInput, NewSpeechResultInput};
+    use serde_json::json;
+    use std::fs;
+    use uuid::Uuid;
+
+    fn temp_store() -> (ConversationStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("aionstage_tl_{}", Uuid::new_v4().simple()));
+        (ConversationStore::new(dir.clone()), dir)
+    }
+
+    #[test]
+    fn builds_deterministic_timeline_with_speech_duration_and_fallback() {
+        let (store, dir) = temp_store();
+        let mut names = HashMap::new();
+        names.insert("p_mio".to_string(), "ミオ".to_string());
+        names.insert("p_yamato".to_string(), "ヤマト".to_string());
+        let meta = store
+            .create_thread(
+                "タイムライン検証",
+                "stage_relay",
+                vec!["p_mio".to_string(), "p_yamato".to_string()],
+                names,
+                3,
+                json!({}),
+            )
+            .unwrap();
+
+        let p1 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: Some("p_yamato".to_string()),
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[happy] こんにちは！テスト発言だよ。".to_string(),
+                raw_text: "[happy] こんにちは！テスト発言だよ。".to_string(),
+                voice_snapshot: json!({ "engine": "chibi-tts", "voice_id": "mio" }),
+                speech_enabled: true,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: true,
+                source_kind: "local_demo".to_string(),
+            })
+            .unwrap();
+
+        store
+            .append_speech_result(NewSpeechResultInput {
+                thread_id: meta.thread_id.clone(),
+                post_id: p1.post_id.clone(),
+                res_no: p1.res_no,
+                speaker: "p_mio".to_string(),
+                engine: "chibi-tts".to_string(),
+                voice_id: "mio".to_string(),
+                speech_started_at: None,
+                speech_ended_at: None,
+                duration_ms: Some(2400),
+                status: "completed".to_string(),
+                reason: None,
+            })
+            .unwrap();
+
+        let _p2 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_yamato".to_string(),
+                speaker_name: "ヤマト".to_string(),
+                target: Some("p_mio".to_string()),
+                reply_to_post_id: Some(p1.post_id.clone()),
+                mentions: vec![],
+                body: "[serious] 了解。音声なしフォールバック時間を確認しよう。".to_string(),
+                raw_text: "[serious] 了解。音声なしフォールバック時間を確認しよう。".to_string(),
+                voice_snapshot: json!({ "engine": "chibi-tts", "voice_id": "yamato" }),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        let tl = build_replay_timeline(&detail, &HashMap::new());
+        assert_eq!(tl.schema_version, TIMELINE_SCHEMA_VERSION);
+        assert_eq!(tl.cues.len(), 2);
+        assert_eq!(tl.cues[0].start_ms, 0);
+        assert_eq!(tl.cues[0].duration_ms, 2400);
+        assert_eq!(tl.cues[0].subtitle_text, "こんにちは！テスト発言だよ。");
+        assert_eq!(tl.cues[0].background_theme, "warm_talk");
+        assert_eq!(tl.cues[0].voice_id, "mio");
+
+        assert_eq!(tl.cues[1].start_ms, 2400 + INTER_CUE_GAP_MS);
+        assert_eq!(
+            tl.cues[1].duration_ms,
+            estimate_duration_ms(&tl.cues[1].subtitle_text)
+        );
+        assert_eq!(tl.cues[1].background_theme, "serious_focus");
+        assert_eq!(tl.cues[1].voice_id, "yamato");
+        assert_eq!(
+            tl.total_duration_ms,
+            tl.cues[1].start_ms + tl.cues[1].duration_ms
+        );
+
+        for cue in &tl.cues {
+            assert!(!cue.lip_sync_track.is_empty());
+            assert!(cue.lip_sync_track.len() <= MAX_LIP_SYNC_FRAMES_PER_CUE);
+            assert!(cue.lip_sync_track.iter().all(|v| *v <= 10));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_colors_against_css_injection() {
+        assert_eq!(sanitize_hex_color("#ff6600", "a"), "#ff6600");
+        assert_eq!(sanitize_hex_color("#0af", "a"), "#0af");
+        let safe = sanitize_hex_color("red; background:url(javascript:alert(1))", "p_1");
+        assert!(safe.starts_with('#'));
+        assert_eq!(safe.len(), 7);
+    }
+}

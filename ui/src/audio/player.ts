@@ -36,6 +36,10 @@ export class ChibiSpeechPlayer {
   private progressTimer: number | null = null;
   private pending = new Map<string, PendingSynth>();
   private simulateNextFailure = false;
+  private replaySeq = 0;
+  private activeReplaySpeechId: string | null = null;
+  private activeReplaySource: AudioBufferSourceNode | null = null;
+  private replayRafId: number | null = null;
 
   constructor(private readonly callbacks: SpeechPlayerCallbacks) {}
 
@@ -211,6 +215,136 @@ export class ChibiSpeechPlayer {
       }
     }
     this.stopLocalPlaybackOnly();
+  }
+
+  /**
+   * 振り返り再生用の読み取り専用音声合成・再生（JSONL speech_result への報告は一切行わない）。
+   * シーク・一時停止・停止時は `stopReplayAudio()` で即座に中断される。
+   */
+  public async playReplayCue(
+    cueKey: string,
+    speakerId: string,
+    text: string,
+    voiceId: string,
+    hooks?: {
+      onAudioStart?: (durationMs: number) => void;
+      onAudioError?: (detail: string) => void;
+    },
+  ): Promise<"completed" | "cancelled" | "error"> {
+    this.stopReplayAudio();
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return "completed";
+    }
+    const seq = ++this.replaySeq;
+    const speechId = `replay_${seq}_${cueKey}`;
+    this.activeReplaySpeechId = speechId;
+
+    try {
+      const synth = await this.requestSynthesize(speechId, trimmed, voiceId || "mio", false);
+      if (this.replaySeq !== seq || this.activeReplaySpeechId !== speechId) {
+        return "cancelled";
+      }
+
+      const ctx = this.ensureAudioContext();
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+      if (this.replaySeq !== seq || this.activeReplaySpeechId !== speechId) {
+        return "cancelled";
+      }
+
+      const buffer = ctx.createBuffer(1, synth.audio.length, synth.sampleRate);
+      buffer.copyToChannel(new Float32Array(synth.audio), 0);
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      this.activeReplaySource = source;
+
+      const startedAt = ctx.currentTime;
+      hooks?.onAudioStart?.(synth.durationMs);
+
+      const outcome = await new Promise<"completed" | "cancelled">((resolve) => {
+        let finished = false;
+        const finish = (res: "completed" | "cancelled") => {
+          if (finished) return;
+          finished = true;
+          if (this.replayRafId !== null) {
+            window.cancelAnimationFrame(this.replayRafId);
+            this.replayRafId = null;
+          }
+          if (this.activeReplaySource === source) {
+            this.activeReplaySource = null;
+          }
+          this.callbacks.onLipSyncLevel(null, 0);
+          resolve(res);
+        };
+
+        source.onended = () => {
+          finish(this.replaySeq === seq ? "completed" : "cancelled");
+        };
+
+        const tickLipSync = () => {
+          if (finished || this.replaySeq !== seq) {
+            finish("cancelled");
+            return;
+          }
+          const elapsedMs = Math.max(0, (ctx.currentTime - startedAt) * 1000);
+          const idx = Math.floor(elapsedMs / 20);
+          const level = idx >= 0 && idx < synth.envelope.length ? synth.envelope[idx] : 0;
+          this.callbacks.onLipSyncLevel(speakerId, level);
+          this.replayRafId = window.requestAnimationFrame(tickLipSync);
+        };
+
+        source.start(0);
+        this.replayRafId = window.requestAnimationFrame(tickLipSync);
+      });
+
+      if (this.activeReplaySpeechId === speechId) {
+        this.activeReplaySpeechId = null;
+      }
+      return outcome;
+    } catch (err) {
+      if (this.replaySeq !== seq) {
+        return "cancelled";
+      }
+      if (this.activeReplaySpeechId === speechId) {
+        this.activeReplaySpeechId = null;
+      }
+      this.callbacks.onLipSyncLevel(null, 0);
+      hooks?.onAudioError?.(err instanceof Error ? err.message : String(err));
+      return "error";
+    }
+  }
+
+  /** 振り返り再生の音声合成・再生を即座にキャンセル・停止する。 */
+  public stopReplayAudio(): void {
+    this.replaySeq += 1;
+    const cancellingId = this.activeReplaySpeechId;
+    this.activeReplaySpeechId = null;
+    if (cancellingId) {
+      const slot = this.pending.get(cancellingId);
+      if (slot) {
+        this.pending.delete(cancellingId);
+        slot.reject(new Error("replay_cancelled"));
+      }
+    }
+    if (this.replayRafId !== null) {
+      window.cancelAnimationFrame(this.replayRafId);
+      this.replayRafId = null;
+    }
+    if (this.activeReplaySource) {
+      try {
+        this.activeReplaySource.onended = null;
+        this.activeReplaySource.stop();
+        this.activeReplaySource.disconnect();
+      } catch {
+        // 既に停止済みの場合を無視
+      }
+      this.activeReplaySource = null;
+    }
+    this.callbacks.onLipSyncLevel(null, 0);
   }
 
   private requestSynthesize(
