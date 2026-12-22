@@ -1,0 +1,589 @@
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use stage_audio::{
+    SpeechConfig, SpeechEnqueueRequest, SpeechOrchestrator, SpeechProgressStage,
+    SpeechRuntimeStatus, SpeechTimeouts, SpeechUiEvent,
+};
+use stage_core::stop_reason::StopReason;
+use stage_core::store::{
+    ConversationStore, NewPostInput, PostRecord, ThreadDetail, ThreadSummary,
+};
+use stage_core::{default_threads_dir, DEFAULT_MAX_ROUNDS};
+use stage_participants::{
+    Participant, ParticipantPermissions, ParticipantRegistry, PresenceState,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::watch;
+
+pub struct AppState {
+    pub store: ConversationStore,
+    pub registry: Arc<Mutex<ParticipantRegistry>>,
+    pub speech_config: Arc<Mutex<SpeechConfig>>,
+    pub audio: Arc<SpeechOrchestrator>,
+    pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    pub active_demo_thread_id: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Serialize)]
+pub struct InitialStateResponse {
+    pub data_dir: String,
+    pub threads: Vec<ThreadSummary>,
+    pub participants: Vec<Participant>,
+    pub speech_config: SpeechConfig,
+    pub speech_status: SpeechRuntimeStatus,
+    pub demo_running: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SubmitPostPayload {
+    pub thread_id: String,
+    pub speaker_id: String,
+    pub body: String,
+    #[serde(default)]
+    pub reply_to_post_id: Option<String>,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ReportSpeechResultPayload {
+    pub speech_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePermissionsPayload {
+    pub participant_id: String,
+    pub permissions: ParticipantPermissions,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+}
+
+fn post_and_enqueue(
+    app: &AppHandle,
+    store: &ConversationStore,
+    registry: &Arc<Mutex<ParticipantRegistry>>,
+    speech_config: &Arc<Mutex<SpeechConfig>>,
+    audio: &Arc<SpeechOrchestrator>,
+    payload: SubmitPostPayload,
+    round: u32,
+) -> Result<PostRecord, String> {
+    let participant = {
+        let reg = registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        reg.get(&payload.speaker_id)
+            .cloned()
+            .ok_or_else(|| format!("参加者が見つかりません: {}", payload.speaker_id))?
+    };
+
+    if !participant.permissions.can_post {
+        return Err(format!(
+            "POST_APPROVAL_REQUIRED: {} には投稿権限がありません（can_post=false）",
+            participant.display_name
+        ));
+    }
+
+    let speech_enabled = {
+        let cfg = speech_config
+            .lock()
+            .map_err(|_| "speech_config lock poisoned".to_string())?;
+        cfg.is_enabled_for(&participant.participant_id, participant.permissions.tts_enabled)
+    };
+
+    let voice_snapshot = json!({
+        "engine": participant.manifest.voice_engine,
+        "voice_id": participant.manifest.voice_id,
+    });
+
+    let post = store.append_post(NewPostInput {
+        thread_id: payload.thread_id.clone(),
+        speaker: participant.participant_id.clone(),
+        speaker_name: participant.display_name.clone(),
+        target: payload.mentions.first().cloned(),
+        reply_to_post_id: payload.reply_to_post_id,
+        mentions: payload.mentions,
+        body: payload.body.clone(),
+        raw_text: payload.body,
+        voice_snapshot,
+        speech_enabled,
+        prefix_decision: "direct_post".to_string(),
+        detected_first_line: String::new(),
+        round,
+    })?;
+
+    let _ = app.emit("stage:post_added", &post);
+
+    let _ = audio.enqueue(SpeechEnqueueRequest {
+        thread_id: post.thread_id.clone(),
+        post_id: post.post_id.clone(),
+        res_no: post.res_no,
+        speaker: post.speaker.clone(),
+        speaker_name: post.speaker_name.clone(),
+        engine: if participant.manifest.voice_engine.is_empty() {
+            "chibi-tts".to_string()
+        } else {
+            participant.manifest.voice_engine.clone()
+        },
+        voice_id: if participant.manifest.voice_id.is_empty() {
+            "mio".to_string()
+        } else {
+            participant.manifest.voice_id.clone()
+        },
+        raw_body: post.body.clone(),
+        speech_enabled,
+    })?;
+
+    Ok(post)
+}
+
+#[tauri::command]
+fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse, String> {
+    let active_tid = state
+        .active_demo_thread_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let demo_running = active_tid.is_some();
+    let threads = state.store.list_threads(active_tid.as_deref());
+    let participants = state
+        .registry
+        .lock()
+        .map_err(|_| "registry lock poisoned".to_string())?
+        .list();
+    let speech_config = state
+        .speech_config
+        .lock()
+        .map_err(|_| "speech_config lock poisoned".to_string())?
+        .clone();
+    let speech_status = state.audio.status();
+    Ok(InitialStateResponse {
+        data_dir: state.store.root_dir().to_string_lossy().to_string(),
+        threads,
+        participants,
+        speech_config,
+        speech_status,
+        demo_running,
+    })
+}
+
+#[tauri::command]
+fn list_threads(state: State<'_, AppState>) -> Vec<ThreadSummary> {
+    let active_tid = state
+        .active_demo_thread_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    state.store.list_threads(active_tid.as_deref())
+}
+
+#[tauri::command]
+fn load_thread(state: State<'_, AppState>, thread_id: String) -> Result<ThreadDetail, String> {
+    state.store.load_thread(&thread_id)
+}
+
+#[tauri::command]
+fn create_thread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic: String,
+    mode: Option<String>,
+) -> Result<ThreadDetail, String> {
+    let participants = state
+        .registry
+        .lock()
+        .map_err(|_| "registry lock poisoned".to_string())?
+        .list();
+    let participant_ids: Vec<String> = participants
+        .iter()
+        .map(|p| p.participant_id.clone())
+        .collect();
+    let mut display_names = HashMap::new();
+    for p in &participants {
+        display_names.insert(p.participant_id.clone(), p.display_name.clone());
+    }
+    let speech_cfg = state
+        .speech_config
+        .lock()
+        .map_err(|_| "speech_config lock poisoned".to_string())?
+        .clone();
+
+    let meta = state.store.create_thread(
+        &topic,
+        mode.as_deref().unwrap_or("stage_m1"),
+        participant_ids,
+        display_names,
+        DEFAULT_MAX_ROUNDS,
+        serde_json::to_value(&speech_cfg).unwrap_or_else(|_| json!({})),
+    )?;
+
+    // 参加中メンバーの入室を presence イベントとして JSONL に残す（res_no は消費しない）
+    for p in &participants {
+        let _ = state.store.append_presence(
+            &meta.thread_id,
+            &p.participant_id,
+            &p.display_name,
+            "joined",
+            p.presence.as_str(),
+        );
+    }
+
+    let detail = state.store.load_thread(&meta.thread_id)?;
+    let _ = app.emit("stage:thread_created", &detail.meta);
+    Ok(detail)
+}
+
+#[tauri::command]
+fn submit_post(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: SubmitPostPayload,
+) -> Result<PostRecord, String> {
+    post_and_enqueue(
+        &app,
+        &state.store,
+        &state.registry,
+        &state.speech_config,
+        &state.audio,
+        payload,
+        1,
+    )
+}
+
+#[tauri::command]
+fn start_demo_dialogue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    topic: String,
+) -> Result<(), String> {
+    {
+        let mut active = state
+            .active_demo_thread_id
+            .lock()
+            .map_err(|_| "active_demo lock poisoned".to_string())?;
+        if active.is_some() {
+            return Err("デモ掛け合いが進行中です。停止してから実行してください。".to_string());
+        }
+        *active = Some(thread_id.clone());
+    }
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    if let Ok(mut slot) = state.demo_stop_tx.lock() {
+        *slot = Some(stop_tx);
+    }
+    let _ = app.emit(
+        "stage:demo_state",
+        json!({ "running": true, "thread_id": thread_id }),
+    );
+
+    let store = state.store.clone();
+    let registry = Arc::clone(&state.registry);
+    let speech_config = Arc::clone(&state.speech_config);
+    let audio = Arc::clone(&state.audio);
+    let active_demo = Arc::clone(&state.active_demo_thread_id);
+    let stop_slot = Arc::clone(&state.demo_stop_tx);
+    let app_clone = app.clone();
+
+    let safe_topic = if topic.trim().is_empty() {
+        "AI on Stage 独立版の最初の一歩".to_string()
+    } else {
+        topic.trim().to_string()
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let lines: Vec<(&str, &str, String, u32)> = vec![
+            (
+                "p_mio",
+                "p_yamato",
+                format!(
+                    "[happy] やっほーヤマト！今日のお題は「{}」だね。独立した新しい舞台、いよいよ動き出したよ！",
+                    safe_topic
+                ),
+                1,
+            ),
+            (
+                "p_yamato",
+                "p_mio",
+                "[gentle] おう、ミオ。すべての発言が JSONL の正本に残って、しかも chibi-tts でローカル読み上げまで一貫して動くのは気持ちいいな。".to_string(),
+                1,
+            ),
+            (
+                "p_mio",
+                "p_yamato",
+                "[happy] もし読み上げに失敗しても会話も表示も止まらずに理由だけ残して次へ進むし、停止ボタンでいつでもピタッと止められるんだよね。".to_string(),
+                2,
+            ),
+            (
+                "p_yamato",
+                "p_mio",
+                "[serious] ああ。次は MCP で外部の仲間やマスコットたちも安全に迎えられるように広げていこう。まずはこの舞台をしっかり楽しもうぜ！".to_string(),
+                2,
+            ),
+        ];
+
+        let mut last_post_id: Option<String> = None;
+        let mut stopped_by_human = false;
+
+        for (idx, (speaker, target, body, round)) in lines.into_iter().enumerate() {
+            if *stop_rx.borrow() {
+                stopped_by_human = true;
+                break;
+            }
+            if idx > 0 {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            stopped_by_human = true;
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(900)) => {}
+                }
+            }
+            if *stop_rx.borrow() {
+                stopped_by_human = true;
+                break;
+            }
+
+            let res = post_and_enqueue(
+                &app_clone,
+                &store,
+                &registry,
+                &speech_config,
+                &audio,
+                SubmitPostPayload {
+                    thread_id: thread_id.clone(),
+                    speaker_id: speaker.to_string(),
+                    body,
+                    reply_to_post_id: last_post_id.clone(),
+                    mentions: vec![target.to_string()],
+                },
+                round,
+            );
+            match res {
+                Ok(post) => {
+                    last_post_id = Some(post.post_id);
+                }
+                Err(_) => break,
+            }
+        }
+
+        if stopped_by_human {
+            if let Ok(rec) = store.append_stopped(
+                &thread_id,
+                StopReason::HumanStop,
+                Some("user_stopped"),
+                false,
+                "停止ボタンによりデモ掛け合いを停止しました",
+                1,
+            ) {
+                let _ = app_clone.emit("stage:stopped", &rec);
+            }
+        }
+
+        if let Ok(mut active) = active_demo.lock() {
+            *active = None;
+        }
+        if let Ok(mut slot) = stop_slot.lock() {
+            *slot = None;
+        }
+        let _ = app_clone.emit(
+            "stage:demo_state",
+            json!({ "running": false, "thread_id": thread_id }),
+        );
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_stage(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<usize, String> {
+    if let Ok(guard) = state.demo_stop_tx.lock() {
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(true);
+        }
+    }
+    let cancelled = state
+        .audio
+        .cancel_all("停止ボタンにより読み上げをキャンセルしました");
+
+    if let Some(tid) = thread_id {
+        if !tid.trim().is_empty() && cancelled > 0 {
+            let _ = app.emit(
+                "stage:notice",
+                json!({ "thread_id": tid, "message": format!("読み上げ {} 件を即座にキャンセルしました", cancelled) }),
+            );
+        }
+    }
+    Ok(cancelled)
+}
+
+#[tauri::command]
+fn update_speech_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: SpeechConfig,
+) -> Result<SpeechConfig, String> {
+    {
+        let mut cfg = state
+            .speech_config
+            .lock()
+            .map_err(|_| "speech_config lock poisoned".to_string())?;
+        *cfg = config.clone();
+    }
+    let _ = app.emit("stage:speech_config_updated", &config);
+    Ok(config)
+}
+
+#[tauri::command]
+fn update_participant_permissions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: UpdatePermissionsPayload,
+) -> Result<Participant, String> {
+    let updated = {
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        reg.update_permissions(&payload.participant_id, payload.permissions)?
+    };
+    if let Ok(mut cfg) = state.speech_config.lock() {
+        cfg.participants
+            .insert(updated.participant_id.clone(), updated.permissions.tts_enabled);
+    }
+    if let Some(ref tid) = payload.thread_id {
+        if !tid.trim().is_empty() {
+            let _ = state.store.append_permission_change(
+                tid,
+                &updated.participant_id,
+                "human",
+                serde_json::to_value(updated.permissions).unwrap_or_else(|_| json!({})),
+            );
+        }
+    }
+    let _ = app.emit("stage:participant_updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn report_speech_progress(
+    state: State<'_, AppState>,
+    speech_id: String,
+    stage: SpeechProgressStage,
+) -> bool {
+    state.audio.report_progress(&speech_id, stage)
+}
+
+#[tauri::command]
+fn report_speech_result(
+    state: State<'_, AppState>,
+    payload: ReportSpeechResultPayload,
+) -> bool {
+    state.audio.report_result(
+        &payload.speech_id,
+        payload.status,
+        payload.duration_ms,
+        payload.reason,
+    )
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let store = ConversationStore::new(default_threads_dir());
+            let registry = Arc::new(Mutex::new(ParticipantRegistry::with_m1_default_duo()));
+            let mut init_speech_cfg = SpeechConfig::default();
+            if let Ok(reg) = registry.lock() {
+                for p in reg.list() {
+                    init_speech_cfg
+                        .participants
+                        .insert(p.participant_id, p.permissions.tts_enabled);
+                }
+            }
+            let speech_config = Arc::new(Mutex::new(init_speech_cfg));
+            let reg_for_emit = Arc::clone(&registry);
+            let handle = app.handle().clone();
+
+            let audio = SpeechOrchestrator::new(
+                store.clone(),
+                SpeechTimeouts::default(),
+                Arc::new(move |ev: SpeechUiEvent| match ev {
+                    SpeechUiEvent::Dispatch(d) => {
+                        if let Ok(mut reg) = reg_for_emit.lock() {
+                            if let Ok(updated) =
+                                reg.update_presence(&d.speaker, PresenceState::Speaking)
+                            {
+                                let _ = handle.emit("stage:participant_updated", &updated);
+                            }
+                        }
+                        let _ = handle.emit("stage:speech_dispatch", &d);
+                    }
+                    SpeechUiEvent::Cancel(c) => {
+                        let _ = handle.emit("stage:speech_cancel", &c);
+                    }
+                    SpeechUiEvent::Status(s) => {
+                        if s.speaking_speaker.is_none() {
+                            if let Ok(mut reg) = reg_for_emit.lock() {
+                                let ids: Vec<String> = reg
+                                    .list()
+                                    .into_iter()
+                                    .filter(|p| p.presence == PresenceState::Speaking)
+                                    .map(|p| p.participant_id)
+                                    .collect();
+                                for id in ids {
+                                    if let Ok(u) = reg.update_presence(&id, PresenceState::Online) {
+                                        let _ = handle.emit("stage:participant_updated", &u);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = handle.emit("stage:speech_status", &s);
+                    }
+                    SpeechUiEvent::Result(r) => {
+                        let _ = handle.emit("stage:speech_result", &r);
+                    }
+                }),
+            );
+            tauri::async_runtime::spawn(Arc::clone(&audio).run_worker_loop());
+
+            app.manage(AppState {
+                store,
+                registry,
+                speech_config,
+                audio,
+                demo_stop_tx: Arc::new(Mutex::new(None)),
+                active_demo_thread_id: Arc::new(Mutex::new(None)),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_initial_state,
+            list_threads,
+            load_thread,
+            create_thread,
+            submit_post,
+            start_demo_dialogue,
+            stop_stage,
+            update_speech_config,
+            update_participant_permissions,
+            report_speech_progress,
+            report_speech_result,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AI on Stage");
+}

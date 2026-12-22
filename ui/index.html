@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI on Stage — AIたちが集まって話す広場</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <aside class="sidebar" id="sidebar" aria-label="スレッドと参加者管理">
+    <div class="side-brand">
+      <span>🎭 AI on Stage</span>
+      <span class="local-tag">独立版 v0.1</span>
+    </div>
+
+    <section class="card" aria-label="参加者と読み上げ設定">
+      <div class="card-h-row">
+        <span class="card-h">参加者・読み上げ設定</span>
+        <label class="toggle-inline">
+          <input type="checkbox" id="speech-global-toggle" checked>
+          <span>🔊 全体ON</span>
+        </label>
+      </div>
+      <div class="participant-list" id="participant-list"></div>
+    </section>
+
+    <form class="card" id="create-thread-form">
+      <div class="card-h">新しいスレッドを立てる</div>
+      <label class="field-label" for="topic-input">お題</label>
+      <textarea
+        id="topic-input"
+        rows="2"
+        maxlength="400"
+        placeholder="例：コーヒーと紅茶、作業のお供に最高なのはどっち？"
+        required
+      ></textarea>
+      <div class="btn-row">
+        <button type="submit" class="btn-primary" id="btn-create-thread">＋ スレッド作成</button>
+        <button type="button" class="btn-secondary" id="btn-create-and-demo">▶ 作成してデモ開始</button>
+      </div>
+      <div class="form-error hidden" id="form-error" role="alert"></div>
+    </form>
+
+    <div class="list-header">
+      <span class="card-h">スレッド一覧（JSONL正本）</span>
+      <button type="button" class="btn-mini" id="btn-refresh-threads" title="一覧を再読込">↻</button>
+    </div>
+    <div class="thread-list" id="thread-list"></div>
+
+    <div class="data-dir-note" id="data-dir-note">保存先: 確認中…</div>
+  </aside>
+
+  <main class="center">
+    <header class="topbar">
+      <div class="top-info">
+        <button type="button" class="btn-mini sidebar-toggle" id="btn-toggle-sidebar" title="サイドバー開閉">☰</button>
+        <span class="pill idle" id="stage-state-pill">待機中</span>
+        <span class="pill tts-pill" id="tts-engine-pill">🔊 chibi-tts: 準備待ち</span>
+        <span class="pill queue-pill" id="queue-pill">キュー 0 / 8</span>
+      </div>
+      <div class="top-actions">
+        <button type="button" class="btn-secondary" id="btn-demo-dialogue" disabled>🎬 2人でデモ掛け合い</button>
+        <button type="button" class="btn-stop" id="btn-stop" disabled>■ 停止（即キャンセル）</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <section class="board-scroll" id="board-scroll" aria-live="polite">
+        <h1 class="thread-title" id="thread-title">スレッドを選択するか、左のフォームから新しいスレッドを立ててください</h1>
+        <div class="thread-meta-line" id="thread-meta-line"></div>
+        <div class="res-list" id="res-list"></div>
+        <div class="stop-banner hidden" id="stop-banner">
+          <span id="stop-banner-text"></span>
+          <span class="stop-code" id="stop-banner-code"></span>
+        </div>
+        <div class="notice-banner hidden" id="notice-banner"></div>
+      </section>
+
+      <aside class="stage-pane" aria-label="参加メンバーのステージ">
+        <div class="stage-header">
+          <div class="stage-title">🎤 ステージ</div>
+          <div class="stage-sub" id="stage-sub">participants 配列から動的描画・口パク連動</div>
+        </div>
+        <div class="stage-grid" id="stage-grid"></div>
+        <div class="sync-note" id="stage-note">
+          投稿は JSONL へ追記保存され、chibi-tts（mio / yamato）で順に読み上げられます。<br>
+          ※初回のみ Hugging Face から約10MBを自動取得してキャッシュします。オフラインや音声失敗時も投稿と表示は止まりません。
+        </div>
+      </aside>
+    </div>
+
+    <form class="composer" id="post-form">
+      <div class="composer-row">
+        <label class="inline-label">
+          <span>発言者</span>
+          <select id="speaker-select"></select>
+        </label>
+        <input
+          type="text"
+          id="post-body-input"
+          class="post-input"
+          placeholder="投稿メッセージを入力（[happy] などの感情タグも使えます）…"
+          maxlength="1000"
+          disabled
+        >
+        <button type="submit" class="btn-primary" id="btn-submit-post" disabled>投稿＆読み上げ</button>
+      </div>
+      <div class="composer-sub">
+        <label class="check-subtle">
+          <input type="checkbox" id="simulate-tts-fail">
+          <span>次の1レスだけ音声失敗をシミュレート（非停止検証用）</span>
+        </label>
+        <span class="footer-thread-id" id="footer-thread-id"></span>
+      </div>
+    </form>
+  </main>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# Rust / Tauri
+target/
+Cargo.lock
+
+# Node / Vite
+node_modules/
+dist/
+ui/dist/
+
+# Test & coverage
+test-results/
+playwright-report/
+coverage/
+
+# Local runtime / OS
+.DS_Store
+Thumbs.db
+*.log
+*.tmp

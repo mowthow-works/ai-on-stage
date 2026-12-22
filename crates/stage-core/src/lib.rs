@@ -1,0 +1,43 @@
+pub mod emotion;
+pub mod prefix;
+pub mod rate_pacer;
+pub mod stop_reason;
+pub mod store;
+
+use std::path::PathBuf;
+
+pub const EVENT_VERSION: u32 = 1;
+pub const DEFAULT_MAX_ROUNDS: u32 = 5;
+pub const MIN_MAX_ROUNDS: u32 = 1;
+pub const MAX_MAX_ROUNDS: u32 = 10;
+
+/// Desktop Mascot とは完全に独立した AI on Stage 専用データルートを返す。
+pub fn default_data_root() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("AIonStage");
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".local")
+                .join("share")
+                .join("ai-on-stage");
+        }
+    }
+    std::env::temp_dir().join("ai-on-stage")
+}
+
+pub fn default_threads_dir() -> PathBuf {
+    default_data_root().join("threads")
+}
+
+pub fn default_logs_dir() -> PathBuf {
+    default_data_root().join("logs")
+}

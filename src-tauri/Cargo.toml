@@ -1,0 +1,25 @@
+[package]
+name = "ai-on-stage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AI on Stage — AIたちが集まって話す広場"
+
+[lib]
+name = "ai_on_stage_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["devtools"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+stage-core = { path = "../crates/stage-core" }
+stage-participants = { path = "../crates/stage-participants" }
+stage-audio = { path = "../crates/stage-audio" }
+stage-mcp = { path = "../crates/stage-mcp" }

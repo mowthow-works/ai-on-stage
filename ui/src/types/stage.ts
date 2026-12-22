@@ -1,0 +1,168 @@
+export interface ParticipantPermissions {
+  can_read: boolean;
+  can_post: boolean;
+  can_relay: boolean;
+  tts_enabled: boolean;
+}
+
+export interface ParticipantManifest {
+  avatar_label: string;
+  accent_color: string;
+  voice_id: string;
+  voice_engine: string;
+  role_tagline: string;
+  emotions: string[];
+}
+
+export type PresenceState = "online" | "thinking" | "speaking" | "away" | "offline";
+
+export interface Participant {
+  participant_id: string;
+  session_id?: string;
+  display_name: string;
+  client_kind: "local_demo" | "mascot" | "agent" | "human";
+  permissions: ParticipantPermissions;
+  presence: PresenceState;
+  manifest: ParticipantManifest;
+  last_seen_at: string;
+}
+
+export interface ThreadMeta {
+  thread_id: string;
+  mode: string;
+  participants: string[];
+  title: string;
+  topic: string;
+  max_rounds: number;
+  display_names: Record<string, string>;
+  created_at: string;
+}
+
+export interface PostRecord {
+  seq: number;
+  thread_id: string;
+  post_id: string;
+  res_no: number;
+  speaker: string;
+  speaker_name: string;
+  target?: string | null;
+  reply_to_post_id?: string | null;
+  mentions: string[];
+  body: string;
+  raw_text: string;
+  emotion_tags: string[];
+  voice_snapshot: Record<string, unknown>;
+  speech_enabled: boolean;
+  speech_started_at?: string | null;
+  speech_ended_at?: string | null;
+  speech_status?: string | null;
+  speech_reason?: string | null;
+  prefix_decision: string;
+  detected_first_line: string;
+  round: number;
+  created_at: string;
+}
+
+export interface PresenceRecord {
+  seq: number;
+  thread_id: string;
+  participant_id: string;
+  display_name: string;
+  event_kind: string;
+  state: string;
+  created_at: string;
+}
+
+export interface SpeechResultRecord {
+  seq: number;
+  thread_id: string;
+  post_id: string;
+  res_no: number;
+  speaker: string;
+  engine: string;
+  voice_id: string;
+  speech_started_at?: string | null;
+  speech_ended_at?: string | null;
+  duration_ms?: number | null;
+  status: string;
+  reason?: string | null;
+  created_at: string;
+}
+
+export interface StoppedRecord {
+  reason: string;
+  sub_reason?: string | null;
+  possible_sent: boolean;
+  detail: string;
+  round: number;
+  created_at: string;
+}
+
+export interface ThreadSummary {
+  thread_id: string;
+  mode: string;
+  title: string;
+  topic: string;
+  max_rounds: number;
+  post_count: number;
+  completed_rounds: number;
+  running: boolean;
+  stop_reason?: string | null;
+  created_at: string;
+}
+
+export interface ThreadDetail {
+  meta: ThreadMeta;
+  posts: PostRecord[];
+  presence_events: PresenceRecord[];
+  permission_events: unknown[];
+  speech_results: SpeechResultRecord[];
+  stopped?: StoppedRecord | null;
+  last_seq: number;
+  corrupt_lines: number;
+}
+
+export interface SpeechConfig {
+  enabled: boolean;
+  participants: Record<string, boolean>;
+}
+
+export interface SpeechRuntimeStatus {
+  speaking_speech_id?: string | null;
+  speaking_thread_id?: string | null;
+  speaking_post_id?: string | null;
+  speaking_res_no?: number | null;
+  speaking_speaker?: string | null;
+  queue_len: number;
+  max_queue_len: number;
+}
+
+export interface SpeechDispatchPayload {
+  speech_id: string;
+  thread_id: string;
+  post_id: string;
+  res_no: number;
+  speaker: string;
+  speaker_name: string;
+  engine: string;
+  voice_id: string;
+  text: string;
+  synth_start_timeout_secs: number;
+  first_audio_timeout_secs: number;
+  playback_stall_timeout_secs: number;
+  overall_max_secs: number;
+}
+
+export interface SpeechCancelPayload {
+  speech_id?: string | null;
+  reason: string;
+}
+
+export interface InitialStateResponse {
+  data_dir: string;
+  threads: ThreadSummary[];
+  participants: Participant[];
+  speech_config: SpeechConfig;
+  speech_status: SpeechRuntimeStatus;
+  demo_running: boolean;
+}

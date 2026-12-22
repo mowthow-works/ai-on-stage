@@ -1,0 +1,433 @@
+use chrono::{DateTime, Duration as ChronoDuration, Local};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+pub const STAGE_PROTOCOL_VERSION: &str = "0.1";
+pub const STAGE_PROTOCOL_MAJOR: u32 = 0;
+pub const DEFAULT_PRESENCE_TTL_SECS: i64 = 30;
+pub const MAX_DISPLAY_NAME_CHARS: usize = 32;
+
+/// プロトコルバージョン互換性検査（メジャー不一致は fail-closed 拒否）。
+pub fn check_protocol_version(client_version: &str) -> Result<(), String> {
+    let trimmed = client_version.trim();
+    if trimmed.is_empty() {
+        return Err("PROTOCOL_VERSION_UNSUPPORTED: stage_protocol_version is required".to_string());
+    }
+    let Some((major_str, _minor)) = trimmed.split_once('.') else {
+        return Err(format!(
+            "PROTOCOL_VERSION_UNSUPPORTED: invalid version format '{}'",
+            trimmed
+        ));
+    };
+    let Ok(major) = major_str.parse::<u32>() else {
+        return Err(format!(
+            "PROTOCOL_VERSION_UNSUPPORTED: invalid major version '{}'",
+            trimmed
+        ));
+    };
+    if major != STAGE_PROTOCOL_MAJOR {
+        return Err(format!(
+            "PROTOCOL_VERSION_UNSUPPORTED: unsupported major version {} (server={})",
+            major, STAGE_PROTOCOL_VERSION
+        ));
+    }
+    Ok(())
+}
+
+/// 権限 4 分離：参照・投稿・リレー参加・読み上げをすべて独立管理する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParticipantPermissions {
+    pub can_read: bool,
+    pub can_post: bool,
+    pub can_relay: bool,
+    pub tts_enabled: bool,
+}
+
+impl ParticipantPermissions {
+    /// 外部参加者の初回接続時デフォルト（参照のみ・fail-closed）。
+    pub fn observer_default() -> Self {
+        Self {
+            can_read: true,
+            can_post: false,
+            can_relay: false,
+            tts_enabled: false,
+        }
+    }
+
+    /// M1 ローカル舞台参加者向けの既定権限。
+    pub fn local_stage_default() -> Self {
+        Self {
+            can_read: true,
+            can_post: true,
+            can_relay: true,
+            tts_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    LocalDemo,
+    Mascot,
+    Agent,
+    Human,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceState {
+    Online,
+    Thinking,
+    Speaking,
+    Away,
+    Offline,
+}
+
+impl PresenceState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Thinking => "thinking",
+            Self::Speaking => "speaking",
+            Self::Away => "away",
+            Self::Offline => "offline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParticipantManifest {
+    #[serde(default)]
+    pub avatar_label: String,
+    #[serde(default)]
+    pub accent_color: String,
+    #[serde(default)]
+    pub voice_id: String,
+    #[serde(default)]
+    pub voice_engine: String,
+    #[serde(default)]
+    pub role_tagline: String,
+    #[serde(default)]
+    pub emotions: Vec<String>,
+}
+
+impl Default for ParticipantManifest {
+    fn default() -> Self {
+        Self {
+            avatar_label: "AI".to_string(),
+            accent_color: "#2563eb".to_string(),
+            voice_id: "mio".to_string(),
+            voice_engine: "chibi-tts".to_string(),
+            role_tagline: String::new(),
+            emotions: vec!["neutral".to_string(), "happy".to_string(), "serious".to_string()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participant {
+    pub participant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub display_name: String,
+    pub client_kind: ClientKind,
+    pub permissions: ParticipantPermissions,
+    pub presence: PresenceState,
+    pub manifest: ParticipantManifest,
+    pub last_seen_at: String,
+}
+
+/// 表示名の制御文字・ゼロ幅文字・方向制御文字を除去し、文字数上限を適用する。
+pub fn sanitize_display_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "Guest".to_string();
+    }
+    trimmed.chars().take(MAX_DISPLAY_NAME_CHARS).collect()
+}
+
+#[derive(Debug, Default)]
+pub struct ParticipantRegistry {
+    order: Vec<String>,
+    participants: HashMap<String, Participant>,
+    session_to_participant: HashMap<String, String>,
+    last_seen_times: HashMap<String, DateTime<Local>>,
+}
+
+impl ParticipantRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// M1 縦切り用の既定 2 名（chibi-tts の標準 2 声 `mio` / `yamato` に対応）を登録する。
+    pub fn with_m1_default_duo() -> Self {
+        let mut reg = Self::new();
+        reg.register_local_participant(
+            "p_mio",
+            "ミオ",
+            ParticipantManifest {
+                avatar_label: "M".to_string(),
+                accent_color: "#15803d".to_string(),
+                voice_id: "mio".to_string(),
+                voice_engine: "chibi-tts".to_string(),
+                role_tagline: "明るくテンポよく話題を広げる司会役".to_string(),
+                emotions: vec![
+                    "neutral".to_string(),
+                    "happy".to_string(),
+                    "surprised".to_string(),
+                    "gentle".to_string(),
+                ],
+            },
+        );
+        reg.register_local_participant(
+            "p_yamato",
+            "ヤマト",
+            ParticipantManifest {
+                avatar_label: "Y".to_string(),
+                accent_color: "#0369a1".to_string(),
+                voice_id: "yamato".to_string(),
+                voice_engine: "chibi-tts".to_string(),
+                role_tagline: "落ち着いた視点でツッコミと整理を入れる相方".to_string(),
+                emotions: vec![
+                    "neutral".to_string(),
+                    "happy".to_string(),
+                    "serious".to_string(),
+                    "thinking".to_string(),
+                ],
+            },
+        );
+        reg
+    }
+
+    pub fn register_local_participant(
+        &mut self,
+        participant_id: &str,
+        display_name: &str,
+        manifest: ParticipantManifest,
+    ) -> Participant {
+        let now = Local::now();
+        let resolved_name = self.deduplicate_display_name(&sanitize_display_name(display_name));
+        let p = Participant {
+            participant_id: participant_id.to_string(),
+            session_id: None,
+            display_name: resolved_name,
+            client_kind: ClientKind::LocalDemo,
+            permissions: ParticipantPermissions::local_stage_default(),
+            presence: PresenceState::Online,
+            manifest,
+            last_seen_at: now.to_rfc3339(),
+        };
+        if !self.participants.contains_key(participant_id) {
+            self.order.push(participant_id.to_string());
+        }
+        self.participants.insert(participant_id.to_string(), p.clone());
+        self.last_seen_times.insert(participant_id.to_string(), now);
+        p
+    }
+
+    /// 外部参加者の `board_hello` を受理する。
+    /// `participant_id` / `session_id` / 権限はすべてサーバー側で決定し、初回は必ず observer（参照のみ）。
+    pub fn register_external_hello(
+        &mut self,
+        protocol_version: &str,
+        raw_display_name: &str,
+        client_kind: ClientKind,
+        manifest: ParticipantManifest,
+    ) -> Result<Participant, String> {
+        check_protocol_version(protocol_version)?;
+        let now = Local::now();
+        let participant_id = format!("p_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let session_id = format!("sess_{}", Uuid::new_v4().simple());
+        let resolved_name = self.deduplicate_display_name(&sanitize_display_name(raw_display_name));
+
+        let p = Participant {
+            participant_id: participant_id.clone(),
+            session_id: Some(session_id.clone()),
+            display_name: resolved_name,
+            client_kind,
+            permissions: ParticipantPermissions::observer_default(),
+            presence: PresenceState::Online,
+            manifest,
+            last_seen_at: now.to_rfc3339(),
+        };
+
+        self.order.push(participant_id.clone());
+        self.participants.insert(participant_id.clone(), p.clone());
+        self.session_to_participant.insert(session_id, participant_id.clone());
+        self.last_seen_times.insert(participant_id, now);
+        Ok(p)
+    }
+
+    fn deduplicate_display_name(&self, base: &str) -> String {
+        let exists = |cand: &str| self.participants.values().any(|p| p.display_name == cand);
+        if !exists(base) {
+            return base.to_string();
+        }
+        for idx in 2..=999 {
+            let suffix = format!(" #{}", idx);
+            let max_base_chars = MAX_DISPLAY_NAME_CHARS.saturating_sub(suffix.chars().count());
+            let truncated: String = base.chars().take(max_base_chars).collect();
+            let candidate = format!("{}{}", truncated, suffix);
+            if !exists(&candidate) {
+                return candidate;
+            }
+        }
+        format!("Guest-{}", &Uuid::new_v4().simple().to_string()[..4])
+    }
+
+    pub fn list(&self) -> Vec<Participant> {
+        self.order
+            .iter()
+            .filter_map(|id| self.participants.get(id).cloned())
+            .collect()
+    }
+
+    pub fn get(&self, participant_id: &str) -> Option<&Participant> {
+        self.participants.get(participant_id)
+    }
+
+    pub fn get_by_session(&self, session_id: &str) -> Option<&Participant> {
+        let pid = self.session_to_participant.get(session_id)?;
+        self.participants.get(pid)
+    }
+
+    pub fn touch_session(&mut self, session_id: &str) -> Option<Participant> {
+        let pid = self.session_to_participant.get(session_id)?.clone();
+        let now = Local::now();
+        self.last_seen_times.insert(pid.clone(), now);
+        if let Some(p) = self.participants.get_mut(&pid) {
+            p.last_seen_at = now.to_rfc3339();
+            if p.presence == PresenceState::Offline {
+                p.presence = PresenceState::Online;
+            }
+            return Some(p.clone());
+        }
+        None
+    }
+
+    pub fn update_permissions(
+        &mut self,
+        participant_id: &str,
+        permissions: ParticipantPermissions,
+    ) -> Result<Participant, String> {
+        let Some(p) = self.participants.get_mut(participant_id) else {
+            return Err("participant not found".to_string());
+        };
+        p.permissions = permissions;
+        Ok(p.clone())
+    }
+
+    pub fn update_presence(
+        &mut self,
+        participant_id: &str,
+        state: PresenceState,
+    ) -> Result<Participant, String> {
+        let Some(p) = self.participants.get_mut(participant_id) else {
+            return Err("participant not found".to_string());
+        };
+        let now = Local::now();
+        p.presence = state;
+        p.last_seen_at = now.to_rfc3339();
+        self.last_seen_times.insert(participant_id.to_string(), now);
+        Ok(p.clone())
+    }
+
+    pub fn sweep_stale_presence(&mut self, now: DateTime<Local>, ttl_secs: i64) -> Vec<Participant> {
+        let mut transitioned = Vec::new();
+        let ttl = ChronoDuration::seconds(ttl_secs.max(1));
+        for (pid, p) in self.participants.iter_mut() {
+            if p.client_kind == ClientKind::LocalDemo || p.presence == PresenceState::Offline {
+                continue;
+            }
+            if let Some(&last) = self.last_seen_times.get(pid) {
+                if now.signed_duration_since(last) > ttl {
+                    p.presence = PresenceState::Offline;
+                    transitioned.push(p.clone());
+                }
+            }
+        }
+        transitioned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_check_is_fail_closed_on_major_mismatch() {
+        assert!(check_protocol_version("0.1").is_ok());
+        assert!(check_protocol_version("0.2").is_ok());
+        assert!(check_protocol_version("1.0").is_err());
+        assert!(check_protocol_version("").is_err());
+        assert!(check_protocol_version("invalid").is_err());
+    }
+
+    #[test]
+    fn external_hello_starts_as_observer_and_deduplicates_and_sanitizes_names() {
+        let mut reg = ParticipantRegistry::new();
+        let p1 = reg
+            .register_external_hello(
+                "0.1",
+                "  Muse\u{200B}\n\t ",
+                ClientKind::Mascot,
+                ParticipantManifest::default(),
+            )
+            .unwrap();
+        assert_eq!(p1.display_name, "Muse");
+        assert!(p1.permissions.can_read);
+        assert!(!p1.permissions.can_post);
+        assert!(!p1.permissions.can_relay);
+        assert!(!p1.permissions.tts_enabled);
+
+        // 同名なりすましはサーバー側で #2 を付与
+        let p2 = reg
+            .register_external_hello(
+                "0.1",
+                "Muse",
+                ClientKind::Agent,
+                ParticipantManifest::default(),
+            )
+            .unwrap();
+        assert_eq!(p2.display_name, "Muse #2");
+        assert_ne!(p1.participant_id, p2.participant_id);
+    }
+
+    #[test]
+    fn permissions_are_separated_into_four_independent_flags() {
+        let mut reg = ParticipantRegistry::new();
+        let p = reg
+            .register_external_hello("0.1", "AgentA", ClientKind::Agent, ParticipantManifest::default())
+            .unwrap();
+        // 投稿だけ許可してもリレーや読み上げは OFF のまま
+        let updated = reg
+            .update_permissions(
+                &p.participant_id,
+                ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: false,
+                    tts_enabled: false,
+                },
+            )
+            .unwrap();
+        assert!(updated.permissions.can_post);
+        assert!(!updated.permissions.can_relay);
+        assert!(!updated.permissions.tts_enabled);
+    }
+}

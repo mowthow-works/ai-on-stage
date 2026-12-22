@@ -1,0 +1,1048 @@
+use crate::emotion::extract_emotion_tags;
+use crate::stop_reason::{normalize_stop_reason, StopReason};
+use crate::EVENT_VERSION;
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+pub fn is_valid_thread_id(id: &str) -> bool {
+    let len = id.len();
+    (4..=80).contains(&len)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ThreadMeta {
+    pub thread_id: String,
+    pub mode: String,
+    pub participants: Vec<String>,
+    pub title: String,
+    pub topic: String,
+    pub max_rounds: u32,
+    #[serde(default)]
+    pub display_names: HashMap<String, String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PostRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    #[serde(default)]
+    pub post_id: String,
+    pub res_no: u32,
+    pub speaker: String,
+    pub speaker_name: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub reply_to_post_id: Option<String>,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub body: String,
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default)]
+    pub emotion_tags: Vec<String>,
+    #[serde(default)]
+    pub voice_snapshot: Value,
+    #[serde(default)]
+    pub speech_enabled: bool,
+    #[serde(default)]
+    pub speech_started_at: Option<String>,
+    #[serde(default)]
+    pub speech_ended_at: Option<String>,
+    #[serde(default)]
+    pub speech_status: Option<String>,
+    #[serde(default)]
+    pub speech_reason: Option<String>,
+    #[serde(default)]
+    pub prefix_decision: String,
+    #[serde(default)]
+    pub detected_first_line: String,
+    #[serde(default)]
+    pub round: u32,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PresenceRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    pub participant_id: String,
+    pub display_name: String,
+    pub event_kind: String,
+    pub state: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PermissionChangeRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    pub participant_id: String,
+    pub actor: String,
+    pub permissions: Value,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SpeechResultRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    pub post_id: String,
+    pub res_no: u32,
+    pub speaker: String,
+    pub engine: String,
+    pub voice_id: String,
+    pub speech_started_at: Option<String>,
+    pub speech_ended_at: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub status: String,
+    pub reason: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StoppedRecord {
+    pub reason: String,
+    #[serde(default)]
+    pub sub_reason: Option<String>,
+    #[serde(default)]
+    pub possible_sent: bool,
+    pub detail: String,
+    #[serde(default)]
+    pub round: u32,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub mode: String,
+    pub title: String,
+    pub topic: String,
+    pub max_rounds: u32,
+    pub post_count: usize,
+    pub completed_rounds: u32,
+    pub running: bool,
+    pub stop_reason: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ThreadDetail {
+    pub meta: ThreadMeta,
+    pub posts: Vec<PostRecord>,
+    pub presence_events: Vec<PresenceRecord>,
+    pub permission_events: Vec<PermissionChangeRecord>,
+    pub speech_results: Vec<SpeechResultRecord>,
+    pub stopped: Option<StoppedRecord>,
+    pub last_seq: u64,
+    pub corrupt_lines: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ThreadPage {
+    pub meta: ThreadMeta,
+    pub posts: Vec<PostRecord>,
+    pub has_more: bool,
+    pub next_cursor: Option<u32>,
+    pub thread_state: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub thread_id: String,
+    pub post_id: String,
+    pub res_no: u32,
+    pub speaker: String,
+    pub speaker_name: String,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewPostInput {
+    pub thread_id: String,
+    pub speaker: String,
+    pub speaker_name: String,
+    pub target: Option<String>,
+    pub reply_to_post_id: Option<String>,
+    pub mentions: Vec<String>,
+    pub body: String,
+    pub raw_text: String,
+    pub voice_snapshot: Value,
+    pub speech_enabled: bool,
+    pub prefix_decision: String,
+    pub detected_first_line: String,
+    pub round: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewSpeechResultInput {
+    pub thread_id: String,
+    pub post_id: String,
+    pub res_no: u32,
+    pub speaker: String,
+    pub engine: String,
+    pub voice_id: String,
+    pub speech_started_at: Option<String>,
+    pub speech_ended_at: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ConversationStore {
+    root_dir: PathBuf,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl ConversationStore {
+    pub fn new(root_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&root_dir);
+        Self {
+            root_dir,
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn thread_file_path(&self, thread_id: &str) -> Result<PathBuf, String> {
+        if !is_valid_thread_id(thread_id) {
+            return Err("invalid thread_id".to_string());
+        }
+        Ok(self.root_dir.join(format!("{}.jsonl", thread_id)))
+    }
+
+    pub fn create_thread(
+        &self,
+        topic: &str,
+        mode: &str,
+        participants: Vec<String>,
+        display_names: HashMap<String, String>,
+        max_rounds: u32,
+        speech_config: Value,
+    ) -> Result<ThreadMeta, String> {
+        let trimmed = topic.trim();
+        if trimmed.is_empty() {
+            return Err("topic must not be empty".to_string());
+        }
+        let thread_id = format!(
+            "conv_{}_{}",
+            Local::now().format("%Y%m%d_%H%M%S"),
+            &Uuid::new_v4().simple().to_string()[..6]
+        );
+        let title: String = trimmed
+            .lines()
+            .next()
+            .unwrap_or(trimmed)
+            .chars()
+            .take(60)
+            .collect();
+        let created_at = Local::now().to_rfc3339();
+
+        let meta = ThreadMeta {
+            thread_id: thread_id.clone(),
+            mode: mode.to_string(),
+            participants,
+            title,
+            topic: trimmed.to_string(),
+            max_rounds,
+            display_names,
+            created_at: created_at.clone(),
+        };
+
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "thread_created",
+            "seq": 1u64,
+            "thread_id": meta.thread_id,
+            "mode": meta.mode,
+            "participants": meta.participants,
+            "title": meta.title,
+            "topic": meta.topic,
+            "max_rounds": meta.max_rounds,
+            "display_names": meta.display_names,
+            "speech_config": speech_config,
+            "created_at": created_at,
+        });
+
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        self.append_event_locked(&thread_id, &ev)?;
+        Ok(meta)
+    }
+
+    /// 既存 JSONL から最大 `seq` と最大 `res_no` を安全に計算したうえで投稿を追記する。
+    pub fn append_post(&self, input: NewPostInput) -> Result<PostRecord, String> {
+        let trimmed_body = input.body.trim();
+        if trimmed_body.is_empty() {
+            return Err("post body must not be empty".to_string());
+        }
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+
+        let (last_seq, last_res_no) = self.scan_counters_locked(&input.thread_id)?;
+        let seq = last_seq + 1;
+        let res_no = last_res_no + 1;
+        let post_id = format!("post_{}_{}", input.thread_id, res_no);
+        let created_at = Local::now().to_rfc3339();
+        let emotion_tags = extract_emotion_tags(trimmed_body);
+
+        let record = PostRecord {
+            seq,
+            thread_id: input.thread_id.clone(),
+            post_id: post_id.clone(),
+            res_no,
+            speaker: input.speaker,
+            speaker_name: input.speaker_name,
+            target: input.target,
+            reply_to_post_id: input.reply_to_post_id,
+            mentions: input.mentions,
+            body: trimmed_body.to_string(),
+            raw_text: if input.raw_text.is_empty() {
+                trimmed_body.to_string()
+            } else {
+                input.raw_text
+            },
+            emotion_tags,
+            voice_snapshot: input.voice_snapshot,
+            speech_enabled: input.speech_enabled,
+            speech_started_at: None,
+            speech_ended_at: None,
+            speech_status: None,
+            speech_reason: None,
+            prefix_decision: input.prefix_decision,
+            detected_first_line: input.detected_first_line,
+            round: input.round,
+            created_at: created_at.clone(),
+        };
+
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "post",
+            "seq": record.seq,
+            "thread_id": record.thread_id,
+            "post_id": record.post_id,
+            "res_no": record.res_no,
+            "speaker": record.speaker,
+            "speaker_name": record.speaker_name,
+            "target": record.target,
+            "reply_to_post_id": record.reply_to_post_id,
+            "mentions": record.mentions,
+            "body": record.body,
+            "raw_text": record.raw_text,
+            "emotion_tags": record.emotion_tags,
+            "voice_snapshot": record.voice_snapshot,
+            "speech_enabled": record.speech_enabled,
+            "prefix_decision": record.prefix_decision,
+            "detected_first_line": record.detected_first_line,
+            "round": record.round,
+            "created_at": created_at,
+        });
+
+        self.append_event_locked(&input.thread_id, &ev)?;
+        Ok(record)
+    }
+
+    /// presence イベントを追記する（`res_no` は消費しない）。
+    pub fn append_presence(
+        &self,
+        thread_id: &str,
+        participant_id: &str,
+        display_name: &str,
+        event_kind: &str,
+        state: &str,
+    ) -> Result<PresenceRecord, String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, _) = self.scan_counters_locked(thread_id)?;
+        let seq = last_seq + 1;
+        let created_at = Local::now().to_rfc3339();
+        let rec = PresenceRecord {
+            seq,
+            thread_id: thread_id.to_string(),
+            participant_id: participant_id.to_string(),
+            display_name: display_name.to_string(),
+            event_kind: event_kind.to_string(),
+            state: state.to_string(),
+            created_at: created_at.clone(),
+        };
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "participant_presence",
+            "seq": seq,
+            "thread_id": thread_id,
+            "participant_id": participant_id,
+            "display_name": display_name,
+            "event_kind": event_kind,
+            "state": state,
+            "created_at": created_at,
+        });
+        self.append_event_locked(thread_id, &ev)?;
+        Ok(rec)
+    }
+
+    pub fn append_permission_change(
+        &self,
+        thread_id: &str,
+        participant_id: &str,
+        actor: &str,
+        permissions: Value,
+    ) -> Result<PermissionChangeRecord, String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, _) = self.scan_counters_locked(thread_id)?;
+        let seq = last_seq + 1;
+        let created_at = Local::now().to_rfc3339();
+        let rec = PermissionChangeRecord {
+            seq,
+            thread_id: thread_id.to_string(),
+            participant_id: participant_id.to_string(),
+            actor: actor.to_string(),
+            permissions: permissions.clone(),
+            created_at: created_at.clone(),
+        };
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "permission_changed",
+            "seq": seq,
+            "thread_id": thread_id,
+            "participant_id": participant_id,
+            "actor": actor,
+            "permissions": permissions,
+            "created_at": created_at,
+        });
+        self.append_event_locked(thread_id, &ev)?;
+        Ok(rec)
+    }
+
+    pub fn append_speech_result(
+        &self,
+        input: NewSpeechResultInput,
+    ) -> Result<SpeechResultRecord, String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, _) = self.scan_counters_locked(&input.thread_id)?;
+        let seq = last_seq + 1;
+        let created_at = Local::now().to_rfc3339();
+        let rec = SpeechResultRecord {
+            seq,
+            thread_id: input.thread_id.clone(),
+            post_id: input.post_id.clone(),
+            res_no: input.res_no,
+            speaker: input.speaker.clone(),
+            engine: input.engine.clone(),
+            voice_id: input.voice_id.clone(),
+            speech_started_at: input.speech_started_at.clone(),
+            speech_ended_at: input.speech_ended_at.clone(),
+            duration_ms: input.duration_ms,
+            status: input.status.clone(),
+            reason: input.reason.clone(),
+            created_at: created_at.clone(),
+        };
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "speech_result",
+            "seq": seq,
+            "thread_id": rec.thread_id,
+            "post_id": rec.post_id,
+            "res_no": rec.res_no,
+            "speaker": rec.speaker,
+            "engine": rec.engine,
+            "voice_id": rec.voice_id,
+            "speech_started_at": rec.speech_started_at,
+            "speech_ended_at": rec.speech_ended_at,
+            "duration_ms": rec.duration_ms,
+            "status": rec.status,
+            "reason": rec.reason,
+            "created_at": created_at,
+        });
+        self.append_event_locked(&input.thread_id, &ev)?;
+        Ok(rec)
+    }
+
+    pub fn append_stopped(
+        &self,
+        thread_id: &str,
+        reason: StopReason,
+        sub_reason: Option<&str>,
+        possible_sent: bool,
+        detail: &str,
+        round: u32,
+    ) -> Result<StoppedRecord, String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, last_res_no) = self.scan_counters_locked(thread_id)?;
+        let created_at = Local::now().to_rfc3339();
+        let stop_ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "stopped",
+            "seq": last_seq + 1,
+            "thread_id": thread_id,
+            "reason": reason.as_str(),
+            "sub_reason": sub_reason,
+            "possible_sent": possible_sent,
+            "detail": detail,
+            "round": round,
+            "created_at": created_at,
+        });
+        self.append_event_locked(thread_id, &stop_ev)?;
+
+        let end_ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "thread_ended",
+            "seq": last_seq + 2,
+            "thread_id": thread_id,
+            "final_reason": reason.as_str(),
+            "sub_reason": sub_reason,
+            "possible_sent": possible_sent,
+            "total_posts": last_res_no,
+            "completed_rounds": round,
+            "created_at": created_at,
+        });
+        self.append_event_locked(thread_id, &end_ev)?;
+
+        Ok(StoppedRecord {
+            reason: reason.as_str().to_string(),
+            sub_reason: sub_reason.map(|s| s.to_string()),
+            possible_sent,
+            detail: detail.to_string(),
+            round,
+            created_at,
+        })
+    }
+
+    pub fn append_raw_event(&self, thread_id: &str, event: &Value) -> Result<(), String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        self.append_event_locked(thread_id, event)
+    }
+
+    fn append_event_locked(&self, thread_id: &str, event: &Value) -> Result<(), String> {
+        let path = self.thread_file_path(thread_id)?;
+        fs::create_dir_all(&self.root_dir).map_err(|e| format!("create dir error: {}", e))?;
+        let line = serde_json::to_string(event).map_err(|e| format!("json error: {}", e))?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("open jsonl error: {}", e))?;
+        writeln!(f, "{}", line).map_err(|e| format!("write jsonl error: {}", e))?;
+        f.flush().map_err(|e| format!("flush jsonl error: {}", e))?;
+        Ok(())
+    }
+
+    fn scan_counters_locked(&self, thread_id: &str) -> Result<(u64, u32), String> {
+        let path = self.thread_file_path(thread_id)?;
+        if !path.is_file() {
+            return Err("thread not found".to_string());
+        }
+        let file = fs::File::open(&path).map_err(|e| format!("open error: {}", e))?;
+        let reader = BufReader::new(file);
+        let mut max_seq: u64 = 0;
+        let mut max_res_no: u32 = 0;
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(s) = val.get("seq").and_then(|v| v.as_u64()) {
+                max_seq = max_seq.max(s);
+            }
+            if val.get("type").and_then(|v| v.as_str()) == Some("post") {
+                if let Some(r) = val.get("res_no").and_then(|v| v.as_u64()) {
+                    max_res_no = max_res_no.max(r as u32);
+                }
+            }
+        }
+        Ok((max_seq, max_res_no))
+    }
+
+    pub fn load_thread(&self, thread_id: &str) -> Result<ThreadDetail, String> {
+        let path = self.thread_file_path(thread_id)?;
+        if !path.is_file() {
+            return Err("thread not found".to_string());
+        }
+        let file = fs::File::open(&path).map_err(|e| format!("open error: {}", e))?;
+        let reader = BufReader::new(file);
+
+        let mut meta: Option<ThreadMeta> = None;
+        let mut posts: Vec<PostRecord> = Vec::new();
+        let mut presence_events: Vec<PresenceRecord> = Vec::new();
+        let mut permission_events: Vec<PermissionChangeRecord> = Vec::new();
+        let mut speech_results: Vec<SpeechResultRecord> = Vec::new();
+        let mut stopped: Option<StoppedRecord> = None;
+        let mut last_seq: u64 = 0;
+        let mut corrupt_lines: usize = 0;
+
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                corrupt_lines += 1;
+                continue;
+            };
+            if let Some(s) = val.get("seq").and_then(|v| v.as_u64()) {
+                last_seq = last_seq.max(s);
+            }
+            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match ev_type {
+                "thread_created" | "thread_started" => {
+                    if let Ok(m) = serde_json::from_value::<ThreadMeta>(val.clone()) {
+                        meta = Some(m);
+                    }
+                }
+                "post" => {
+                    if let Ok(mut p) = serde_json::from_value::<PostRecord>(val.clone()) {
+                        if p.post_id.is_empty() {
+                            p.post_id = format!("post_{}_{}", p.thread_id, p.res_no);
+                        }
+                        posts.push(p);
+                    }
+                }
+                "participant_presence" => {
+                    if let Ok(pr) = serde_json::from_value::<PresenceRecord>(val.clone()) {
+                        presence_events.push(pr);
+                    }
+                }
+                "permission_changed" => {
+                    if let Ok(pc) = serde_json::from_value::<PermissionChangeRecord>(val.clone()) {
+                        permission_events.push(pc);
+                    }
+                }
+                "speech_result" => {
+                    let target_pid = val
+                        .get("post_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let target_res = val.get("res_no").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let rec = SpeechResultRecord {
+                        seq: val.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                        thread_id: thread_id.to_string(),
+                        post_id: target_pid.clone(),
+                        res_no: target_res,
+                        speaker: val
+                            .get("speaker")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        engine: val
+                            .get("engine")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("chibi-tts")
+                            .to_string(),
+                        voice_id: val
+                            .get("voice_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        speech_started_at: val
+                            .get("speech_started_at")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        speech_ended_at: val
+                            .get("speech_ended_at")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        duration_ms: val.get("duration_ms").and_then(|v| v.as_u64()),
+                        status: val
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("completed")
+                            .to_string(),
+                        reason: val
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string()),
+                        created_at: val
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    };
+                    if let Some(post) = posts.iter_mut().find(|p| {
+                        (!target_pid.is_empty() && p.post_id == target_pid)
+                            || (target_res > 0 && p.res_no == target_res)
+                    }) {
+                        post.speech_started_at = rec.speech_started_at.clone();
+                        post.speech_ended_at = rec.speech_ended_at.clone();
+                        post.speech_status = Some(rec.status.clone());
+                        post.speech_reason = rec.reason.clone();
+                    }
+                    speech_results.push(rec);
+                }
+                "stopped" => {
+                    let raw_reason = val
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("host_error");
+                    let (norm_reason, norm_sub, default_possible) =
+                        normalize_stop_reason(raw_reason);
+                    let sub_reason = val
+                        .get("sub_reason")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| norm_sub.map(|s| s.to_string()));
+                    let possible_sent = val
+                        .get("possible_sent")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(default_possible);
+                    stopped = Some(StoppedRecord {
+                        reason: norm_reason.as_str().to_string(),
+                        sub_reason,
+                        possible_sent,
+                        detail: val
+                            .get("detail")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        round: val.get("round").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                        created_at: val
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let Some(meta) = meta else {
+            return Err("thread_created record missing".to_string());
+        };
+
+        Ok(ThreadDetail {
+            meta,
+            posts,
+            presence_events,
+            permission_events,
+            speech_results,
+            stopped,
+            last_seq,
+            corrupt_lines,
+        })
+    }
+
+    pub fn list_threads(&self, active_running_thread_id: Option<&str>) -> Vec<ThreadSummary> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_valid_thread_id(stem) {
+                continue;
+            }
+            if let Ok(detail) = self.load_thread(stem) {
+                let completed_rounds = detail.posts.iter().map(|p| p.round).max().unwrap_or(0);
+                let running = active_running_thread_id == Some(detail.meta.thread_id.as_str());
+                out.push(ThreadSummary {
+                    thread_id: detail.meta.thread_id,
+                    mode: detail.meta.mode,
+                    title: detail.meta.title,
+                    topic: detail.meta.topic,
+                    max_rounds: detail.meta.max_rounds,
+                    post_count: detail.posts.len(),
+                    completed_rounds,
+                    running,
+                    stop_reason: detail.stopped.map(|s| s.reason),
+                    created_at: detail.meta.created_at,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out
+    }
+
+    pub fn read_thread_page(
+        &self,
+        thread_id: &str,
+        after_res_no: Option<u32>,
+        limit: usize,
+        is_running: bool,
+    ) -> Result<ThreadPage, String> {
+        let detail = self.load_thread(thread_id)?;
+        let clamped_limit = limit.clamp(1, 200);
+        let start_after = after_res_no.unwrap_or(0);
+        let filtered: Vec<PostRecord> = detail
+            .posts
+            .into_iter()
+            .filter(|p| p.res_no > start_after)
+            .collect();
+        let has_more = filtered.len() > clamped_limit;
+        let page_posts: Vec<PostRecord> = filtered.into_iter().take(clamped_limit).collect();
+        let next_cursor = page_posts.last().map(|p| p.res_no);
+        let thread_state = if is_running {
+            "running"
+        } else if detail.stopped.is_some() {
+            "stopped"
+        } else {
+            "open"
+        };
+        Ok(ThreadPage {
+            meta: detail.meta,
+            posts: page_posts,
+            has_more,
+            next_cursor,
+            thread_state: thread_state.to_string(),
+        })
+    }
+
+    pub fn read_post(
+        &self,
+        thread_id: &str,
+        post_id: Option<&str>,
+        res_no: Option<u32>,
+    ) -> Result<PostRecord, String> {
+        let detail = self.load_thread(thread_id)?;
+        detail
+            .posts
+            .into_iter()
+            .find(|p| {
+                if let Some(pid) = post_id {
+                    if !pid.is_empty() && p.post_id == pid {
+                        return true;
+                    }
+                }
+                if let Some(rn) = res_no {
+                    if p.res_no == rn {
+                        return true;
+                    }
+                }
+                false
+            })
+            .ok_or_else(|| "post not found".to_string())
+    }
+
+    pub fn search_posts(
+        &self,
+        query: &str,
+        thread_id: Option<&str>,
+        speaker: Option<&str>,
+        limit: usize,
+    ) -> Vec<SearchHit> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let clamped_limit = limit.clamp(1, 100);
+        let mut hits = Vec::new();
+
+        let thread_ids: Vec<String> = match thread_id {
+            Some(tid) => vec![tid.to_string()],
+            None => self
+                .list_threads(None)
+                .into_iter()
+                .map(|s| s.thread_id)
+                .collect(),
+        };
+
+        for tid in thread_ids {
+            let Ok(detail) = self.load_thread(&tid) else {
+                continue;
+            };
+            for p in detail.posts {
+                if let Some(sp) = speaker {
+                    if p.speaker != sp {
+                        continue;
+                    }
+                }
+                if p.body.to_ascii_lowercase().contains(&q)
+                    || p.speaker_name.to_ascii_lowercase().contains(&q)
+                {
+                    let snippet: String = p.body.chars().take(120).collect();
+                    hits.push(SearchHit {
+                        thread_id: p.thread_id,
+                        post_id: p.post_id,
+                        res_no: p.res_no,
+                        speaker: p.speaker,
+                        speaker_name: p.speaker_name,
+                        snippet,
+                        created_at: p.created_at,
+                    });
+                    if hits.len() >= clamped_limit {
+                        return hits;
+                    }
+                }
+            }
+        }
+        hits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ai_on_stage_test_{}_{}", tag, Uuid::new_v4().simple()))
+    }
+
+    #[test]
+    fn persists_posts_and_reloads_across_restart_without_presence_consuming_res_no() {
+        let dir = temp_dir("reload");
+        let store1 = ConversationStore::new(dir.clone());
+
+        let mut names = HashMap::new();
+        names.insert("p_mio".to_string(), "ミオ".to_string());
+        names.insert("p_yamato".to_string(), "ヤマト".to_string());
+
+        let meta = store1
+            .create_thread(
+                "コーヒーと紅茶どっち派？",
+                "stage_demo",
+                vec!["p_mio".to_string(), "p_yamato".to_string()],
+                names,
+                5,
+                json!({"enabled": true}),
+            )
+            .unwrap();
+
+        // presence イベントを先に記録しても res_no を消費しない
+        store1
+            .append_presence(&meta.thread_id, "p_mio", "ミオ", "joined", "online")
+            .unwrap();
+        store1
+            .append_presence(&meta.thread_id, "p_yamato", "ヤマト", "joined", "online")
+            .unwrap();
+
+        let p1 = store1
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: Some("p_yamato".to_string()),
+                reply_to_post_id: None,
+                mentions: vec!["p_yamato".to_string()],
+                body: "[happy] 私は断然コーヒー派だよ！".to_string(),
+                raw_text: "[happy] 私は断然コーヒー派だよ！".to_string(),
+                voice_snapshot: json!({"engine": "chibi-tts", "voice": "mio"}),
+                speech_enabled: true,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+            })
+            .unwrap();
+        assert_eq!(p1.res_no, 1);
+
+        // 再起動を想定して新しい ConversationStore インスタンスから読み戻す
+        let store2 = ConversationStore::new(dir.clone());
+        let p2 = store2
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_yamato".to_string(),
+                speaker_name: "ヤマト".to_string(),
+                target: Some("p_mio".to_string()),
+                reply_to_post_id: Some(p1.post_id.clone()),
+                mentions: vec!["p_mio".to_string()],
+                body: "紅茶の香りも負けてないぞ。".to_string(),
+                raw_text: "紅茶の香りも負けてないぞ。".to_string(),
+                voice_snapshot: json!({"engine": "chibi-tts", "voice": "yamato"}),
+                speech_enabled: true,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+            })
+            .unwrap();
+        assert_eq!(p2.res_no, 2);
+
+        store2
+            .append_speech_result(NewSpeechResultInput {
+                thread_id: meta.thread_id.clone(),
+                post_id: p1.post_id.clone(),
+                res_no: p1.res_no,
+                speaker: "p_mio".to_string(),
+                engine: "chibi-tts".to_string(),
+                voice_id: "mio".to_string(),
+                speech_started_at: Some("2026-12-22T20:00:00+09:00".to_string()),
+                speech_ended_at: Some("2026-12-22T20:00:02+09:00".to_string()),
+                duration_ms: Some(1800),
+                status: "completed".to_string(),
+                reason: None,
+            })
+            .unwrap();
+
+        let reloaded = store2.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(reloaded.posts.len(), 2);
+        assert_eq!(reloaded.presence_events.len(), 2);
+        assert_eq!(reloaded.posts[0].res_no, 1);
+        assert_eq!(reloaded.posts[1].res_no, 2);
+        assert_eq!(reloaded.posts[0].emotion_tags, vec!["happy".to_string()]);
+        assert_eq!(reloaded.posts[0].speech_status.as_deref(), Some("completed"));
+
+        // 検索とページング確認
+        let hits = store2.search_posts("紅茶", None, None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].res_no, 2);
+
+        let page = store2
+            .read_thread_page(&meta.thread_id, Some(1), 10, false)
+            .unwrap();
+        assert_eq!(page.posts.len(), 1);
+        assert_eq!(page.posts[0].res_no, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tolerates_corrupt_jsonl_lines() {
+        let dir = temp_dir("corrupt");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("壊れ行耐性テスト", "stage_demo", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+
+        let path = store.thread_file_path(&meta.thread_id).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{{not valid json").unwrap();
+
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(detail.corrupt_lines, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
