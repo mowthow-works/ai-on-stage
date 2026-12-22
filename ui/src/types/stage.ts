@@ -158,11 +158,29 @@ export interface SpeechCancelPayload {
   reason: string;
 }
 
+export interface McpPublicStatus {
+  running: boolean;
+  port: number;
+  endpoint_url: string;
+  token_masked: string;
+  info_file_path?: string | null;
+  stage_protocol_version: string;
+}
+
+export interface PostApprovalRequestEvent {
+  participant_id: string;
+  display_name: string;
+  thread_id: string;
+  requested_permission: string;
+  requested_at: string;
+}
+
 export interface InitialStateResponse {
   data_dir: string;
   threads: ThreadSummary[];
   participants: Participant[];
   speech_config: SpeechConfig;
   speech_status: SpeechRuntimeStatus;
+  mcp_status?: McpPublicStatus | null;
   demo_running: boolean;
 }

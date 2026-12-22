@@ -4,18 +4,23 @@ use stage_audio::{
     SpeechConfig, SpeechEnqueueRequest, SpeechOrchestrator, SpeechProgressStage,
     SpeechRuntimeStatus, SpeechTimeouts, SpeechUiEvent,
 };
+use stage_core::rate_pacer::RatePacerConfig;
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{
     ConversationStore, NewPostInput, PostRecord, ThreadDetail, ThreadSummary,
 };
-use stage_core::{default_threads_dir, DEFAULT_MAX_ROUNDS};
+use stage_core::{default_mcp_info_path, default_threads_dir, DEFAULT_MAX_ROUNDS};
+use stage_mcp::server::{
+    start_mcp_http_server, McpPublicStatus, McpServerConfig, McpServerEvent, McpServerHandle,
+};
+use stage_mcp::DEFAULT_MCP_PORT;
 use stage_participants::{
     Participant, ParticipantPermissions, ParticipantRegistry, PresenceState,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::sync::watch;
 
 pub struct AppState {
@@ -23,6 +28,7 @@ pub struct AppState {
     pub registry: Arc<Mutex<ParticipantRegistry>>,
     pub speech_config: Arc<Mutex<SpeechConfig>>,
     pub audio: Arc<SpeechOrchestrator>,
+    pub mcp_handle: Arc<Mutex<Option<McpServerHandle>>>,
     pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_demo_thread_id: Arc<Mutex<Option<String>>>,
 }
@@ -34,6 +40,7 @@ pub struct InitialStateResponse {
     pub participants: Vec<Participant>,
     pub speech_config: SpeechConfig,
     pub speech_status: SpeechRuntimeStatus,
+    pub mcp_status: Option<McpPublicStatus>,
     pub demo_running: bool,
 }
 
@@ -64,6 +71,38 @@ pub struct UpdatePermissionsPayload {
     pub permissions: ParticipantPermissions,
     #[serde(default)]
     pub thread_id: Option<String>,
+}
+
+fn enqueue_post_speech(
+    speech_config: &Arc<Mutex<SpeechConfig>>,
+    audio: &Arc<SpeechOrchestrator>,
+    post: &PostRecord,
+    participant: &Participant,
+) {
+    let speech_enabled = speech_config
+        .lock()
+        .map(|cfg| cfg.is_enabled_for(&participant.participant_id, participant.permissions.tts_enabled))
+        .unwrap_or(participant.permissions.tts_enabled);
+
+    let _ = audio.enqueue(SpeechEnqueueRequest {
+        thread_id: post.thread_id.clone(),
+        post_id: post.post_id.clone(),
+        res_no: post.res_no,
+        speaker: post.speaker.clone(),
+        speaker_name: post.speaker_name.clone(),
+        engine: if participant.manifest.voice_engine.is_empty() {
+            "chibi-tts".to_string()
+        } else {
+            participant.manifest.voice_engine.clone()
+        },
+        voice_id: if participant.manifest.voice_id.is_empty() {
+            "mio".to_string()
+        } else {
+            participant.manifest.voice_id.clone()
+        },
+        raw_body: post.body.clone(),
+        speech_enabled,
+    });
 }
 
 fn post_and_enqueue(
@@ -117,30 +156,11 @@ fn post_and_enqueue(
         prefix_decision: "direct_post".to_string(),
         detected_first_line: String::new(),
         round,
+        idempotency_key: None,
     })?;
 
     let _ = app.emit("stage:post_added", &post);
-
-    let _ = audio.enqueue(SpeechEnqueueRequest {
-        thread_id: post.thread_id.clone(),
-        post_id: post.post_id.clone(),
-        res_no: post.res_no,
-        speaker: post.speaker.clone(),
-        speaker_name: post.speaker_name.clone(),
-        engine: if participant.manifest.voice_engine.is_empty() {
-            "chibi-tts".to_string()
-        } else {
-            participant.manifest.voice_engine.clone()
-        },
-        voice_id: if participant.manifest.voice_id.is_empty() {
-            "mio".to_string()
-        } else {
-            participant.manifest.voice_id.clone()
-        },
-        raw_body: post.body.clone(),
-        speech_enabled,
-    })?;
-
+    enqueue_post_speech(speech_config, audio, &post, &participant);
     Ok(post)
 }
 
@@ -164,14 +184,41 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse,
         .map_err(|_| "speech_config lock poisoned".to_string())?
         .clone();
     let speech_status = state.audio.status();
+    let mcp_status = state
+        .mcp_handle
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.public_status()));
     Ok(InitialStateResponse {
         data_dir: state.store.root_dir().to_string_lossy().to_string(),
         threads,
         participants,
         speech_config,
         speech_status,
+        mcp_status,
         demo_running,
     })
+}
+
+#[tauri::command]
+fn get_mcp_status(state: State<'_, AppState>) -> Option<McpPublicStatus> {
+    state
+        .mcp_handle
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.public_status()))
+}
+
+#[tauri::command]
+fn get_mcp_token_for_copy(state: State<'_, AppState>) -> Result<String, String> {
+    let guard = state
+        .mcp_handle
+        .lock()
+        .map_err(|_| "mcp_handle lock poisoned".to_string())?;
+    let Some(ref handle) = *guard else {
+        return Err("MCP サーバーが起動していません".to_string());
+    };
+    Ok(handle.auth_token().to_string())
 }
 
 #[tauri::command]
@@ -217,14 +264,13 @@ fn create_thread(
 
     let meta = state.store.create_thread(
         &topic,
-        mode.as_deref().unwrap_or("stage_m1"),
+        mode.as_deref().unwrap_or("stage_m2"),
         participant_ids,
         display_names,
         DEFAULT_MAX_ROUNDS,
         serde_json::to_value(&speech_cfg).unwrap_or_else(|_| json!({})),
     )?;
 
-    // 参加中メンバーの入室を presence イベントとして JSONL に残す（res_no は消費しない）
     for p in &participants {
         let _ = state.store.append_presence(
             &meta.thread_id,
@@ -324,7 +370,7 @@ fn start_demo_dialogue(
             (
                 "p_yamato",
                 "p_mio",
-                "[serious] ああ。次は MCP で外部の仲間やマスコットたちも安全に迎えられるように広げていこう。まずはこの舞台をしっかり楽しもうぜ！".to_string(),
+                "[serious] ああ。掲示板 MCP サーバーも稼働して外部の仲間を安全に迎えられるようになったぞ。まずはこの舞台をしっかり楽しもうぜ！".to_string(),
                 2,
             ),
         ];
@@ -503,7 +549,7 @@ fn report_speech_result(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             let store = ConversationStore::new(default_threads_dir());
             let registry = Arc::new(Mutex::new(ParticipantRegistry::with_m1_default_duo()));
@@ -561,11 +607,40 @@ pub fn run() {
             );
             tauri::async_runtime::spawn(Arc::clone(&audio).run_worker_loop());
 
+            // 127.0.0.1 限定 掲示板 MCP HTTP サーバーを起動
+            let mcp_app = app.handle().clone();
+            let mcp_speech_cfg = Arc::clone(&speech_config);
+            let mcp_audio = Arc::clone(&audio);
+            let mcp_started = tauri::async_runtime::block_on(start_mcp_http_server(
+                store.clone(),
+                Arc::clone(&registry),
+                McpServerConfig {
+                    preferred_port: DEFAULT_MCP_PORT,
+                    info_file_path: Some(default_mcp_info_path()),
+                    presence_ttl_secs: 30,
+                    pacer_config: RatePacerConfig::production(),
+                },
+                Arc::new(move |ev: McpServerEvent| match ev {
+                    McpServerEvent::ParticipantUpdated(p) => {
+                        let _ = mcp_app.emit("stage:participant_updated", &p);
+                    }
+                    McpServerEvent::PostAdded { post, participant } => {
+                        let _ = mcp_app.emit("stage:post_added", &post);
+                        enqueue_post_speech(&mcp_speech_cfg, &mcp_audio, &post, &participant);
+                    }
+                    McpServerEvent::PostApprovalRequested(req) => {
+                        let _ = mcp_app.emit("stage:post_approval_requested", &req);
+                    }
+                }),
+            ))
+            .ok();
+
             app.manage(AppState {
                 store,
                 registry,
                 speech_config,
                 audio,
+                mcp_handle: Arc::new(Mutex::new(mcp_started)),
                 demo_stop_tx: Arc::new(Mutex::new(None)),
                 active_demo_thread_id: Arc::new(Mutex::new(None)),
             });
@@ -573,6 +648,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
+            get_mcp_status,
+            get_mcp_token_for_copy,
             list_threads,
             load_thread,
             create_thread,
@@ -584,6 +661,18 @@ pub fn run() {
             report_speech_progress,
             report_speech_result,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AI on Stage");
+        .build(tauri::generate_context!())
+        .expect("error while building AI on Stage");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                if let Ok(mut guard) = state.mcp_handle.lock() {
+                    if let Some(handle) = guard.take() {
+                        handle.shutdown();
+                    }
+                }
+            }
+        }
+    });
 }

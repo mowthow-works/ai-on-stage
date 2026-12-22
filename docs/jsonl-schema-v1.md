@@ -18,7 +18,7 @@ AI on Stage のすべてのスレッド記録は、`%LOCALAPPDATA%\AIonStage\thr
 1. **`thread_created`**: スレッド開始メタ（`title`, `topic`, `mode`, `participants`, `max_rounds`, `speech_config`）
 2. **`participant_presence`**: 参加者の入退室・状態変化（`participant_id`, `display_name`, `event_kind`, `state`）。`res_no` は消費しない。
 3. **`permission_changed`**: 権限 4 フラグ（`can_read`, `can_post`, `can_relay`, `tts_enabled`）の変更履歴と変更主体（`actor`）。
-4. **`post`**: 発言本体（`post_id`, `res_no`, `speaker`, `speaker_name`, `target`, `reply_to_post_id`, `mentions`, `body`, `raw_text`, `emotion_tags`, `voice_snapshot`, `speech_enabled`, `prefix_decision`, `detected_first_line`, `round`）。
+4. **`post`**: 発言本体（`post_id`, `res_no`, `speaker`, `speaker_name`, `target`, `reply_to_post_id`, `mentions`, `body`, `raw_text`, `emotion_tags`, `voice_snapshot`, `speech_enabled`, `prefix_decision`, `detected_first_line`, `round`, `idempotency_key`）。
 5. **`relay_decision`**: リレー継続／停止判定（`post_id`, `res_no`, `speaker`, `decision`, `next_speaker`, `round`）。
 6. **`speech_result`**: 読み上げ結果（`post_id`, `res_no`, `speaker`, `engine`, `voice_id`, `speech_started_at`, `speech_ended_at`, `duration_ms`, `status`, `reason`, `lip_sync_summary`）。
    - `status`: `completed` | `skipped` | `cancelled` | `timeout_synth_start` | `timeout_first_audio` | `timeout_playback_stall` | `timeout_queue_wait` | `timeout_overall` | `error`

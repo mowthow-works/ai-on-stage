@@ -41,3 +41,7 @@ pub fn default_threads_dir() -> PathBuf {
 pub fn default_logs_dir() -> PathBuf {
     default_data_root().join("logs")
 }
+
+pub fn default_mcp_info_path() -> PathBuf {
+    default_data_root().join("mcp_server.json")
+}

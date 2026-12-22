@@ -70,6 +70,8 @@ pub struct PostRecord {
     pub detected_first_line: String,
     #[serde(default)]
     pub round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     pub created_at: String,
 }
 
@@ -185,6 +187,7 @@ pub struct NewPostInput {
     pub prefix_decision: String,
     pub detected_first_line: String,
     pub round: u32,
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -291,14 +294,35 @@ impl ConversationStore {
 
     /// 既存 JSONL から最大 `seq` と最大 `res_no` を安全に計算したうえで投稿を追記する。
     pub fn append_post(&self, input: NewPostInput) -> Result<PostRecord, String> {
+        self.append_post_idempotent(input).map(|(rec, _)| rec)
+    }
+
+    /// `(thread_id, speaker, idempotency_key)` で重複投稿を防止しながら投稿を追記する。
+    /// 戻り値 `(record, is_duplicate)`：`is_duplicate == true` の場合は新規追記せず既存レコードを返す。
+    pub fn append_post_idempotent(&self, input: NewPostInput) -> Result<(PostRecord, bool), String> {
         let trimmed_body = input.body.trim();
         if trimmed_body.is_empty() {
             return Err("post body must not be empty".to_string());
         }
+        let normalized_idem = input
+            .idempotency_key
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect::<String>());
+
         let _g = self
             .write_lock
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
+
+        if let Some(ref idem_key) = normalized_idem {
+            if let Some(existing) =
+                self.find_post_by_idempotency_locked(&input.thread_id, &input.speaker, idem_key)?
+            {
+                return Ok((existing, true));
+            }
+        }
 
         let (last_seq, last_res_no) = self.scan_counters_locked(&input.thread_id)?;
         let seq = last_seq + 1;
@@ -333,6 +357,7 @@ impl ConversationStore {
             prefix_decision: input.prefix_decision,
             detected_first_line: input.detected_first_line,
             round: input.round,
+            idempotency_key: normalized_idem.clone(),
             created_at: created_at.clone(),
         };
 
@@ -356,11 +381,66 @@ impl ConversationStore {
             "prefix_decision": record.prefix_decision,
             "detected_first_line": record.detected_first_line,
             "round": record.round,
+            "idempotency_key": record.idempotency_key,
             "created_at": created_at,
         });
 
         self.append_event_locked(&input.thread_id, &ev)?;
-        Ok(record)
+        Ok((record, false))
+    }
+
+    pub fn find_post_by_idempotency(
+        &self,
+        thread_id: &str,
+        speaker: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<PostRecord>, String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        self.find_post_by_idempotency_locked(thread_id, speaker, idempotency_key)
+    }
+
+    fn find_post_by_idempotency_locked(
+        &self,
+        thread_id: &str,
+        speaker: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<PostRecord>, String> {
+        let path = self.thread_file_path(thread_id)?;
+        if !path.is_file() {
+            return Err("thread not found".to_string());
+        }
+        let file = fs::File::open(&path).map_err(|e| format!("open error: {}", e))?;
+        let reader = BufReader::new(file);
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if val.get("type").and_then(|v| v.as_str()) != Some("post") {
+                continue;
+            }
+            let sp = val.get("speaker").and_then(|v| v.as_str()).unwrap_or("");
+            let ik = val
+                .get("idempotency_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if sp == speaker && ik == idempotency_key {
+                if let Ok(mut p) = serde_json::from_value::<PostRecord>(val) {
+                    if p.post_id.is_empty() {
+                        p.post_id = format!("post_{}_{}", p.thread_id, p.res_no);
+                    }
+                    return Ok(Some(p));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// presence イベントを追記する（`res_no` は消費しない）。
@@ -807,7 +887,7 @@ impl ConversationStore {
         is_running: bool,
     ) -> Result<ThreadPage, String> {
         let detail = self.load_thread(thread_id)?;
-        let clamped_limit = limit.clamp(1, 200);
+        let clamped_limit = limit.clamp(1, 100);
         let start_after = after_res_no.unwrap_or(0);
         let filtered: Vec<PostRecord> = detail
             .posts
@@ -870,7 +950,7 @@ impl ConversationStore {
         if q.is_empty() {
             return Vec::new();
         }
-        let clamped_limit = limit.clamp(1, 100);
+        let clamped_limit = limit.clamp(1, 50);
         let mut hits = Vec::new();
 
         let thread_ids: Vec<String> = match thread_id {
@@ -878,6 +958,7 @@ impl ConversationStore {
             None => self
                 .list_threads(None)
                 .into_iter()
+                .take(10)
                 .map(|s| s.thread_id)
                 .collect(),
         };
@@ -966,6 +1047,7 @@ mod tests {
                 prefix_decision: "direct_post".to_string(),
                 detected_first_line: String::new(),
                 round: 1,
+                idempotency_key: None,
             })
             .unwrap();
         assert_eq!(p1.res_no, 1);
@@ -987,9 +1069,34 @@ mod tests {
                 prefix_decision: "direct_post".to_string(),
                 detected_first_line: String::new(),
                 round: 1,
+                idempotency_key: Some("idem-1".to_string()),
             })
             .unwrap();
         assert_eq!(p2.res_no, 2);
+
+        // 再起動後も同一 (thread_id, speaker, idempotency_key) は重複投稿されない
+        let store3 = ConversationStore::new(dir.clone());
+        let (dup, is_dup) = store3
+            .append_post_idempotent(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_yamato".to_string(),
+                speaker_name: "ヤマト".to_string(),
+                target: Some("p_mio".to_string()),
+                reply_to_post_id: Some(p1.post_id.clone()),
+                mentions: vec!["p_mio".to_string()],
+                body: "重複送信された本文".to_string(),
+                raw_text: "重複送信された本文".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: true,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: Some("idem-1".to_string()),
+            })
+            .unwrap();
+        assert!(is_dup);
+        assert_eq!(dup.post_id, p2.post_id);
+        assert_eq!(dup.res_no, 2);
 
         store2
             .append_speech_result(NewSpeechResultInput {

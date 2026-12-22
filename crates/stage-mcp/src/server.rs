@@ -1,0 +1,1389 @@
+use crate::{
+    authorize_board_post, authorize_board_read, handle_board_hello, BoardHeartbeatRequest,
+    BoardHelloRequest, BoardPostRequest, BoardReadPostRequest, BoardReadThreadRequest,
+    BoardSearchRequest, ProtocolError, DEFAULT_MCP_PORT, ERR_INVALID_REQUEST, ERR_NOT_FOUND,
+    ERR_POST_APPROVAL_REQUIRED, ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED,
+    ERR_SESSION_NOT_FOUND, MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION,
+};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
+use stage_core::store::{ConversationStore, NewPostInput, PostRecord};
+use stage_participants::{
+    check_protocol_version, Participant, ParticipantRegistry, PresenceState,
+    DEFAULT_PRESENCE_TTL_SECS, STAGE_PROTOCOL_VERSION,
+};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub endpoint_url: String,
+    pub auth_token: String,
+    pub stage_protocol_version: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpPublicStatus {
+    pub running: bool,
+    pub port: u16,
+    pub endpoint_url: String,
+    pub token_masked: String,
+    pub info_file_path: Option<String>,
+    pub stage_protocol_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostApprovalRequestEvent {
+    pub participant_id: String,
+    pub display_name: String,
+    pub thread_id: String,
+    pub requested_permission: String,
+    pub requested_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum McpServerEvent {
+    ParticipantUpdated(Participant),
+    PostAdded {
+        post: PostRecord,
+        participant: Participant,
+    },
+    /// 未承認投稿時の承認バナー用イベント（投稿本文は一切含めない）
+    PostApprovalRequested(PostApprovalRequestEvent),
+}
+
+pub type McpEventSink = Arc<dyn Fn(McpServerEvent) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct McpServerConfig {
+    pub preferred_port: u16,
+    pub info_file_path: Option<PathBuf>,
+    pub presence_ttl_secs: i64,
+    pub pacer_config: RatePacerConfig,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            preferred_port: DEFAULT_MCP_PORT,
+            info_file_path: None,
+            presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
+            pacer_config: RatePacerConfig::production(),
+        }
+    }
+}
+
+pub struct McpServerHandle {
+    pub info: McpServerInfo,
+    info_file_path: Option<PathBuf>,
+    shutdown_flag: Arc<AtomicBool>,
+    accept_task: tokio::task::JoinHandle<()>,
+    sweep_task: tokio::task::JoinHandle<()>,
+}
+
+impl McpServerHandle {
+    pub fn public_status(&self) -> McpPublicStatus {
+        let masked = if self.info.auth_token.len() >= 8 {
+            format!(
+                "{}••••{}",
+                &self.info.auth_token[..4],
+                &self.info.auth_token[self.info.auth_token.len() - 4..]
+            )
+        } else {
+            "••••••••".to_string()
+        };
+        McpPublicStatus {
+            running: !self.shutdown_flag.load(Ordering::Acquire),
+            port: self.info.port,
+            endpoint_url: self.info.endpoint_url.clone(),
+            token_masked: masked,
+            info_file_path: self
+                .info_file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            stage_protocol_version: self.info.stage_protocol_version.clone(),
+        }
+    }
+
+    pub fn auth_token(&self) -> &str {
+        &self.info.auth_token
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.accept_task.abort();
+        self.sweep_task.abort();
+        if let Some(ref p) = self.info_file_path {
+            cleanup_info_if_mine(p);
+        }
+    }
+}
+
+impl Drop for McpServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
+struct ServerContext {
+    port: u16,
+    auth_token: String,
+    store: ConversationStore,
+    registry: Arc<Mutex<ParticipantRegistry>>,
+    pacer: Arc<Mutex<ParticipantRatePacer>>,
+    pacer_config: RatePacerConfig,
+    sink: McpEventSink,
+}
+
+fn generate_random_hex_token() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_err() {
+        return format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    }
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_info_atomic(path: &Path, info: &McpServerInfo) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all error: {}", e))?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(info).map_err(|e| format!("serialize error: {}", e))?;
+    fs::write(&tmp, body).map_err(|e| format!("write tmp error: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename error: {}", e)
+    })
+}
+
+pub fn cleanup_info_if_mine(path: &Path) {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(info) = serde_json::from_str::<McpServerInfo>(&raw) {
+            if info.pid == std::process::id() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+pub async fn start_mcp_http_server(
+    store: ConversationStore,
+    registry: Arc<Mutex<ParticipantRegistry>>,
+    config: McpServerConfig,
+    sink: McpEventSink,
+) -> Result<McpServerHandle, String> {
+    let listener = match TcpListener::bind(("127.0.0.1", config.preferred_port)).await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|e| format!("bind 127.0.0.1 failed: {}", e))?,
+    };
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {}", e))?
+        .port();
+
+    let auth_token = generate_random_hex_token();
+    let info = McpServerInfo {
+        pid: std::process::id(),
+        port,
+        endpoint_url: format!("http://127.0.0.1:{}/mcp", port),
+        auth_token: auth_token.clone(),
+        stage_protocol_version: STAGE_PROTOCOL_VERSION.to_string(),
+        started_at: Local::now().to_rfc3339(),
+    };
+
+    if let Some(ref info_path) = config.info_file_path {
+        write_info_atomic(info_path, &info)?;
+    }
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let ctx = ServerContext {
+        port,
+        auth_token,
+        store: store.clone(),
+        registry: Arc::clone(&registry),
+        pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
+        pacer_config: config.pacer_config,
+        sink: Arc::clone(&sink),
+    };
+
+    let sf_accept = Arc::clone(&shutdown_flag);
+    let accept_task = tokio::spawn(async move {
+        loop {
+            if sf_accept.load(Ordering::Acquire) {
+                break;
+            }
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let c = ctx.clone();
+                    tokio::spawn(async move {
+                        handle_connection(stream, c).await;
+                    });
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    });
+
+    // TTL 超過した外部参加者を offline に遷移（進行中スレッドは閉じない）
+    let sf_sweep = Arc::clone(&shutdown_flag);
+    let reg_sweep = Arc::clone(&registry);
+    let store_sweep = store;
+    let sink_sweep = sink;
+    let ttl_secs = config.presence_ttl_secs.max(1);
+    let sweep_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            if sf_sweep.load(Ordering::Acquire) {
+                break;
+            }
+            let transitioned = {
+                let Ok(mut reg) = reg_sweep.lock() else {
+                    continue;
+                };
+                reg.sweep_stale_presence(Local::now(), ttl_secs)
+            };
+            if !transitioned.is_empty() {
+                let latest_tid = store_sweep
+                    .list_threads(None)
+                    .first()
+                    .map(|t| t.thread_id.clone());
+                for p in transitioned {
+                    if let Some(ref tid) = latest_tid {
+                        let _ = store_sweep.append_presence(
+                            tid,
+                            &p.participant_id,
+                            &p.display_name,
+                            "offline",
+                            "offline",
+                        );
+                    }
+                    (sink_sweep)(McpServerEvent::ParticipantUpdated(p));
+                }
+            }
+        }
+    });
+
+    Ok(McpServerHandle {
+        info,
+        info_file_path: config.info_file_path,
+        shutdown_flag,
+        accept_task,
+        sweep_task,
+    })
+}
+
+pub fn validate_http_security(
+    headers: &HashMap<String, String>,
+    expected_port: u16,
+    expected_token: &str,
+    require_auth: bool,
+) -> Result<(), (u16, &'static str)> {
+    let host = headers
+        .get("host")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed_ip = format!("127.0.0.1:{}", expected_port);
+    let allowed_local = format!("localhost:{}", expected_port);
+    if host != allowed_ip && host != allowed_local {
+        return Err((403, "Forbidden Host"));
+    }
+
+    if let Some(origin) = headers.get("origin") {
+        let orig = origin.trim().to_ascii_lowercase();
+        let ok_origin = orig == format!("http://127.0.0.1:{}", expected_port)
+            || orig == format!("http://localhost:{}", expected_port);
+        if !ok_origin {
+            return Err((403, "Forbidden Origin"));
+        }
+    }
+
+    if require_auth {
+        let auth = headers.get("authorization").map(|s| s.trim()).unwrap_or("");
+        let Some(provided) = auth.strip_prefix("Bearer ").map(|s| s.trim()) else {
+            return Err((401, "Unauthorized"));
+        };
+        if provided.is_empty() || !constant_time_eq(provided, expected_token) {
+            return Err((401, "Unauthorized"));
+        }
+    }
+
+    Ok(())
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, HashMap<String, String>, Vec<u8>), (u16, &'static str)> {
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut req_line))
+        .await
+        .map_err(|_| (408, "Request Timeout"))?
+        .map_err(|_| (400, "Bad Request"))?;
+    if n == 0 {
+        return Err((400, "Empty Request"));
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().ok_or((400, "Bad Request"))?.to_string();
+    let target = parts.next().ok_or((400, "Bad Request"))?.to_string();
+
+    let mut headers = HashMap::new();
+    let mut total_head = req_line.len();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err((408, "Header Timeout"));
+        }
+        let mut line = String::new();
+        let bytes = tokio::time::timeout(rem, reader.read_line(&mut line))
+            .await
+            .map_err(|_| (408, "Header Timeout"))?
+            .map_err(|_| (400, "Bad Request"))?;
+        if bytes == 0 {
+            break;
+        }
+        total_head += bytes;
+        if total_head > MAX_HTTP_HEADER_BYTES {
+            return Err((431, "Header Too Large"));
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let mut body = Vec::new();
+    if let Some(cl_str) = headers.get("content-length") {
+        let cl = cl_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| (400, "Invalid Content-Length"))?;
+        if cl > MAX_HTTP_BODY_BYTES {
+            return Err((413, "Payload Too Large"));
+        }
+        if cl > 0 {
+            body.resize(cl, 0);
+            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut body))
+                .await
+                .map_err(|_| (408, "Body Timeout"))?
+                .map_err(|_| (400, "Body Read Error"))?;
+        }
+    }
+
+    Ok((method, target, headers, body))
+}
+
+async fn write_json_response(stream: &mut TcpStream, code: u16, reason: &str, payload: &Value) {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        code,
+        reason,
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&body).await;
+    let _ = stream.flush().await;
+}
+
+async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
+    let (method, target, headers, body) = match read_http_request(&mut stream).await {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            write_json_response(&mut stream, code, msg, &json!({ "error": msg })).await;
+            return;
+        }
+    };
+
+    let path = target.split('?').next().unwrap_or("/");
+
+    if method == "GET" && path == "/health" {
+        if let Err((code, msg)) = validate_http_security(&headers, ctx.port, &ctx.auth_token, false)
+        {
+            write_json_response(&mut stream, code, msg, &json!({ "error": msg })).await;
+            return;
+        }
+        write_json_response(
+            &mut stream,
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "service": MCP_HEALTH_SERVICE_ID,
+                "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+            }),
+        )
+        .await;
+        return;
+    }
+
+    if method != "POST" || path != "/mcp" {
+        write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "Not Found" })).await;
+        return;
+    }
+
+    if let Err((code, msg)) = validate_http_security(&headers, ctx.port, &ctx.auth_token, true) {
+        write_json_response(&mut stream, code, msg, &json!({ "error": msg })).await;
+        return;
+    }
+
+    let rpc: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+                }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+    let rpc_method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    if rpc_method == "notifications/initialized" {
+        write_json_response(&mut stream, 202, "Accepted", &json!({ "ok": true })).await;
+        return;
+    }
+
+    let response = dispatch_jsonrpc(id, rpc_method, params, &ctx);
+    write_json_response(&mut stream, 200, "OK", &response).await;
+}
+
+fn dispatch_jsonrpc(id: Value, method: &str, params: Value, ctx: &ServerContext) -> Value {
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "ai-on-stage",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION
+                }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": mcp_tool_definitions()
+            }
+        }),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match dispatch_tool_call(name, args, ctx) {
+                Ok(data) => {
+                    let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": data,
+                            "isError": false
+                        }
+                    })
+                }
+                Err(err) => {
+                    let text = serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": err,
+                            "isError": true
+                        }
+                    })
+                }
+            }
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+        }),
+    }
+}
+
+fn dispatch_tool_call(
+    name: &str,
+    args: Value,
+    ctx: &ServerContext,
+) -> Result<Value, ProtocolError> {
+    match name {
+        "board_hello" => {
+            let req: BoardHelloRequest = serde_json::from_value(args).map_err(|e| ProtocolError {
+                code: ERR_INVALID_REQUEST.to_string(),
+                message: format!("invalid board_hello args: {}", e),
+                retry_after_secs: None,
+            })?;
+            let (resp, participant) = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                handle_board_hello(&mut reg, req)?
+            };
+
+            let threads = ctx.store.list_threads(None);
+            if let Some(latest) = threads.first() {
+                let _ = ctx.store.append_presence(
+                    &latest.thread_id,
+                    &participant.participant_id,
+                    &participant.display_name,
+                    "joined",
+                    "online",
+                );
+            }
+            (ctx.sink)(McpServerEvent::ParticipantUpdated(participant));
+
+            let active_threads: Vec<Value> = threads
+                .into_iter()
+                .take(10)
+                .map(|t| {
+                    json!({
+                        "thread_id": t.thread_id,
+                        "title": t.title,
+                        "post_count": t.post_count,
+                        "created_at": t.created_at
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "stage_protocol_version": resp.stage_protocol_version,
+                "session_id": resp.session_id,
+                "participant_id": resp.participant_id,
+                "display_name": resp.display_name,
+                "role": resp.role,
+                "permissions": resp.permissions,
+                "presence_ttl_secs": resp.presence_ttl_secs,
+                "active_threads": active_threads,
+            }))
+        }
+        "board_heartbeat" => {
+            let req: BoardHeartbeatRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_heartbeat args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            if let Err(msg) = check_protocol_version(&req.stage_protocol_version) {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+            let updated = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let Some(existing) = reg.touch_session(&req.session_id) else {
+                    return Err(ProtocolError {
+                        code: ERR_SESSION_NOT_FOUND.to_string(),
+                        message: "unknown session_id".to_string(),
+                        retry_after_secs: None,
+                    });
+                };
+                if req.leave {
+                    reg.update_presence(&existing.participant_id, PresenceState::Offline)
+                        .unwrap_or(existing)
+                } else if let Some(ref st) = req.state {
+                    let parsed_state = match st.as_str() {
+                        "thinking" => PresenceState::Thinking,
+                        "away" => PresenceState::Away,
+                        _ => PresenceState::Online,
+                    };
+                    reg.update_presence(&existing.participant_id, parsed_state)
+                        .unwrap_or(existing)
+                } else {
+                    existing
+                }
+            };
+
+            if req.leave {
+                if let Some(latest) = ctx.store.list_threads(None).first() {
+                    let _ = ctx.store.append_presence(
+                        &latest.thread_id,
+                        &updated.participant_id,
+                        &updated.display_name,
+                        "left",
+                        "offline",
+                    );
+                }
+            }
+            (ctx.sink)(McpServerEvent::ParticipantUpdated(updated.clone()));
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "participant_id": updated.participant_id,
+                "presence": updated.presence,
+                "last_seen_at": updated.last_seen_at,
+            }))
+        }
+        "board_post" => {
+            let req: BoardPostRequest = serde_json::from_value(args).map_err(|e| ProtocolError {
+                code: ERR_INVALID_REQUEST.to_string(),
+                message: format!("invalid board_post args: {}", e),
+                retry_after_secs: None,
+            })?;
+
+            // session_id の生存更新と権限確認（未承認時は本文を一切保存せず通知のみ発火）
+            let participant = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                match authorize_board_post(&reg, &req) {
+                    Ok(p) => p.clone(),
+                    Err(err) => {
+                        if err.code == ERR_POST_APPROVAL_REQUIRED {
+                            if let Some(unapproved) = reg.get_by_session(&req.session_id) {
+                                // セキュリティ原則：投稿本文は一切含めない
+                                (ctx.sink)(McpServerEvent::PostApprovalRequested(
+                                    PostApprovalRequestEvent {
+                                        participant_id: unapproved.participant_id.clone(),
+                                        display_name: unapproved.display_name.clone(),
+                                        thread_id: req.thread_id.clone(),
+                                        requested_permission: "can_post".to_string(),
+                                        requested_at: Local::now().to_rfc3339(),
+                                    },
+                                ));
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+
+            // 1. 同一 (thread_id, speaker, idempotency_key) の再送はレート消費前に冪等返却する
+            if let Some(ref raw_key) = req.idempotency_key {
+                let trimmed_key = raw_key.trim();
+                if !trimmed_key.is_empty() {
+                    if let Ok(Some(existing)) = ctx.store.find_post_by_idempotency(
+                        &req.thread_id,
+                        &participant.participant_id,
+                        trimmed_key,
+                    ) {
+                        return Ok(json!({
+                            "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                            "post_id": existing.post_id,
+                            "res_no": existing.res_no,
+                            "seq": existing.seq,
+                            "created_at": existing.created_at,
+                            "duplicate": true,
+                            "speech_queued": false,
+                        }));
+                    }
+                }
+            }
+
+            // 2. 新規投稿のみレート制御を適用
+            let wait = {
+                let mut pacer = ctx.pacer.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "pacer poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                pacer.compute_wait(&participant.participant_id, Instant::now(), ctx.pacer_config)
+            };
+            if !wait.is_zero() {
+                let retry_secs = (wait.as_millis() as u64).div_ceil(1000).max(1);
+                return Err(ProtocolError {
+                    code: ERR_RATE_LIMITED.to_string(),
+                    message: format!("rate limit exceeded; retry after {}s", retry_secs),
+                    retry_after_secs: Some(retry_secs),
+                });
+            }
+
+            let voice_snapshot = json!({
+                "engine": if participant.manifest.voice_engine.is_empty() {
+                    "chibi-tts"
+                } else {
+                    participant.manifest.voice_engine.as_str()
+                },
+                "voice_id": if participant.manifest.voice_id.is_empty() {
+                    "mio"
+                } else {
+                    participant.manifest.voice_id.as_str()
+                },
+            });
+
+            // 発言者情報はサーバー管理の participant のみ使用（なりすまし防止）
+            let (post, is_duplicate) = ctx
+                .store
+                .append_post_idempotent(NewPostInput {
+                    thread_id: req.thread_id.clone(),
+                    speaker: participant.participant_id.clone(),
+                    speaker_name: participant.display_name.clone(),
+                    target: req.mentions.first().cloned(),
+                    reply_to_post_id: req.reply_to_post_id,
+                    mentions: req.mentions,
+                    body: req.body.clone(),
+                    raw_text: req.body,
+                    voice_snapshot,
+                    speech_enabled: participant.permissions.tts_enabled,
+                    prefix_decision: "mcp_board_post".to_string(),
+                    detected_first_line: String::new(),
+                    round: 1,
+                    idempotency_key: req.idempotency_key,
+                })
+                .map_err(|e| ProtocolError {
+                    code: if e.contains("not found") {
+                        ERR_NOT_FOUND.to_string()
+                    } else {
+                        ERR_INVALID_REQUEST.to_string()
+                    },
+                    message: e,
+                    retry_after_secs: None,
+                })?;
+
+            if !is_duplicate {
+                if let Ok(mut pacer) = ctx.pacer.lock() {
+                    pacer.record_send(&participant.participant_id, Instant::now());
+                }
+                // 投稿だけでは会話リレーを自動開始しない（UI表示＋読み上げキュー投入のみ通知）
+                (ctx.sink)(McpServerEvent::PostAdded {
+                    post: post.clone(),
+                    participant: participant.clone(),
+                });
+            }
+
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "post_id": post.post_id,
+                "res_no": post.res_no,
+                "seq": post.seq,
+                "created_at": post.created_at,
+                "duplicate": is_duplicate,
+                "speech_queued": !is_duplicate && participant.permissions.tts_enabled,
+            }))
+        }
+        "board_read_thread" => {
+            let req: BoardReadThreadRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_read_thread args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                let _ = authorize_board_read(&reg, &req.stage_protocol_version, &req.session_id)?;
+            }
+            let page = ctx
+                .store
+                .read_thread_page(&req.thread_id, req.after_res_no, req.limit.unwrap_or(50), false)
+                .map_err(|e| ProtocolError {
+                    code: ERR_NOT_FOUND.to_string(),
+                    message: e,
+                    retry_after_secs: None,
+                })?;
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "meta": page.meta,
+                "posts": page.posts,
+                "has_more": page.has_more,
+                "next_cursor": page.next_cursor,
+                "thread_state": page.thread_state,
+            }))
+        }
+        "board_read_post" => {
+            let req: BoardReadPostRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_read_post args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                let _ = authorize_board_read(&reg, &req.stage_protocol_version, &req.session_id)?;
+            }
+            let post = ctx
+                .store
+                .read_post(&req.thread_id, req.post_id.as_deref(), req.res_no)
+                .map_err(|e| ProtocolError {
+                    code: ERR_NOT_FOUND.to_string(),
+                    message: e,
+                    retry_after_secs: None,
+                })?;
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "post": post,
+            }))
+        }
+        "board_search" => {
+            let req: BoardSearchRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_search args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                let _ = authorize_board_read(&reg, &req.stage_protocol_version, &req.session_id)?;
+            }
+            let hits = ctx.store.search_posts(
+                &req.query,
+                req.thread_id.as_deref(),
+                req.speaker.as_deref(),
+                req.limit.unwrap_or(20),
+            );
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "hits": hits,
+            }))
+        }
+        _ => Err(ProtocolError {
+            code: ERR_NOT_FOUND.to_string(),
+            message: format!("unknown tool: {}", name),
+            retry_after_secs: None,
+        }),
+    }
+}
+
+fn mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "board_hello",
+            "description": "AI on Stage へ接続し、サーバー発行の session_id / participant_id を取得します。初回接続は常に参照のみ（observer）です。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "display_name"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "display_name": { "type": "string" },
+                    "client_kind": { "type": "string", "enum": ["mascot", "agent", "human", "local_demo"] },
+                    "capabilities": { "type": "array", "items": { "type": "string" } },
+                    "manifest": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "board_heartbeat",
+            "description": "参加者の生存通知または明示的離脱（leave: true）を送信します。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "state": { "type": "string", "enum": ["online", "thinking", "away"] },
+                    "leave": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "board_post",
+            "description": "人間承認（can_post=true）済みの参加者がスレッドへ投稿します。投稿だけでは会話リレーを自動開始しません。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "thread_id", "body"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "body": { "type": "string" },
+                    "reply_to_post_id": { "type": "string" },
+                    "mentions": { "type": "array", "items": { "type": "string" } },
+                    "idempotency_key": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "board_read_thread",
+            "description": "スレッドのメタ情報と投稿をページング（最大100件）で参照します。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "thread_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "after_res_no": { "type": "integer" },
+                    "limit": { "type": "integer", "maximum": 100 }
+                }
+            }
+        },
+        {
+            "name": "board_read_post",
+            "description": "スレッド内の単一レスを post_id または res_no で参照します。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "thread_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "post_id": { "type": "string" },
+                    "res_no": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "board_search",
+            "description": "スレッド内の投稿を検索します（最大50件、スレッド未指定時は直近10スレッド上限）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "query"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "query": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "speaker": { "type": "string" },
+                    "limit": { "type": "integer", "maximum": 50 }
+                }
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stage_participants::ParticipantPermissions;
+
+    async fn raw_http_call(
+        port: u16,
+        method: &str,
+        path: &str,
+        host_header: &str,
+        origin_header: Option<&str>,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+    ) -> (u16, Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let body_bytes = body
+            .map(|v| serde_json::to_vec(v).unwrap())
+            .unwrap_or_default();
+        let mut req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            method,
+            path,
+            host_header,
+            body_bytes.len()
+        );
+        if let Some(orig) = origin_header {
+            req.push_str(&format!("Origin: {}\r\n", orig));
+        }
+        if let Some(tok) = bearer {
+            req.push_str(&format!("Authorization: Bearer {}\r\n", tok));
+        }
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).await.unwrap();
+        }
+        stream.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        let (head, rest) = resp_str.split_once("\r\n\r\n").unwrap();
+        let status_code = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let json_body: Value = serde_json::from_str(rest).unwrap_or_else(|_| json!({}));
+        (status_code, json_body)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ai_on_stage_mcp_{}_{}", tag, Uuid::new_v4().simple()))
+    }
+
+    #[tokio::test]
+    async fn full_mcp_http_security_approval_idempotency_rate_and_read_flow() {
+        let dir = temp_dir("e2e");
+        let store = ConversationStore::new(dir.join("threads"));
+        let meta = store
+            .create_thread("MCP統合テスト", "stage_m2", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        let registry = Arc::new(Mutex::new(ParticipantRegistry::with_m1_default_duo()));
+        let events: Arc<Mutex<Vec<McpServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+        let info_path = dir.join("mcp_server.json");
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&registry),
+            McpServerConfig {
+                preferred_port: 0,
+                info_file_path: Some(info_path.clone()),
+                presence_ttl_secs: 30,
+                pacer_config: RatePacerConfig {
+                    min_interval: Duration::from_secs(10),
+                    window: Duration::from_secs(60),
+                    max_per_window: 2,
+                },
+            },
+            Arc::new(move |ev| {
+                ev_clone.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let tok = handle.auth_token().to_string();
+        let host = format!("127.0.0.1:{}", port);
+
+        // 1. /health はトークン不要・トークン非露出で 200
+        let (code, health) = raw_http_call(port, "GET", "/health", &host, None, None, None).await;
+        assert_eq!(code, 200);
+        assert_eq!(health["service"], MCP_HEALTH_SERVICE_ID);
+        assert!(health.get("auth_token").is_none());
+        assert!(info_path.is_file());
+
+        // 2. 未認証 POST /mcp は 401
+        let (code, _) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            None,
+            Some(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        // 3. 不正 Host / 不正 Origin は 403
+        let (code, _) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            "evil.example.com",
+            None,
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        let (code, _) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            Some("https://evil.example.com"),
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // 4. board_hello（未知フィールドは無視、初回 observer、重複名サフィックス確認）
+        let (code, hello_rpc) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_hello",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "display_name": "ミオ",
+                        "client_kind": "agent",
+                        "unknown_future_field": 12345
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(hello_rpc["result"]["isError"], false);
+        let hello_sc = &hello_rpc["result"]["structuredContent"];
+        assert_eq!(hello_sc["display_name"], "ミオ #2"); // 既存のミオと重複→#2付与
+        assert_eq!(hello_sc["permissions"]["can_read"], true);
+        assert_eq!(hello_sc["permissions"]["can_post"], false);
+        let session_id = hello_sc["session_id"].as_str().unwrap().to_string();
+        let participant_id = hello_sc["participant_id"].as_str().unwrap().to_string();
+
+        // 5. 未承認 board_post は POST_APPROVAL_REQUIRED で拒否＆本文はイベントへ含めない
+        let (_, denied_rpc) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "session_id": session_id,
+                        "thread_id": meta.thread_id,
+                        "body": "未承認の秘密本文"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(denied_rpc["result"]["isError"], true);
+        assert_eq!(
+            denied_rpc["result"]["structuredContent"]["code"],
+            ERR_POST_APPROVAL_REQUIRED
+        );
+        // 承認要求イベントに本文が含まれていないこと（構造上フィールド自体がない）
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, McpServerEvent::PostApprovalRequested(r) if r.participant_id == participant_id)));
+        assert_eq!(store.load_thread(&meta.thread_id).unwrap().posts.len(), 0);
+
+        // 6. 人間承認（can_post=true）後に board_post 成功
+        registry
+            .lock()
+            .unwrap()
+            .update_permissions(
+                &participant_id,
+                ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: false,
+                    tts_enabled: true,
+                },
+            )
+            .unwrap();
+
+        let (_, ok_post) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "session_id": session_id,
+                        "thread_id": meta.thread_id,
+                        "body": "承認ありがとう！外部MCPからの初投稿だよ！",
+                        "idempotency_key": "k-001"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(ok_post["result"]["isError"], false);
+        assert_eq!(ok_post["result"]["structuredContent"]["res_no"], 1);
+        assert_eq!(ok_post["result"]["structuredContent"]["duplicate"], false);
+
+        // 7a. 同一 idempotency_key の再送はレート上限に引っかからず冪等返却される
+        let (_, dup_post) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "session_id": session_id,
+                        "thread_id": meta.thread_id,
+                        "body": "再送された本文",
+                        "idempotency_key": "k-001"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(dup_post["result"]["isError"], false);
+        assert_eq!(dup_post["result"]["structuredContent"]["duplicate"], true);
+        assert_eq!(dup_post["result"]["structuredContent"]["res_no"], 1);
+
+        // 7b. 別キーでの直後連投は RATE_LIMITED で拒否される
+        let (_, rate_limited) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "session_id": session_id,
+                        "thread_id": meta.thread_id,
+                        "body": "連投テスト"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(rate_limited["result"]["isError"], true);
+        assert_eq!(
+            rate_limited["result"]["structuredContent"]["code"],
+            ERR_RATE_LIMITED
+        );
+
+        // 8. 参照系（board_read_thread / board_read_post / board_search）
+        let (_, read_thr) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_read_thread",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "session_id": session_id,
+                        "thread_id": meta.thread_id
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(read_thr["result"]["isError"], false);
+        assert_eq!(read_thr["result"]["structuredContent"]["posts"].as_array().unwrap().len(), 1);
+
+        let (_, search_res) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_search",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "session_id": session_id,
+                        "query": "外部MCP"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(search_res["result"]["isError"], false);
+        assert_eq!(search_res["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
+
+        // 9. シャットダウンで mcp_server.json が削除される
+        handle.shutdown();
+        assert!(!info_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

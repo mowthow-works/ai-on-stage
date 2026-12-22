@@ -3,7 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
 import type {
   InitialStateResponse,
+  McpPublicStatus,
   Participant,
+  ParticipantPermissions,
+  PostApprovalRequestEvent,
   PostRecord,
   SpeechCancelPayload,
   SpeechConfig,
@@ -38,9 +41,14 @@ interface UiState {
   participants: Participant[];
   speechConfig: SpeechConfig;
   speechStatus: SpeechRuntimeStatus;
+  mcpStatus: McpPublicStatus | null;
+  pendingApproval: PostApprovalRequestEvent | null;
+  dismissedApprovals: Map<string, number>;
   demoRunning: boolean;
   lipSyncLevels: Record<string, number>;
 }
+
+const APPROVAL_DISMISS_COOLDOWN_MS = 60_000;
 
 const state: UiState = {
   dataDir: "",
@@ -49,6 +57,9 @@ const state: UiState = {
   participants: [],
   speechConfig: { enabled: true, participants: {} },
   speechStatus: { queue_len: 0, max_queue_len: 8 },
+  mcpStatus: null,
+  pendingApproval: null,
+  dismissedApprovals: new Map(),
   demoRunning: false,
   lipSyncLevels: {},
 };
@@ -58,6 +69,12 @@ const els = {
   btnToggleSidebar: document.getElementById("btn-toggle-sidebar") as HTMLButtonElement,
   speechGlobalToggle: document.getElementById("speech-global-toggle") as HTMLInputElement,
   participantList: document.getElementById("participant-list") as HTMLElement,
+  mcpStatusTag: document.getElementById("mcp-status-tag") as HTMLElement,
+  mcpEndpointUrl: document.getElementById("mcp-endpoint-url") as HTMLElement,
+  mcpTokenMasked: document.getElementById("mcp-token-masked") as HTMLElement,
+  btnCopyMcpUrl: document.getElementById("btn-copy-mcp-url") as HTMLButtonElement,
+  btnCopyMcpToken: document.getElementById("btn-copy-mcp-token") as HTMLButtonElement,
+  mcpHint: document.getElementById("mcp-hint") as HTMLElement,
   createThreadForm: document.getElementById("create-thread-form") as HTMLFormElement,
   topicInput: document.getElementById("topic-input") as HTMLTextAreaElement,
   btnCreateThread: document.getElementById("btn-create-thread") as HTMLButtonElement,
@@ -72,6 +89,10 @@ const els = {
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
   btnStop: document.getElementById("btn-stop") as HTMLButtonElement,
   boardScroll: document.getElementById("board-scroll") as HTMLElement,
+  approvalBanner: document.getElementById("approval-banner") as HTMLElement,
+  approvalBannerText: document.getElementById("approval-banner-text") as HTMLElement,
+  btnApprovePost: document.getElementById("btn-approve-post") as HTMLButtonElement,
+  btnDismissApproval: document.getElementById("btn-dismiss-approval") as HTMLButtonElement,
   threadTitle: document.getElementById("thread-title") as HTMLElement,
   threadMetaLine: document.getElementById("thread-meta-line") as HTMLElement,
   resList: document.getElementById("res-list") as HTMLElement,
@@ -137,6 +158,34 @@ function showNotice(msg: string | null): void {
   }
 }
 
+function renderMcpCard(): void {
+  const m = state.mcpStatus;
+  if (!m || !m.running) {
+    els.mcpStatusTag.textContent = "停止";
+    els.mcpEndpointUrl.textContent = "未起動";
+    els.mcpTokenMasked.textContent = "—";
+    els.btnCopyMcpUrl.disabled = true;
+    els.btnCopyMcpToken.disabled = true;
+    return;
+  }
+  els.mcpStatusTag.textContent = `稼働中 v${m.stage_protocol_version}`;
+  els.mcpEndpointUrl.textContent = m.endpoint_url;
+  els.mcpTokenMasked.textContent = m.token_masked;
+  els.btnCopyMcpUrl.disabled = false;
+  els.btnCopyMcpToken.disabled = false;
+}
+
+function renderApprovalBanner(): void {
+  const req = state.pendingApproval;
+  if (!req) {
+    els.approvalBanner.classList.add("hidden");
+    els.approvalBannerText.textContent = "";
+    return;
+  }
+  els.approvalBannerText.textContent = `⚠ 外部参加者「${req.display_name}」(${req.participant_id}) が投稿権限（${req.requested_permission}）を要求しています（本文は未保持・承認後に再送されます）`;
+  els.approvalBanner.classList.remove("hidden");
+}
+
 function renderParticipantsSidebar(): void {
   els.speechGlobalToggle.checked = state.speechConfig.enabled;
   els.participantList.innerHTML = "";
@@ -146,31 +195,71 @@ function renderParticipantsSidebar(): void {
     row.className = "participant-row";
     const ttsOn =
       state.speechConfig.participants[p.participant_id] ?? p.permissions.tts_enabled;
+    const isExternal = p.client_kind !== "local_demo";
+    const badgeHtml = isExternal
+      ? p.permissions.can_post
+        ? `<span class="perm-badge approved">✍ 投稿可</span>`
+        : `<span class="perm-badge observer">👀 参照のみ</span>`
+      : "";
+
+    const permsRowHtml = isExternal
+      ? `
+        <div class="participant-perms-row">
+          <label class="toggle-inline">
+            <input type="checkbox" data-perm-field="can_read" data-participant-id="${escapeHtml(p.participant_id)}" ${p.permissions.can_read ? "checked" : ""}>
+            <span>参照</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" data-perm-field="can_post" data-participant-id="${escapeHtml(p.participant_id)}" ${p.permissions.can_post ? "checked" : ""}>
+            <span>投稿許可</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" data-perm-field="can_relay" data-participant-id="${escapeHtml(p.participant_id)}" ${p.permissions.can_relay ? "checked" : ""}>
+            <span>リレー</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" data-perm-field="tts_enabled" data-participant-id="${escapeHtml(p.participant_id)}" ${ttsOn ? "checked" : ""}>
+            <span>声</span>
+          </label>
+        </div>
+      `
+      : "";
 
     row.innerHTML = `
-      <div class="participant-row-main">
-        <span class="dot ${escapeHtml(p.presence)}"></span>
-        <span class="participant-name" style="color:${escapeHtml(p.manifest.accent_color || "#1e293b")}">${escapeHtml(p.display_name)}</span>
-        <span class="voice-chip">${escapeHtml(p.manifest.voice_id || "mio")}</span>
+      <div class="participant-row-top">
+        <div class="participant-row-main">
+          <span class="dot ${escapeHtml(p.presence)}"></span>
+          <span class="participant-name" style="color:${escapeHtml(p.manifest.accent_color || "#1e293b")}">${escapeHtml(p.display_name)}</span>
+          <span class="voice-chip">${escapeHtml(p.manifest.voice_id || "mio")}</span>
+          ${badgeHtml}
+        </div>
+        ${
+          !isExternal
+            ? `<label class="toggle-inline" title="この参加者の読み上げ ON/OFF">
+                <input type="checkbox" data-perm-field="tts_enabled" data-participant-id="${escapeHtml(p.participant_id)}" ${ttsOn ? "checked" : ""}>
+                <span>声</span>
+              </label>`
+            : ""
+        }
       </div>
-      <label class="toggle-inline" title="この参加者の読み上げ ON/OFF">
-        <input type="checkbox" data-participant-tts="${escapeHtml(p.participant_id)}" ${ttsOn ? "checked" : ""}>
-        <span>声</span>
-      </label>
+      ${permsRowHtml}
     `;
     els.participantList.appendChild(row);
   }
 
-  // 発言者セレクト同期（現在の選択をなるべく維持）
   const prevSpeaker = els.speakerSelect.value;
   els.speakerSelect.innerHTML = "";
   for (const p of state.participants) {
+    if (!p.permissions.can_post) continue;
     const opt = document.createElement("option");
     opt.value = p.participant_id;
     opt.textContent = `${p.display_name}（声: ${p.manifest.voice_id || "mio"}）`;
     els.speakerSelect.appendChild(opt);
   }
-  if (prevSpeaker && state.participants.some((p) => p.participant_id === prevSpeaker)) {
+  if (
+    prevSpeaker &&
+    Array.from(els.speakerSelect.options).some((o) => o.value === prevSpeaker)
+  ) {
     els.speakerSelect.value = prevSpeaker;
   }
 }
@@ -189,7 +278,9 @@ function renderStage(): void {
     const statusLabel = isSpeaking
       ? "🔊 発話中…"
       : p.presence === "online"
-        ? "● 待機中（オンライン）"
+        ? p.client_kind !== "local_demo" && !p.permissions.can_post
+          ? "👀 参照のみ（承認待ち）"
+          : "● 待機中（オンライン）"
         : `○ ${p.presence}`;
 
     card.innerHTML = `
@@ -399,7 +490,7 @@ async function createThreadFlow(andDemo: boolean): Promise<void> {
   try {
     const detail = await invoke<ThreadDetail>("create_thread", {
       topic,
-      mode: "stage_m1",
+      mode: "stage_m2",
     });
     els.topicInput.value = "";
     state.currentThread = detail;
@@ -417,9 +508,72 @@ async function createThreadFlow(andDemo: boolean): Promise<void> {
   }
 }
 
+async function applyPermissionUpdate(
+  participantId: string,
+  patch: Partial<ParticipantPermissions>,
+): Promise<void> {
+  const existing = state.participants.find((p) => p.participant_id === participantId);
+  if (!existing) return;
+  const nextPerms: ParticipantPermissions = {
+    ...existing.permissions,
+    ...patch,
+  };
+  await invoke<Participant>("update_participant_permissions", {
+    payload: {
+      participant_id: participantId,
+      permissions: nextPerms,
+      thread_id: state.currentThread?.meta.thread_id ?? null,
+    },
+  });
+}
+
 function bindEvents(): void {
   els.btnToggleSidebar.addEventListener("click", () => {
     els.sidebar.classList.toggle("collapsed");
+  });
+
+  els.btnCopyMcpUrl.addEventListener("click", async () => {
+    if (!state.mcpStatus) return;
+    try {
+      await navigator.clipboard.writeText(state.mcpStatus.endpoint_url);
+      els.mcpHint.textContent = "エンドポイント URL をコピーしました";
+    } catch {
+      els.mcpHint.textContent = "クリップボードへのコピーに失敗しました";
+    }
+  });
+
+  els.btnCopyMcpToken.addEventListener("click", async () => {
+    try {
+      const token = await invoke<string>("get_mcp_token_for_copy");
+      await navigator.clipboard.writeText(token);
+      els.mcpHint.textContent = "Bearer トークンをクリップボードへコピーしました";
+    } catch (err) {
+      els.mcpHint.textContent = `トークン取得エラー: ${String(err)}`;
+    }
+  });
+
+  els.btnApprovePost.addEventListener("click", async () => {
+    const req = state.pendingApproval;
+    if (!req) return;
+    try {
+      await applyPermissionUpdate(req.participant_id, { can_post: true });
+      state.pendingApproval = null;
+      renderApprovalBanner();
+      showNotice(`「${req.display_name}」の投稿権限を許可しました（JSONL へ権限変更を記録）`);
+    } catch (err) {
+      showNotice(`承認エラー: ${String(err)}`);
+    }
+  });
+
+  els.btnDismissApproval.addEventListener("click", () => {
+    if (state.pendingApproval) {
+      state.dismissedApprovals.set(
+        state.pendingApproval.participant_id,
+        Date.now() + APPROVAL_DISMISS_COOLDOWN_MS,
+      );
+    }
+    state.pendingApproval = null;
+    renderApprovalBanner();
   });
 
   els.createThreadForm.addEventListener("submit", (ev) => {
@@ -442,10 +596,15 @@ function bindEvents(): void {
 
   els.participantList.addEventListener("change", (ev) => {
     const target = ev.target as HTMLInputElement;
-    const pid = target.dataset.participantTts;
-    if (!pid) return;
-    state.speechConfig.participants[pid] = target.checked;
-    void invoke("update_speech_config", { config: state.speechConfig });
+    const pid = target.dataset.participantId;
+    const field = target.dataset.permField as keyof ParticipantPermissions | undefined;
+    if (!pid || !field) return;
+
+    if (field === "tts_enabled") {
+      state.speechConfig.participants[pid] = target.checked;
+      void invoke("update_speech_config", { config: state.speechConfig });
+    }
+    void applyPermissionUpdate(pid, { [field]: target.checked });
   });
 
   els.simulateTtsFail.addEventListener("change", () => {
@@ -470,11 +629,11 @@ function bindEvents(): void {
           mentions: [],
         },
       });
-      // 次回投稿で自然にもう片方の参加者へ切り替える（2人の掛け合い入力を楽にする）
-      if (state.participants.length >= 2) {
-        const curIdx = state.participants.findIndex((p) => p.participant_id === speakerId);
-        const nextIdx = (curIdx + 1) % state.participants.length;
-        els.speakerSelect.value = state.participants[nextIdx].participant_id;
+      const postable = state.participants.filter((p) => p.permissions.can_post);
+      if (postable.length >= 2) {
+        const curIdx = postable.findIndex((p) => p.participant_id === speakerId);
+        const nextIdx = (curIdx + 1) % postable.length;
+        els.speakerSelect.value = postable[nextIdx].participant_id;
       }
       if (els.simulateTtsFail.checked) {
         els.simulateTtsFail.checked = false;
@@ -528,8 +687,31 @@ async function subscribeTauriEvents(): Promise<void> {
     } else {
       state.participants.push(updated);
     }
+    state.speechConfig.participants[updated.participant_id] = updated.permissions.tts_enabled;
+    if (
+      state.pendingApproval &&
+      state.pendingApproval.participant_id === updated.participant_id &&
+      updated.permissions.can_post
+    ) {
+      state.pendingApproval = null;
+      renderApprovalBanner();
+    }
     renderParticipantsSidebar();
     renderStage();
+  });
+
+  await listen<PostApprovalRequestEvent>("stage:post_approval_requested", (ev) => {
+    const req = ev.payload;
+    // 却下後クールダウン中（60秒）または同参加者の要求を表示中なら連打を抑制
+    const cooldownUntil = state.dismissedApprovals.get(req.participant_id) ?? 0;
+    if (Date.now() < cooldownUntil) {
+      return;
+    }
+    if (state.pendingApproval?.participant_id === req.participant_id) {
+      return;
+    }
+    state.pendingApproval = req;
+    renderApprovalBanner();
   });
 
   await listen<SpeechDispatchPayload>("stage:speech_dispatch", (ev) => {
@@ -590,9 +772,12 @@ async function bootstrap(): Promise<void> {
   state.participants = init.participants;
   state.speechConfig = init.speech_config;
   state.speechStatus = init.speech_status;
+  state.mcpStatus = init.mcp_status ?? null;
   state.demoRunning = init.demo_running;
 
   els.dataDirNote.textContent = `JSONL正本保存先: ${state.dataDir}`;
+  renderMcpCard();
+  renderApprovalBanner();
   renderParticipantsSidebar();
   renderStage();
   renderThreadList();
@@ -602,7 +787,6 @@ async function bootstrap(): Promise<void> {
     await selectThread(state.threads[0].thread_id);
   }
 
-  // バックグラウンドで chibi-tts モデルを自動取得ウォームアップ
   speechPlayer.warmup();
 }
 

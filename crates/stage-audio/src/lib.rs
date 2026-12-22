@@ -631,6 +631,7 @@ mod tests {
                 prefix_decision: "direct_post".to_string(),
                 detected_first_line: String::new(),
                 round: 1,
+                idempotency_key: None,
             })
             .unwrap();
         let p2 = store
@@ -648,6 +649,7 @@ mod tests {
                 prefix_decision: "direct_post".to_string(),
                 detected_first_line: String::new(),
                 round: 1,
+                idempotency_key: None,
             })
             .unwrap();
 
@@ -736,6 +738,7 @@ mod tests {
                 prefix_decision: "direct_post".to_string(),
                 detected_first_line: String::new(),
                 round: 1,
+                idempotency_key: None,
             })
             .unwrap();
         let p2 = store
@@ -753,6 +756,7 @@ mod tests {
                 prefix_decision: "direct_post".to_string(),
                 detected_first_line: String::new(),
                 round: 1,
+                idempotency_key: None,
             })
             .unwrap();
 
@@ -832,6 +836,7 @@ mod tests {
                         prefix_decision: "direct_post".to_string(),
                         detected_first_line: String::new(),
                         round: 1,
+                        idempotency_key: None,
                     })
                     .unwrap(),
             );

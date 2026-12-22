@@ -15,13 +15,27 @@
 
     <section class="card" aria-label="参加者と読み上げ設定">
       <div class="card-h-row">
-        <span class="card-h">参加者・読み上げ設定</span>
+        <span class="card-h">参加者・権限・読み上げ</span>
         <label class="toggle-inline">
           <input type="checkbox" id="speech-global-toggle" checked>
           <span>🔊 全体ON</span>
         </label>
       </div>
       <div class="participant-list" id="participant-list"></div>
+    </section>
+
+    <section class="card mcp-card" aria-label="掲示板 MCP サーバー">
+      <div class="card-h-row">
+        <span class="card-h">🔌 掲示板 MCP (127.0.0.1)</span>
+        <span class="mcp-status-tag" id="mcp-status-tag">起動中…</span>
+      </div>
+      <div class="mcp-url-line" id="mcp-endpoint-url">http://127.0.0.1:18870/mcp</div>
+      <div class="mcp-token-row">
+        <span class="mcp-token-masked" id="mcp-token-masked">••••••••</span>
+        <button type="button" class="btn-mini" id="btn-copy-mcp-url">URLコピー</button>
+        <button type="button" class="btn-mini" id="btn-copy-mcp-token">トークン</button>
+      </div>
+      <div class="mcp-hint" id="mcp-hint">初回接続は参照のみ（人間承認で投稿可）</div>
     </section>
 
     <form class="card" id="create-thread-form">
@@ -63,6 +77,14 @@
         <button type="button" class="btn-stop" id="btn-stop" disabled>■ 停止（即キャンセル）</button>
       </div>
     </header>
+
+    <div class="approval-banner hidden" id="approval-banner" role="alert">
+      <div class="approval-text" id="approval-banner-text"></div>
+      <div class="approval-actions">
+        <button type="button" class="btn-approve" id="btn-approve-post">✓ 投稿を許可</button>
+        <button type="button" class="btn-mini" id="btn-dismiss-approval">× 却下</button>
+      </div>
+    </div>
 
     <div class="workspace">
       <section class="board-scroll" id="board-scroll" aria-live="polite">
