@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
-    "chibi-runtime": "latest"
+    "chibi-runtime": "0.4.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
