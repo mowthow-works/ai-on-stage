@@ -632,6 +632,8 @@ mod tests {
                 detected_first_line: String::new(),
                 round: 1,
                 idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
             })
             .unwrap();
         let p2 = store
@@ -650,6 +652,8 @@ mod tests {
                 detected_first_line: String::new(),
                 round: 1,
                 idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
             })
             .unwrap();
 
@@ -739,6 +743,8 @@ mod tests {
                 detected_first_line: String::new(),
                 round: 1,
                 idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
             })
             .unwrap();
         let p2 = store
@@ -757,6 +763,8 @@ mod tests {
                 detected_first_line: String::new(),
                 round: 1,
                 idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
             })
             .unwrap();
 
@@ -837,6 +845,8 @@ mod tests {
                         detected_first_line: String::new(),
                         round: 1,
                         idempotency_key: None,
+                        is_demo: false,
+                        source_kind: "direct".to_string(),
                     })
                     .unwrap(),
             );

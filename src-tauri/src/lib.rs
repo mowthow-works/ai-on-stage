@@ -9,13 +9,20 @@ use stage_core::stop_reason::StopReason;
 use stage_core::store::{
     ConversationStore, NewPostInput, PostRecord, ThreadDetail, ThreadSummary,
 };
-use stage_core::{default_mcp_info_path, default_threads_dir, DEFAULT_MAX_ROUNDS};
+use stage_core::{
+    default_adapters_path, default_mcp_info_path, default_threads_dir, DEFAULT_MAX_ROUNDS,
+};
 use stage_mcp::server::{
     start_mcp_http_server, McpPublicStatus, McpServerConfig, McpServerEvent, McpServerHandle,
 };
 use stage_mcp::DEFAULT_MCP_PORT;
+use stage_participants::adapter::{
+    AdapterStore, MascotAdapterPublicInfo, MascotMcpAdapter, MascotMcpAdapterConfig,
+    ParticipantAdapter,
+};
+use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
 use stage_participants::{
-    Participant, ParticipantPermissions, ParticipantRegistry, PresenceState,
+    Participant, ParticipantManifest, ParticipantPermissions, ParticipantRegistry, PresenceState,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,8 +33,10 @@ use tokio::sync::watch;
 pub struct AppState {
     pub store: ConversationStore,
     pub registry: Arc<Mutex<ParticipantRegistry>>,
+    pub adapters: Arc<Mutex<AdapterStore>>,
     pub speech_config: Arc<Mutex<SpeechConfig>>,
     pub audio: Arc<SpeechOrchestrator>,
+    pub relay: Arc<RelayCoordinator>,
     pub mcp_handle: Arc<Mutex<Option<McpServerHandle>>>,
     pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_demo_thread_id: Arc<Mutex<Option<String>>>,
@@ -40,7 +49,9 @@ pub struct InitialStateResponse {
     pub participants: Vec<Participant>,
     pub speech_config: SpeechConfig,
     pub speech_status: SpeechRuntimeStatus,
+    pub relay_status: RelayRuntimeStatus,
     pub mcp_status: Option<McpPublicStatus>,
+    pub mascot_adapters: Vec<MascotAdapterPublicInfo>,
     pub demo_running: bool,
 }
 
@@ -71,6 +82,37 @@ pub struct UpdatePermissionsPayload {
     pub permissions: ParticipantPermissions,
     #[serde(default)]
     pub thread_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RegisterMascotAdapterPayload {
+    pub display_name: String,
+    pub endpoint_url: String,
+    pub auth_token: String,
+    #[serde(default)]
+    pub tool_prefix: String,
+    #[serde(default = "default_voice_mio")]
+    pub voice_id: String,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
+    #[serde(default)]
+    pub persist_token: bool,
+}
+
+fn default_voice_mio() -> String {
+    "mio".to_string()
+}
+
+fn default_accent_color() -> String {
+    "#7c3aed".to_string()
+}
+
+#[derive(Deserialize)]
+pub struct StartRelayPayload {
+    pub thread_id: String,
+    pub topic: String,
+    pub first_speaker_id: String,
+    pub max_rounds: u32,
 }
 
 fn enqueue_post_speech(
@@ -113,6 +155,8 @@ fn post_and_enqueue(
     audio: &Arc<SpeechOrchestrator>,
     payload: SubmitPostPayload,
     round: u32,
+    is_demo: bool,
+    source_kind: &str,
 ) -> Result<PostRecord, String> {
     let participant = {
         let reg = registry
@@ -157,6 +201,8 @@ fn post_and_enqueue(
         detected_first_line: String::new(),
         round,
         idempotency_key: None,
+        is_demo,
+        source_kind: source_kind.to_string(),
     })?;
 
     let _ = app.emit("stage:post_added", &post);
@@ -167,11 +213,16 @@ fn post_and_enqueue(
 #[tauri::command]
 fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse, String> {
     let active_tid = state
+        .relay
+        .status()
+        .thread_id
+        .or_else(|| state.active_demo_thread_id.lock().ok().and_then(|g| g.clone()));
+    let demo_running = state
         .active_demo_thread_id
         .lock()
         .ok()
-        .and_then(|g| g.clone());
-    let demo_running = active_tid.is_some();
+        .map(|g| g.is_some())
+        .unwrap_or(false);
     let threads = state.store.list_threads(active_tid.as_deref());
     let participants = state
         .registry
@@ -184,18 +235,26 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse,
         .map_err(|_| "speech_config lock poisoned".to_string())?
         .clone();
     let speech_status = state.audio.status();
+    let relay_status = state.relay.status();
     let mcp_status = state
         .mcp_handle
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|h| h.public_status()));
+    let mascot_adapters = state
+        .adapters
+        .lock()
+        .map(|a| a.list_mascot_public_info())
+        .unwrap_or_default();
     Ok(InitialStateResponse {
         data_dir: state.store.root_dir().to_string_lossy().to_string(),
         threads,
         participants,
         speech_config,
         speech_status,
+        relay_status,
         mcp_status,
+        mascot_adapters,
         demo_running,
     })
 }
@@ -222,12 +281,155 @@ fn get_mcp_token_for_copy(state: State<'_, AppState>) -> Result<String, String> 
 }
 
 #[tauri::command]
+async fn register_mascot_adapter(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: RegisterMascotAdapterPayload,
+) -> Result<MascotAdapterPublicInfo, String> {
+    let manifest = ParticipantManifest {
+        avatar_label: payload
+            .display_name
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "M".to_string()),
+        accent_color: payload.accent_color.clone(),
+        voice_id: payload.voice_id.clone(),
+        voice_engine: "chibi-tts".to_string(),
+        role_tagline: format!("マスコット MCP 参加者 ({})", payload.tool_prefix),
+        emotions: vec![
+            "neutral".to_string(),
+            "happy".to_string(),
+            "serious".to_string(),
+            "gentle".to_string(),
+        ],
+    };
+
+    // 先にエンドポイント・トークン検証と疎通テスト（＋tool_prefix 自動検出）を実施
+    let probe_cfg = MascotMcpAdapterConfig {
+        participant_id: "probe".to_string(),
+        display_name: payload.display_name.clone(),
+        endpoint_url: payload.endpoint_url.clone(),
+        auth_token: payload.auth_token.clone(),
+        tool_prefix: payload.tool_prefix.clone(),
+        voice_id: payload.voice_id.clone(),
+        accent_color: payload.accent_color.clone(),
+        persist_token: payload.persist_token,
+    };
+    let probe_adapter = MascotMcpAdapter::new(probe_cfg)?;
+    let (resolved_prefix, _) = probe_adapter
+        .health_check()
+        .await
+        .map_err(|e| format!("マスコット MCP 接続テストに失敗しました: {}", e))?;
+
+    let mut manifest = manifest;
+    manifest.role_tagline = format!("マスコット MCP 参加者 ({})", resolved_prefix);
+
+    let participant = {
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        reg.register_mascot_participant(None, &payload.display_name, manifest)
+    };
+
+    let final_cfg = MascotMcpAdapterConfig {
+        participant_id: participant.participant_id.clone(),
+        display_name: participant.display_name.clone(),
+        endpoint_url: payload.endpoint_url,
+        auth_token: payload.auth_token,
+        tool_prefix: resolved_prefix,
+        voice_id: payload.voice_id,
+        accent_color: payload.accent_color,
+        persist_token: payload.persist_token,
+    };
+    let public_info = final_cfg.to_public_info();
+    let final_adapter = MascotMcpAdapter::new(final_cfg)?;
+
+    {
+        let mut adp = state
+            .adapters
+            .lock()
+            .map_err(|_| "adapters lock poisoned".to_string())?;
+        adp.insert(
+            participant.participant_id.clone(),
+            ParticipantAdapter::MascotMcp(final_adapter),
+        );
+        let _ = adp.save_persisted_adapters(&default_adapters_path());
+    }
+
+    if let Ok(mut scfg) = state.speech_config.lock() {
+        scfg.participants
+            .insert(participant.participant_id.clone(), participant.permissions.tts_enabled);
+    }
+
+    let _ = app.emit("stage:participant_updated", &participant);
+    let _ = app.emit(
+        "stage:mascot_adapters_updated",
+        state
+            .adapters
+            .lock()
+            .map(|a| a.list_mascot_public_info())
+            .unwrap_or_default(),
+    );
+
+    Ok(public_info)
+}
+
+#[tauri::command]
+fn remove_mascot_adapter(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> Result<(), String> {
+    if let Ok(mut adp) = state.adapters.lock() {
+        adp.remove(&participant_id);
+        let _ = adp.save_persisted_adapters(&default_adapters_path());
+    }
+    if let Ok(mut reg) = state.registry.lock() {
+        reg.remove_participant(&participant_id);
+    }
+    let participants = state
+        .registry
+        .lock()
+        .map(|r| r.list())
+        .unwrap_or_default();
+    let _ = app.emit("stage:participants_replaced", &participants);
+    let _ = app.emit(
+        "stage:mascot_adapters_updated",
+        state
+            .adapters
+            .lock()
+            .map(|a| a.list_mascot_public_info())
+            .unwrap_or_default(),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn start_relay_conversation(
+    state: State<'_, AppState>,
+    payload: StartRelayPayload,
+) -> Result<(), String> {
+    state.relay.start_relay(
+        payload.thread_id,
+        payload.topic,
+        payload.first_speaker_id,
+        payload.max_rounds,
+        |fut| {
+            tauri::async_runtime::spawn(fut);
+        },
+    )
+}
+
+#[tauri::command]
 fn list_threads(state: State<'_, AppState>) -> Vec<ThreadSummary> {
     let active_tid = state
-        .active_demo_thread_id
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+        .relay
+        .status()
+        .thread_id
+        .or_else(|| state.active_demo_thread_id.lock().ok().and_then(|g| g.clone()));
     state.store.list_threads(active_tid.as_deref())
 }
 
@@ -242,6 +444,7 @@ fn create_thread(
     state: State<'_, AppState>,
     topic: String,
     mode: Option<String>,
+    max_rounds: Option<u32>,
 ) -> Result<ThreadDetail, String> {
     let participants = state
         .registry
@@ -264,10 +467,10 @@ fn create_thread(
 
     let meta = state.store.create_thread(
         &topic,
-        mode.as_deref().unwrap_or("stage_m2"),
+        mode.as_deref().unwrap_or("stage_relay"),
         participant_ids,
         display_names,
-        DEFAULT_MAX_ROUNDS,
+        max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS),
         serde_json::to_value(&speech_cfg).unwrap_or_else(|_| json!({})),
     )?;
 
@@ -300,6 +503,8 @@ fn submit_post(
         &state.audio,
         payload,
         1,
+        false,
+        "direct",
     )
 }
 
@@ -310,6 +515,9 @@ fn start_demo_dialogue(
     thread_id: String,
     topic: String,
 ) -> Result<(), String> {
+    if state.relay.is_running() {
+        return Err("リレー会話が進行中です。停止してから実行してください。".to_string());
+    }
     {
         let mut active = state
             .active_demo_thread_id
@@ -370,7 +578,7 @@ fn start_demo_dialogue(
             (
                 "p_yamato",
                 "p_mio",
-                "[serious] ああ。掲示板 MCP サーバーも稼働して外部の仲間を安全に迎えられるようになったぞ。まずはこの舞台をしっかり楽しもうぜ！".to_string(),
+                "[serious] ああ。掲示板 MCP サーバーもマスコットリレーも動いて、いよいよ仲間たちを迎えられる舞台になってきたな！".to_string(),
                 2,
             ),
         ];
@@ -414,6 +622,8 @@ fn start_demo_dialogue(
                     mentions: vec![target.to_string()],
                 },
                 round,
+                true,
+                "local_demo",
             );
             match res {
                 Ok(post) => {
@@ -457,6 +667,7 @@ fn stop_stage(
     state: State<'_, AppState>,
     thread_id: Option<String>,
 ) -> Result<usize, String> {
+    let relay_stopped = state.relay.request_stop();
     if let Ok(guard) = state.demo_stop_tx.lock() {
         if let Some(ref tx) = *guard {
             let _ = tx.send(true);
@@ -467,11 +678,18 @@ fn stop_stage(
         .cancel_all("停止ボタンにより読み上げをキャンセルしました");
 
     if let Some(tid) = thread_id {
-        if !tid.trim().is_empty() && cancelled > 0 {
-            let _ = app.emit(
-                "stage:notice",
-                json!({ "thread_id": tid, "message": format!("読み上げ {} 件を即座にキャンセルしました", cancelled) }),
-            );
+        if !tid.trim().is_empty() && (cancelled > 0 || relay_stopped) {
+            let msg = if relay_stopped && cancelled > 0 {
+                format!(
+                    "リレー会話の停止要求と読み上げ {} 件のキャンセルを実行しました",
+                    cancelled
+                )
+            } else if relay_stopped {
+                "リレー会話の停止を要求しました".to_string()
+            } else {
+                format!("読み上げ {} 件を即座にキャンセルしました", cancelled)
+            };
+            let _ = app.emit("stage:notice", json!({ "thread_id": tid, "message": msg }));
         }
     }
     Ok(cancelled)
@@ -552,7 +770,41 @@ pub fn run() {
     let app = tauri::Builder::default()
         .setup(|app| {
             let store = ConversationStore::new(default_threads_dir());
-            let registry = Arc::new(Mutex::new(ParticipantRegistry::with_m1_default_duo()));
+            let mut reg_init = ParticipantRegistry::with_m1_default_duo();
+            let mut adp_init = AdapterStore::with_m1_demo_duo();
+
+            // ユーザーが明示的にローカル保存したマスコット接続（persist_token=true）を復元
+            for cfg in AdapterStore::load_persisted_configs(&default_adapters_path()) {
+                if let Ok(adapter) = MascotMcpAdapter::new(cfg.clone()) {
+                    let manifest = ParticipantManifest {
+                        avatar_label: cfg
+                            .display_name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "M".to_string()),
+                        accent_color: cfg.accent_color.clone(),
+                        voice_id: cfg.voice_id.clone(),
+                        voice_engine: "chibi-tts".to_string(),
+                        role_tagline: format!("マスコット MCP 参加者 ({})", cfg.tool_prefix),
+                        emotions: vec![
+                            "neutral".to_string(),
+                            "happy".to_string(),
+                            "serious".to_string(),
+                        ],
+                    };
+                    let p = reg_init.register_mascot_participant(
+                        Some(&cfg.participant_id),
+                        &cfg.display_name,
+                        manifest,
+                    );
+                    adp_init.insert(p.participant_id, ParticipantAdapter::MascotMcp(adapter));
+                }
+            }
+
+            let registry = Arc::new(Mutex::new(reg_init));
+            let adapters = Arc::new(Mutex::new(adp_init));
+
             let mut init_speech_cfg = SpeechConfig::default();
             if let Ok(reg) = registry.lock() {
                 for p in reg.list() {
@@ -607,7 +859,30 @@ pub fn run() {
             );
             tauri::async_runtime::spawn(Arc::clone(&audio).run_worker_loop());
 
-            // 127.0.0.1 限定 掲示板 MCP HTTP サーバーを起動
+            // 動的リレー調停コア（M3）
+            let relay_app = app.handle().clone();
+            let relay_speech_cfg = Arc::clone(&speech_config);
+            let relay_audio = Arc::clone(&audio);
+            let relay = RelayCoordinator::new(
+                store.clone(),
+                Arc::clone(&registry),
+                Arc::clone(&adapters),
+                RatePacerConfig::production(),
+                Arc::new(move |ev: RelayEvent| match ev {
+                    RelayEvent::Status(s) => {
+                        let _ = relay_app.emit("stage:relay_status", &s);
+                    }
+                    RelayEvent::PostAdded { post, participant } => {
+                        let _ = relay_app.emit("stage:post_added", &post);
+                        enqueue_post_speech(&relay_speech_cfg, &relay_audio, &post, &participant);
+                    }
+                    RelayEvent::Stopped(rec) => {
+                        let _ = relay_app.emit("stage:stopped", &rec);
+                    }
+                }),
+            );
+
+            // 127.0.0.1 限定 掲示板 MCP HTTP サーバー（M2）
             let mcp_app = app.handle().clone();
             let mcp_speech_cfg = Arc::clone(&speech_config);
             let mcp_audio = Arc::clone(&audio);
@@ -638,8 +913,10 @@ pub fn run() {
             app.manage(AppState {
                 store,
                 registry,
+                adapters,
                 speech_config,
                 audio,
+                relay,
                 mcp_handle: Arc::new(Mutex::new(mcp_started)),
                 demo_stop_tx: Arc::new(Mutex::new(None)),
                 active_demo_thread_id: Arc::new(Mutex::new(None)),
@@ -650,6 +927,9 @@ pub fn run() {
             get_initial_state,
             get_mcp_status,
             get_mcp_token_for_copy,
+            register_mascot_adapter,
+            remove_mascot_adapter,
+            start_relay_conversation,
             list_threads,
             load_thread,
             create_thread,
@@ -667,6 +947,8 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                state.relay.request_stop();
+                state.audio.cancel_all("アプリ終了");
                 if let Ok(mut guard) = state.mcp_handle.lock() {
                     if let Some(handle) = guard.take() {
                         handle.shutdown();

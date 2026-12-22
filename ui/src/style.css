@@ -280,7 +280,9 @@ body {
 
 textarea,
 select,
-input[type="text"] {
+input[type="text"],
+input[type="password"],
+input[type="number"] {
   background: #ffffff;
   color: var(--text-main);
   border: 1px solid var(--border-strong);
@@ -288,6 +290,65 @@ input[type="text"] {
   padding: 6px 8px;
   font-family: inherit;
   font-size: 12.5px;
+}
+
+.mascot-connect-card summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.mascot-notice {
+  margin-top: 6px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+  color: #78350f;
+}
+
+.mascot-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mascot-adapter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.mascot-adapter-item {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 7px;
+  font-size: 11px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.relay-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.demo-badge {
+  font-size: 10px;
+  font-weight: 800;
+  color: #6d28d9;
+  background: #ede9fe;
+  border: 1px solid #c4b5fd;
+  padding: 1px 6px;
+  border-radius: 4px;
 }
 
 textarea:focus,
@@ -549,8 +610,11 @@ button:disabled {
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 13px;
-  animation: resFadeIn 0.24s ease-out;
   transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.res-item.is-new {
+  animation: resFadeIn 0.24s ease-out;
 }
 
 .res-item.speaking {

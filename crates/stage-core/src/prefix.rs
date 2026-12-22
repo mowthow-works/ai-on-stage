@@ -19,6 +19,89 @@ impl PrefixTarget {
     }
 }
 
+/// リレー開始前の Prefix 一意性検査（空 Prefix や複数参加者間の衝突は fail-closed で拒否）。
+pub fn validate_unique_prefix_targets(targets: &[PrefixTarget]) -> Result<(), String> {
+    if targets.len() < 2 {
+        return Err("リレー会話には can_relay=true の参加者が 2 名以上必要です".to_string());
+    }
+    let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for t in targets {
+        if t.exact_prefixes.is_empty() {
+            return Err(format!("参加者 {} に有効な Prefix がありません", t.participant_id));
+        }
+        for p in &t.exact_prefixes {
+            let trimmed = p.trim();
+            if trimmed.is_empty() || trimmed != p || p.contains('\n') || p.contains('\r') {
+                return Err(format!(
+                    "参加者 {} の Prefix に空白・改行または空文字が含まれています",
+                    t.participant_id
+                ));
+            }
+            if let Some(&prev_pid) = seen.get(p.as_str()) {
+                if prev_pid != t.participant_id {
+                    return Err(format!(
+                        "Prefix「{}」が複数参加者（{} / {}）で衝突しています",
+                        p, prev_pid, t.participant_id
+                    ));
+                }
+            } else {
+                seen.insert(p.as_str(), t.participant_id.as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 動的参加者対応リレープロンプト生成（方式 B：初回のみ厳密 Prefix 手順を同梱、2 ターン目以降は話者見出し＋本文）。
+pub fn build_relay_prompt(
+    recipient_name: &str,
+    partner_id: &str,
+    partner_name: &str,
+    available_targets: &[(String, String)],
+    topic: &str,
+    incoming_body: Option<&str>,
+    is_first_for_recipient: bool,
+    round: u32,
+    max_rounds: u32,
+) -> String {
+    if is_first_for_recipient {
+        let target_list: String = available_targets
+            .iter()
+            .map(|(_, name)| format!("「{}に返信して」", name))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let mut s = format!(
+            "【AI on Stage 会話リレー開始（最大{}往復）】\n\
+あなた（{}）は舞台の参加者としてお題について会話します。以下のルールを厳守してください。\n\
+- 他の参加者へ続けて返してほしい時だけ、返信の1行目に相手の合図（{}）を完全一致で1行だけ書いてください。\n\
+- 1行目は完全一致のみ有効です（前後の空白・句読点・装飾・引用符は付けないでください）。\n\
+- 2行目以降に本文を書いてください（感情タグを使う場合も2行目以降に書いてください）。\n\
+- 会話を終えたい時は、1行目に合図を付けずに締めくくってください（合図が無ければ安全終了します）。\n\
+\n\
+【お題】\n{}",
+            max_rounds, recipient_name, target_list, topic
+        );
+        if let Some(body) = incoming_body {
+            s.push_str(&format!(
+                "\n\n【{}（{}）からの発言（{}/{}往復）】\n{}",
+                partner_name, partner_id, round, max_rounds, body
+            ));
+        } else {
+            s.push_str(&format!(
+                "\n\nあなたは先攻です（1/{}往復）。まずはお題について話し始めてください。",
+                max_rounds
+            ));
+        }
+        s
+    } else {
+        let body = incoming_body.unwrap_or(topic);
+        format!(
+            "【{}（{}）からの返信（{}/{}往復）】\n{}",
+            partner_name, partner_id, round, max_rounds, body
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayParseOutcome {
     Relay {

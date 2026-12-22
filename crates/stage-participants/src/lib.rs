@@ -1,3 +1,6 @@
+pub mod adapter;
+pub mod relay;
+
 use chrono::{DateTime, Duration as ChronoDuration, Local};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -240,6 +243,51 @@ impl ParticipantRegistry {
         p
     }
 
+    pub fn register_mascot_participant(
+        &mut self,
+        participant_id: Option<&str>,
+        raw_display_name: &str,
+        manifest: ParticipantManifest,
+    ) -> Participant {
+        let now = Local::now();
+        let pid = participant_id
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("m_{}", &Uuid::new_v4().simple().to_string()[..10]));
+        let resolved_name = if self.participants.contains_key(&pid) {
+            sanitize_display_name(raw_display_name)
+        } else {
+            self.deduplicate_display_name(&sanitize_display_name(raw_display_name))
+        };
+        let p = Participant {
+            participant_id: pid.clone(),
+            session_id: None,
+            display_name: resolved_name,
+            client_kind: ClientKind::Mascot,
+            permissions: ParticipantPermissions::local_stage_default(),
+            presence: PresenceState::Online,
+            manifest,
+            last_seen_at: now.to_rfc3339(),
+        };
+        if !self.participants.contains_key(&pid) {
+            self.order.push(pid.clone());
+        }
+        self.participants.insert(pid.clone(), p.clone());
+        self.last_seen_times.insert(pid, now);
+        p
+    }
+
+    pub fn remove_participant(&mut self, participant_id: &str) -> Option<Participant> {
+        self.order.retain(|id| id != participant_id);
+        self.last_seen_times.remove(participant_id);
+        if let Some(p) = self.participants.remove(participant_id) {
+            if let Some(ref sid) = p.session_id {
+                self.session_to_participant.remove(sid);
+            }
+            return Some(p);
+        }
+        None
+    }
+
     /// 外部参加者の `board_hello` を受理する。
     /// `participant_id` / `session_id` / 権限はすべてサーバー側で決定し、初回は必ず observer（参照のみ）。
     pub fn register_external_hello(
@@ -351,7 +399,9 @@ impl ParticipantRegistry {
         let mut transitioned = Vec::new();
         let ttl = ChronoDuration::seconds(ttl_secs.max(1));
         for (pid, p) in self.participants.iter_mut() {
-            if p.client_kind == ClientKind::LocalDemo || p.presence == PresenceState::Offline {
+            // 外部から board_hello したインバウンドセッション（session_id あり）のみ TTL 監視する。
+            // ローカルデモ参加者および AI on Stage 側から呼び出す MascotMcpAdapter は対象外。
+            if p.session_id.is_none() || p.presence == PresenceState::Offline {
                 continue;
             }
             if let Some(&last) = self.last_seen_times.get(pid) {
@@ -429,5 +479,21 @@ mod tests {
         assert!(updated.permissions.can_post);
         assert!(!updated.permissions.can_relay);
         assert!(!updated.permissions.tts_enabled);
+    }
+
+    #[test]
+    fn mascot_adapter_participant_is_not_marked_offline_by_inbound_ttl_sweep() {
+        let mut reg = ParticipantRegistry::new();
+        let mascot = reg.register_mascot_participant(None, "ラッキー", ParticipantManifest::default());
+        let ext = reg
+            .register_external_hello("0.1", "ExtAgent", ClientKind::Agent, ParticipantManifest::default())
+            .unwrap();
+
+        let future = Local::now() + ChronoDuration::seconds(120);
+        let swept = reg.sweep_stale_presence(future, 30);
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].participant_id, ext.participant_id);
+        assert_eq!(reg.get(&mascot.participant_id).unwrap().presence, PresenceState::Online);
+        assert_eq!(reg.get(&ext.participant_id).unwrap().presence, PresenceState::Offline);
     }
 }

@@ -60,6 +60,8 @@ export interface PostRecord {
   prefix_decision: string;
   detected_first_line: string;
   round: number;
+  is_demo?: boolean;
+  source_kind?: string;
   created_at: string;
 }
 
@@ -95,6 +97,8 @@ export interface StoppedRecord {
   possible_sent: boolean;
   detail: string;
   round: number;
+  is_demo?: boolean;
+  source_kind?: string;
   created_at: string;
 }
 
@@ -175,12 +179,38 @@ export interface PostApprovalRequestEvent {
   requested_at: string;
 }
 
+export interface RelayRuntimeStatus {
+  running: boolean;
+  thread_id?: string | null;
+  active_speaker?: string | null;
+  active_speaker_name?: string | null;
+  phase: string;
+  current_round: number;
+  max_rounds: number;
+  cooldown_remaining_secs?: number | null;
+  waiting_elapsed_secs?: number | null;
+  last_stop_reason?: string | null;
+}
+
+export interface MascotAdapterPublicInfo {
+  participant_id: string;
+  display_name: string;
+  endpoint_url: string;
+  token_masked: string;
+  tool_prefix: string;
+  voice_id: string;
+  accent_color: string;
+  persist_token: boolean;
+}
+
 export interface InitialStateResponse {
   data_dir: string;
   threads: ThreadSummary[];
   participants: Participant[];
   speech_config: SpeechConfig;
   speech_status: SpeechRuntimeStatus;
+  relay_status: RelayRuntimeStatus;
   mcp_status?: McpPublicStatus | null;
+  mascot_adapters: MascotAdapterPublicInfo[];
   demo_running: boolean;
 }

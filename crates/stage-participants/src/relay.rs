@@ -1,0 +1,1086 @@
+//! 動的参加者対応リレー調停コア（`RelayCoordinator`）
+//!
+//! 安全不変条件：
+//! - 人間の明示的開始操作のみで動作する（投稿だけではリレーを自動開始しない）。
+//! - `can_relay == true` かつアダプタ接続済みの参加者配列から動的に Prefix テーブルを構築し、開始前に一意性を検証する。
+//! - 各ターン送信前および次宛先決定時に `can_relay`・`presence != Offline`・アダプタ生存を再検査し、変化があれば安全停止する。
+//! - 送信結果不明時は `possible_sent = true` とし絶対自動再送しない。
+//! - 終了理由 8 分類を画面と JSONL へ確実に残す。
+
+use crate::adapter::{AdapterSendFailure, AdapterStore, ParticipantAdapter};
+use crate::{Participant, ParticipantRegistry, PresenceState};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use stage_core::prefix::{
+    build_relay_prompt, parse_relay_reply, validate_unique_prefix_targets, PrefixTarget,
+    RelayParseOutcome,
+};
+use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
+use stage_core::stop_reason::StopReason;
+use stage_core::store::{ConversationStore, NewPostInput, PostRecord, StoppedRecord};
+use stage_core::{MAX_MAX_ROUNDS, MIN_MAX_ROUNDS};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayRuntimeStatus {
+    pub running: bool,
+    pub thread_id: Option<String>,
+    pub active_speaker: Option<String>,
+    pub active_speaker_name: Option<String>,
+    pub phase: String,
+    pub current_round: u32,
+    pub max_rounds: u32,
+    pub cooldown_remaining_secs: Option<u64>,
+    pub waiting_elapsed_secs: Option<u64>,
+    pub last_stop_reason: Option<String>,
+}
+
+impl Default for RelayRuntimeStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            thread_id: None,
+            active_speaker: None,
+            active_speaker_name: None,
+            phase: "idle".to_string(),
+            current_round: 0,
+            max_rounds: 5,
+            cooldown_remaining_secs: None,
+            waiting_elapsed_secs: None,
+            last_stop_reason: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RelayEvent {
+    Status(RelayRuntimeStatus),
+    PostAdded {
+        post: PostRecord,
+        participant: Participant,
+    },
+    Stopped(StoppedRecord),
+}
+
+pub type RelayEventSink = Arc<dyn Fn(RelayEvent) + Send + Sync>;
+
+pub struct RelayCoordinator {
+    store: ConversationStore,
+    registry: Arc<Mutex<ParticipantRegistry>>,
+    adapters: Arc<Mutex<AdapterStore>>,
+    pacer: Arc<Mutex<ParticipantRatePacer>>,
+    pacer_config: RatePacerConfig,
+    runtime: Arc<Mutex<RelayRuntimeStatus>>,
+    stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    sink: RelayEventSink,
+}
+
+impl RelayCoordinator {
+    pub fn new(
+        store: ConversationStore,
+        registry: Arc<Mutex<ParticipantRegistry>>,
+        adapters: Arc<Mutex<AdapterStore>>,
+        pacer_config: RatePacerConfig,
+        sink: RelayEventSink,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            registry,
+            adapters,
+            pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
+            pacer_config,
+            runtime: Arc::new(Mutex::new(RelayRuntimeStatus::default())),
+            stop_tx: Arc::new(Mutex::new(None)),
+            sink,
+        })
+    }
+
+    pub fn status(&self) -> RelayRuntimeStatus {
+        self.runtime
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.runtime.lock().map(|r| r.running).unwrap_or(false)
+    }
+
+    pub fn request_stop(&self) -> bool {
+        if let Ok(guard) = self.stop_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(true);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 人間の明示的操作でリレー会話を開始する。
+    /// 開始前に `can_relay == true` かつアダプタ接続済み参加者が 2 名以上いること、および全 Prefix が一意であることを検証する。
+    pub fn start_relay(
+        self: &Arc<Self>,
+        thread_id: String,
+        topic: String,
+        first_speaker_id: String,
+        max_rounds: u32,
+        spawn_fn: impl FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
+    ) -> Result<(), String> {
+        let trimmed_topic = topic.trim().to_string();
+        if trimmed_topic.is_empty() {
+            return Err("お題を入力してください".to_string());
+        }
+        let clamped_rounds = max_rounds.clamp(MIN_MAX_ROUNDS, MAX_MAX_ROUNDS);
+
+        // 対象参加者の抽出＆Prefix 一意性事前チェック（fail-closed）
+        let eligible: Vec<Participant> = {
+            let reg = self
+                .registry
+                .lock()
+                .map_err(|_| "registry lock poisoned".to_string())?;
+            let adp = self
+                .adapters
+                .lock()
+                .map_err(|_| "adapters lock poisoned".to_string())?;
+            reg.list()
+                .into_iter()
+                .filter(|p| {
+                    p.permissions.can_relay
+                        && p.permissions.can_post
+                        && p.presence != PresenceState::Offline
+                        && adp.has_adapter(&p.participant_id)
+                })
+                .collect()
+        };
+
+        let prefix_targets: Vec<PrefixTarget> = eligible
+            .iter()
+            .map(|p| PrefixTarget::from_display_name(&p.participant_id, &p.display_name))
+            .collect();
+        validate_unique_prefix_targets(&prefix_targets)?;
+
+        let first_participant = eligible
+            .iter()
+            .find(|p| p.participant_id == first_speaker_id)
+            .cloned()
+            .ok_or_else(|| {
+                "先攻に指定された参加者はリレー可能（can_relay=true・オンライン・アダプタ接続済み）ではありません".to_string()
+            })?;
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        {
+            let mut rt = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime lock poisoned".to_string())?;
+            if rt.running {
+                return Err("すでにリレー会話が進行中です。停止してから開始してください。".to_string());
+            }
+            if let Ok(mut slot) = self.stop_tx.lock() {
+                *slot = Some(stop_tx);
+            }
+            rt.running = true;
+            rt.thread_id = Some(thread_id.clone());
+            rt.active_speaker = Some(first_participant.participant_id.clone());
+            rt.active_speaker_name = Some(first_participant.display_name.clone());
+            rt.phase = "sending".to_string();
+            rt.current_round = 1;
+            rt.max_rounds = clamped_rounds;
+            rt.cooldown_remaining_secs = None;
+            rt.waiting_elapsed_secs = None;
+            rt.last_stop_reason = None;
+            (self.sink)(RelayEvent::Status(rt.clone()));
+        }
+
+        let coord = Arc::clone(self);
+        spawn_fn(Box::pin(async move {
+            coord
+                .run_loop(
+                    thread_id,
+                    trimmed_topic,
+                    first_participant.participant_id,
+                    clamped_rounds,
+                    stop_rx,
+                )
+                .await;
+        }));
+        Ok(())
+    }
+
+    fn emit_status_update(&self, f: impl FnOnce(&mut RelayRuntimeStatus)) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            f(&mut rt);
+            (self.sink)(RelayEvent::Status(rt.clone()));
+        }
+    }
+
+    fn check_participant_still_eligible(
+        &self,
+        participant_id: &str,
+    ) -> Result<(Participant, ParticipantAdapter), (StopReason, &'static str, String)> {
+        let participant = {
+            let Ok(reg) = self.registry.lock() else {
+                return Err((StopReason::HostError, "registry_poisoned", "参加者レジストリ異常".to_string()));
+            };
+            let Some(p) = reg.get(participant_id).cloned() else {
+                return Err((
+                    StopReason::HostError,
+                    "participant_removed",
+                    format!("参加者 {} が舞台から離脱したため安全停止しました", participant_id),
+                ));
+            };
+            p
+        };
+
+        if !participant.permissions.can_relay || !participant.permissions.can_post {
+            return Err((
+                StopReason::HumanStop,
+                "relay_permission_revoked",
+                format!(
+                    "{} のリレー/投稿権限が OFF になったため次ターンへ進まず安全停止しました",
+                    participant.display_name
+                ),
+            ));
+        }
+        if participant.presence == PresenceState::Offline {
+            return Err((
+                StopReason::HostError,
+                "participant_offline",
+                format!(
+                    "{} が offline になったため次ターンへ進まず安全停止しました",
+                    participant.display_name
+                ),
+            ));
+        }
+        let adapter = {
+            let Ok(adp) = self.adapters.lock() else {
+                return Err((StopReason::HostError, "adapters_poisoned", "アダプタ管理異常".to_string()));
+            };
+            let Some(a) = adp.get(participant_id) else {
+                return Err((
+                    StopReason::HostError,
+                    "adapter_disconnected",
+                    format!(
+                        "{} のアダプタ接続が解除されたため次ターンへ進まず安全停止しました",
+                        participant.display_name
+                    ),
+                ));
+            };
+            a
+        };
+        Ok((participant, adapter))
+    }
+
+    fn current_prefix_targets(&self) -> Vec<(String, String, PrefixTarget)> {
+        let Ok(reg) = self.registry.lock() else {
+            return Vec::new();
+        };
+        let Ok(adp) = self.adapters.lock() else {
+            return Vec::new();
+        };
+        reg.list()
+            .into_iter()
+            .filter(|p| {
+                p.permissions.can_relay
+                    && p.permissions.can_post
+                    && p.presence != PresenceState::Offline
+                    && adp.has_adapter(&p.participant_id)
+            })
+            .map(|p| {
+                let pt = PrefixTarget::from_display_name(&p.participant_id, &p.display_name);
+                (p.participant_id, p.display_name, pt)
+            })
+            .collect()
+    }
+
+    async fn run_loop(
+        self: Arc<Self>,
+        thread_id: String,
+        topic: String,
+        first_speaker_id: String,
+        max_rounds: u32,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        let mut introduced: HashMap<String, bool> = HashMap::new();
+        let mut current_speaker_id = first_speaker_id;
+        let mut prev_speaker_id = String::new();
+        let mut prev_speaker_name = String::new();
+        let mut incoming_body: Option<String> = None;
+        let mut last_post_id: Option<String> = None;
+        let mut completed_rounds: u32 = 0;
+
+        let max_turns = max_rounds.saturating_mul(2);
+
+        let mut final_reason = StopReason::MaxRounds;
+        let mut final_sub: Option<String> = Some("max_rounds_reached".to_string());
+        let mut final_possible_sent = false;
+        let mut final_detail = format!("{} 往復上限に達したため会話を終了しました", max_rounds);
+
+        for turn_idx in 0..max_turns {
+            if *stop_rx.borrow() {
+                final_reason = StopReason::HumanStop;
+                final_sub = Some("user_stopped".to_string());
+                final_possible_sent = false;
+                final_detail = "停止ボタンによりリレー会話を停止しました".to_string();
+                break;
+            }
+
+            let round = (turn_idx / 2) + 1;
+
+            // リレー中の権限・presence・アダプタ生存を再チェック
+            let (recipient, adapter) = match self.check_participant_still_eligible(&current_speaker_id) {
+                Ok(v) => v,
+                Err((reason, sub, detail)) => {
+                    final_reason = reason;
+                    final_sub = Some(sub.to_string());
+                    final_possible_sent = false;
+                    final_detail = detail;
+                    break;
+                }
+            };
+
+            // ターン間レート制御クールダウン（1秒刻み更新＆停止即応）
+            let initial_wait = self
+                .pacer
+                .lock()
+                .map(|mut p| p.compute_wait(&current_speaker_id, Instant::now(), self.pacer_config))
+                .unwrap_or(Duration::ZERO);
+            if !initial_wait.is_zero() {
+                let deadline = Instant::now() + initial_wait;
+                let mut stopped_in_cd = false;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let rem_secs = (rem.as_millis() as u64).div_ceil(1000).max(1);
+                    self.emit_status_update(|rt| {
+                        rt.active_speaker = Some(recipient.participant_id.clone());
+                        rt.active_speaker_name = Some(recipient.display_name.clone());
+                        rt.phase = "cooldown".to_string();
+                        rt.current_round = round;
+                        rt.cooldown_remaining_secs = Some(rem_secs);
+                        rt.waiting_elapsed_secs = None;
+                    });
+                    let step = rem.min(Duration::from_secs(1));
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_stop_flag(&mut stop_rx) => {
+                            stopped_in_cd = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep(step) => {}
+                    }
+                }
+                if stopped_in_cd {
+                    final_reason = StopReason::HumanStop;
+                    final_sub = Some("stopped_during_cooldown".to_string());
+                    final_possible_sent = false;
+                    final_detail = "送信クールダウン待機中に停止ボタンで停止しました".to_string();
+                    break;
+                }
+            }
+
+            let targets_now = self.current_prefix_targets();
+            let prefix_targets: Vec<PrefixTarget> =
+                targets_now.iter().map(|(_, _, pt)| pt.clone()).collect();
+            let other_targets: Vec<(String, String)> = targets_now
+                .iter()
+                .filter(|(pid, _, _)| pid != &recipient.participant_id)
+                .map(|(pid, name, _)| (pid.clone(), name.clone()))
+                .collect();
+
+            if other_targets.is_empty() {
+                final_reason = StopReason::HostError;
+                final_sub = Some("no_relay_partner".to_string());
+                final_possible_sent = false;
+                final_detail = "返信可能な相手参加者が不在になったため安全停止しました".to_string();
+                break;
+            }
+
+            let is_first = !introduced.get(&recipient.participant_id).copied().unwrap_or(false);
+            let prompt = build_relay_prompt(
+                &recipient.display_name,
+                &prev_speaker_id,
+                &prev_speaker_name,
+                &other_targets,
+                &topic,
+                incoming_body.as_deref(),
+                is_first,
+                round,
+                max_rounds,
+            );
+            introduced.insert(recipient.participant_id.clone(), true);
+
+            // 送信前に保守的にレート履歴記録
+            if let Ok(mut p) = self.pacer.lock() {
+                p.record_send(&recipient.participant_id, Instant::now());
+            }
+
+            self.emit_status_update(|rt| {
+                rt.active_speaker = Some(recipient.participant_id.clone());
+                rt.active_speaker_name = Some(recipient.display_name.clone());
+                rt.phase = "waiting_reply".to_string();
+                rt.current_round = round;
+                rt.cooldown_remaining_secs = None;
+                rt.waiting_elapsed_secs = Some(0);
+            });
+
+            // 返信待ち経過秒数を 1 秒ごとに UI へ通知する裏タスク
+            let (elapsed_done_tx, mut elapsed_done_rx) = watch::channel(false);
+            let coord_timer = Arc::clone(&self);
+            let wait_started = Instant::now();
+            let timer_handle = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tokio::select! {
+                        _ = elapsed_done_rx.changed() => break,
+                        _ = tick.tick() => {
+                            let secs = wait_started.elapsed().as_secs();
+                            coord_timer.emit_status_update(|rt| {
+                                if rt.phase == "waiting_reply" {
+                                    rt.waiting_elapsed_secs = Some(secs);
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            let reply_res = match &adapter {
+                ParticipantAdapter::MascotMcp(m) => {
+                    m.send_and_get_reply(&prompt, stop_rx.clone()).await
+                }
+                ParticipantAdapter::LocalDemo(d) => {
+                    // 3人以上でも全員に順番が回るようラウンドロビンで次の参加者を指名する
+                    let next_partner = if turn_idx + 1 >= max_turns {
+                        None
+                    } else {
+                        let my_pos = targets_now
+                            .iter()
+                            .position(|(pid, _, _)| pid == &recipient.participant_id)
+                            .unwrap_or(0);
+                        let next_pos = (my_pos + 1) % targets_now.len();
+                        targets_now
+                            .get(next_pos)
+                            .filter(|(pid, _, _)| pid != &recipient.participant_id)
+                            .map(|(_, name, _)| name.as_str())
+                            .or_else(|| other_targets.first().map(|(_, n)| n.as_str()))
+                    };
+                    d.generate_reply(next_partner, &topic, round, max_rounds, stop_rx.clone())
+                        .await
+                }
+            };
+
+            let _ = elapsed_done_tx.send(true);
+            timer_handle.abort();
+
+            let reply_text = match reply_res {
+                Ok(t) => t,
+                Err(AdapterSendFailure::UserStopped) => {
+                    final_reason = StopReason::HumanStop;
+                    final_sub = Some("user_stopped".to_string());
+                    final_possible_sent = false;
+                    final_detail = "停止ボタンによりリレー会話を停止しました".to_string();
+                    break;
+                }
+                Err(AdapterSendFailure::UserStoppedDuringSend { target_name }) => {
+                    let detail = format!(
+                        "{} への送信／返信待ち中に停止しました（相手へ送信済みの可能性があります・自動再送しません）",
+                        target_name
+                    );
+                    let _ = self.store.append_send_failed(
+                        &thread_id,
+                        &recipient.participant_id,
+                        StopReason::HumanStop,
+                        Some("stopped_during_send"),
+                        true,
+                        &detail,
+                        round,
+                    );
+                    final_reason = StopReason::HumanStop;
+                    final_sub = Some("stopped_during_send".to_string());
+                    final_possible_sent = true;
+                    final_detail = detail;
+                    break;
+                }
+                Err(AdapterSendFailure::Classified {
+                    reason,
+                    sub_reason,
+                    possible_sent,
+                    detail,
+                }) => {
+                    let _ = self.store.append_send_failed(
+                        &thread_id,
+                        &recipient.participant_id,
+                        reason,
+                        sub_reason,
+                        possible_sent,
+                        &detail,
+                        round,
+                    );
+                    final_reason = reason;
+                    final_sub = sub_reason.map(|s| s.to_string());
+                    final_possible_sent = possible_sent;
+                    final_detail = detail;
+                    break;
+                }
+            };
+
+            // 厳密 Prefix パース（fail-closed）
+            let parsed = parse_relay_reply(&reply_text, &recipient.participant_id, &prefix_targets);
+            let voice_snapshot = json!({
+                "engine": recipient.manifest.voice_engine,
+                "voice_id": recipient.manifest.voice_id,
+            });
+
+            match parsed {
+                RelayParseOutcome::Relay {
+                    target_participant_id,
+                    body,
+                    decision,
+                    detected_first_line,
+                } => {
+                    let post = match self.store.append_post(NewPostInput {
+                        thread_id: thread_id.clone(),
+                        speaker: recipient.participant_id.clone(),
+                        speaker_name: recipient.display_name.clone(),
+                        target: Some(target_participant_id.clone()),
+                        reply_to_post_id: last_post_id.clone(),
+                        mentions: vec![target_participant_id.clone()],
+                        body: body.clone(),
+                        raw_text: reply_text.clone(),
+                        voice_snapshot,
+                        speech_enabled: recipient.permissions.tts_enabled,
+                        prefix_decision: decision.clone(),
+                        detected_first_line,
+                        round,
+                        idempotency_key: None,
+                        is_demo: adapter.is_demo(),
+                        source_kind: adapter.source_kind().to_string(),
+                    }) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            final_reason = StopReason::HostError;
+                            final_sub = Some("storage_write_failed".to_string());
+                            final_possible_sent = false;
+                            final_detail = format!("JSONL 保存に失敗したため停止しました: {}", e);
+                            break;
+                        }
+                    };
+
+                    if let Err(e) = self.store.append_relay_decision(
+                        &thread_id,
+                        &post.post_id,
+                        post.res_no,
+                        &recipient.participant_id,
+                        &decision,
+                        Some(&target_participant_id),
+                        round,
+                    ) {
+                        final_reason = StopReason::HostError;
+                        final_sub = Some("storage_write_failed".to_string());
+                        final_possible_sent = false;
+                        final_detail = format!("リレー判定の JSONL 保存に失敗したため停止しました: {}", e);
+                        break;
+                    }
+
+                    last_post_id = Some(post.post_id.clone());
+                    (self.sink)(RelayEvent::PostAdded {
+                        post,
+                        participant: recipient.clone(),
+                    });
+
+                    if turn_idx % 2 == 1 {
+                        completed_rounds = round;
+                    }
+
+                    if *stop_rx.borrow() {
+                        final_reason = StopReason::HumanStop;
+                        final_sub = Some("user_stopped".to_string());
+                        final_possible_sent = false;
+                        final_detail = "停止ボタンによりリレー会話を停止しました".to_string();
+                        break;
+                    }
+
+                    if turn_idx + 1 >= max_turns {
+                        final_reason = StopReason::MaxRounds;
+                        final_sub = Some("max_rounds_reached".to_string());
+                        final_possible_sent = false;
+                        final_detail = format!("{} 往復上限に達したため会話を終了しました", max_rounds);
+                        break;
+                    }
+
+                    prev_speaker_id = recipient.participant_id;
+                    prev_speaker_name = recipient.display_name;
+                    incoming_body = Some(body);
+                    current_speaker_id = target_participant_id;
+                }
+                RelayParseOutcome::Stop {
+                    decision,
+                    detail,
+                    detected_first_line,
+                    body,
+                } => {
+                    let post = match self.store.append_post(NewPostInput {
+                        thread_id: thread_id.clone(),
+                        speaker: recipient.participant_id.clone(),
+                        speaker_name: recipient.display_name.clone(),
+                        target: None,
+                        reply_to_post_id: last_post_id.clone(),
+                        mentions: vec![],
+                        body,
+                        raw_text: reply_text.clone(),
+                        voice_snapshot,
+                        speech_enabled: recipient.permissions.tts_enabled,
+                        prefix_decision: decision.to_string(),
+                        detected_first_line,
+                        round,
+                        idempotency_key: None,
+                        is_demo: adapter.is_demo(),
+                        source_kind: adapter.source_kind().to_string(),
+                    }) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            final_reason = StopReason::HostError;
+                            final_sub = Some("storage_write_failed".to_string());
+                            final_possible_sent = false;
+                            final_detail = format!("JSONL 保存に失敗したため停止しました: {}", e);
+                            break;
+                        }
+                    };
+                    let _ = self.store.append_relay_decision(
+                        &thread_id,
+                        &post.post_id,
+                        post.res_no,
+                        &recipient.participant_id,
+                        decision,
+                        None,
+                        round,
+                    );
+                    (self.sink)(RelayEvent::PostAdded {
+                        post,
+                        participant: recipient.clone(),
+                    });
+                    if turn_idx % 2 == 1 {
+                        completed_rounds = round;
+                    }
+                    final_reason = StopReason::NoPrefix;
+                    final_sub = Some(decision.to_string());
+                    final_possible_sent = false;
+                    final_detail = detail;
+                    break;
+                }
+            }
+        }
+
+        if let Ok(rec) = self.store.append_stopped(
+            &thread_id,
+            final_reason,
+            final_sub.as_deref(),
+            final_possible_sent,
+            &final_detail,
+            completed_rounds,
+        ) {
+            (self.sink)(RelayEvent::Stopped(rec));
+        }
+
+        if let Ok(mut slot) = self.stop_tx.lock() {
+            *slot = None;
+        }
+        self.emit_status_update(|rt| {
+            rt.running = false;
+            rt.active_speaker = None;
+            rt.active_speaker_name = None;
+            rt.phase = "idle".to_string();
+            rt.cooldown_remaining_secs = None;
+            rt.waiting_elapsed_secs = None;
+            rt.last_stop_reason = Some(final_reason.as_str().to_string());
+        });
+    }
+}
+
+async fn wait_for_stop_flag(stop_rx: &mut watch::Receiver<bool>) {
+    while !*stop_rx.borrow() {
+        if stop_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{MascotMcpAdapter, MascotMcpAdapterConfig};
+    use crate::{ParticipantManifest, ParticipantPermissions};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ai_on_stage_relay_{}_{}", tag, Uuid::new_v4().simple()))
+    }
+
+    async fn spawn_mock_mascot_mcp(
+        prefix: &'static str,
+        replies: Vec<String>,
+        delay_ms: u64,
+        send_counter: Arc<AtomicUsize>,
+    ) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let q = Arc::clone(&queue);
+                let sc = Arc::clone(&send_counter);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut cl: usize = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let t = line.trim();
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                cl = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; cl];
+                    if cl > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    let rpc: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                    let id = rpc.get("id").cloned().unwrap_or(json!(1));
+                    let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let send_name = format!("{}_send_message", prefix);
+                    let reply_name = format!("{}_get_reply", prefix);
+
+                    let resp_json = if method == "initialize" {
+                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}})
+                    } else if method == "tools/call" {
+                        let tool = rpc["params"]["name"].as_str().unwrap_or("");
+                        if tool == send_name {
+                            sc.fetch_add(1, Ordering::SeqCst);
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"job_id: 12345678-abcd"}],"isError":false}})
+                        } else if tool == reply_name {
+                            let next = q
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or_else(|| "お疲れ様！".to_string());
+                            json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":next}],"isError":false}})
+                        } else {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"unknown"}],"isError":true}})
+                        }
+                    } else {
+                        json!({"jsonrpc":"2.0","id":id,"result":{}})
+                    };
+                    let out = serde_json::to_vec(&resp_json).unwrap();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nMcp-Session-Id: mock-sess\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&out).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn mascot_mcp_relay_handoff_and_stop_without_prefix_and_no_retry_on_stop() {
+        let dir = temp_dir("mascot_relay");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("マスコットリレー検証", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+
+        let muse_sends = Arc::new(AtomicUsize::new(0));
+        let gemini_sends = Arc::new(AtomicUsize::new(0));
+
+        let muse_port = spawn_mock_mascot_mcp(
+            "muse",
+            vec![
+                "Geminiに返信して\n[happy] こんにちはGemini！".to_string(),
+                "ありがとう、楽しかったよ！".to_string(), // Prefixなし → no_prefix で自然終了
+            ],
+            0,
+            Arc::clone(&muse_sends),
+        )
+        .await;
+        let gemini_port = spawn_mock_mascot_mcp(
+            "gemini",
+            vec!["Museに返信して\n[gentle] やっほーMuse！いいお題だね！".to_string()],
+            0,
+            Arc::clone(&gemini_sends),
+        )
+        .await;
+
+        let mut reg = ParticipantRegistry::new();
+        let mut adp = AdapterStore::new();
+
+        for (pid, name, port, prefix, voice) in [
+            ("p_muse", "Muse", muse_port, "muse", "mio"),
+            ("p_gemini", "Gemini", gemini_port, "gemini", "yamato"),
+        ] {
+            reg.register_local_participant(
+                pid,
+                name,
+                ParticipantManifest {
+                    voice_id: voice.to_string(),
+                    voice_engine: "chibi-tts".to_string(),
+                    ..ParticipantManifest::default()
+                },
+            );
+            let cfg = MascotMcpAdapterConfig {
+                participant_id: pid.to_string(),
+                display_name: name.to_string(),
+                endpoint_url: format!("http://127.0.0.1:{}/mcp", port),
+                auth_token: "test-token-1234".to_string(),
+                tool_prefix: prefix.to_string(),
+                voice_id: voice.to_string(),
+                accent_color: "#15803d".to_string(),
+                persist_token: false,
+            };
+            adp.insert(
+                pid.to_string(),
+                ParticipantAdapter::MascotMcp(MascotMcpAdapter::new(cfg).unwrap()),
+            );
+        }
+
+        let reg_arc = Arc::new(Mutex::new(reg));
+        let adp_arc = Arc::new(Mutex::new(adp));
+        let coord = RelayCoordinator::new(
+            store.clone(),
+            Arc::clone(&reg_arc),
+            Arc::clone(&adp_arc),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "お題テスト".to_string(),
+                "p_muse".to_string(),
+                5,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        for _ in 0..50 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(detail.posts.len(), 3);
+        assert_eq!(detail.posts[0].is_demo, false);
+        assert_eq!(detail.posts[0].source_kind, "mascot_mcp");
+        assert_eq!(detail.stopped.as_ref().unwrap().reason, "no_prefix");
+        assert_eq!(detail.stopped.as_ref().unwrap().possible_sent, false);
+        assert_eq!(muse_sends.load(Ordering::SeqCst), 2);
+        assert_eq!(gemini_sends.load(Ordering::SeqCst), 1);
+
+        // 2つ目のテスト：送信中に停止ボタンを押したら possible_sent=true で即停止＆自動再送ゼロ
+        let slow_sends = Arc::new(AtomicUsize::new(0));
+        let slow_port = spawn_mock_mascot_mcp("muse", vec![], 600, Arc::clone(&slow_sends)).await;
+        let slow_cfg = MascotMcpAdapterConfig {
+            participant_id: "p_muse".to_string(),
+            display_name: "Muse".to_string(),
+            endpoint_url: format!("http://127.0.0.1:{}/mcp", slow_port),
+            auth_token: "test-token-1234".to_string(),
+            tool_prefix: "muse".to_string(),
+            voice_id: "mio".to_string(),
+            accent_color: "#15803d".to_string(),
+            persist_token: false,
+        };
+        adp_arc.lock().unwrap().insert(
+            "p_muse".to_string(),
+            ParticipantAdapter::MascotMcp(MascotMcpAdapter::new(slow_cfg).unwrap()),
+        );
+        let meta2 = store
+            .create_thread("送信中停止非再送テスト", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        coord
+            .start_relay(
+                meta2.thread_id.clone(),
+                "送信中停止".to_string(),
+                "p_muse".to_string(),
+                5,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(coord.request_stop());
+        for _ in 0..50 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d2 = store.load_thread(&meta2.thread_id).unwrap();
+        let st2 = d2.stopped.unwrap();
+        assert_eq!(st2.reason, "human_stop");
+        assert_eq!(st2.possible_sent, true);
+        assert_eq!(slow_sends.load(Ordering::SeqCst), 1);
+
+        // 3つ目のテスト：リレー中に can_relay が剥がれたら安全停止する
+        let meta3 = store
+            .create_thread("権限剥奪安全停止テスト", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        let reg3 = ParticipantRegistry::with_m1_default_duo();
+        let mut adp3 = AdapterStore::with_m1_demo_duo();
+        // ローカルデモの遅延を少し長めにして途中で can_relay を剥奪
+        adp3.insert(
+            "p_mio".to_string(),
+            ParticipantAdapter::LocalDemo(crate::adapter::LocalDemoRelayAdapter {
+                participant_id: "p_mio".to_string(),
+                display_name: "ミオ".to_string(),
+                delay: Duration::from_millis(60),
+            }),
+        );
+        let reg3_arc = Arc::new(Mutex::new(reg3));
+        let adp3_arc = Arc::new(Mutex::new(adp3));
+        let coord3 = RelayCoordinator::new(
+            store.clone(),
+            Arc::clone(&reg3_arc),
+            Arc::clone(&adp3_arc),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        coord3
+            .start_relay(
+                meta3.thread_id.clone(),
+                "デモ権限剥奪テスト".to_string(),
+                "p_mio".to_string(),
+                5,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // 次の番のヤマトから can_relay を剥奪
+        reg3_arc
+            .lock()
+            .unwrap()
+            .update_permissions(
+                "p_yamato",
+                ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: false,
+                    tts_enabled: true,
+                },
+            )
+            .unwrap();
+        for _ in 0..50 {
+            if !coord3.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d3 = store.load_thread(&meta3.thread_id).unwrap();
+        assert_eq!(d3.posts.len(), 1);
+        assert_eq!(d3.posts[0].is_demo, true);
+        assert_eq!(
+            d3.stopped.as_ref().unwrap().sub_reason.as_deref(),
+            Some("relay_permission_revoked")
+        );
+
+        // 4つ目のテスト：3人（ミオ・ヤマト・モックラッキー）でもラウンドロビンで3人目にターンが回る
+        let lucky_sends = Arc::new(AtomicUsize::new(0));
+        let lucky_port = spawn_mock_mascot_mcp(
+            "muse",
+            vec!["ありがとう、ラッキーも話せて楽しかったよ！".to_string()],
+            0,
+            Arc::clone(&lucky_sends),
+        )
+        .await;
+        let mut reg4 = ParticipantRegistry::with_m1_default_duo();
+        let mut adp4 = AdapterStore::with_m1_demo_duo();
+        let lucky_p = reg4.register_mascot_participant(None, "ラッキー", ParticipantManifest::default());
+        let lucky_cfg = MascotMcpAdapterConfig {
+            participant_id: lucky_p.participant_id.clone(),
+            display_name: "ラッキー".to_string(),
+            endpoint_url: format!("http://127.0.0.1:{}/mcp", lucky_port),
+            auth_token: "test-token-1234".to_string(),
+            tool_prefix: "muse".to_string(),
+            voice_id: "mio".to_string(),
+            accent_color: "#7c3aed".to_string(),
+            persist_token: false,
+        };
+        adp4.insert(
+            lucky_p.participant_id.clone(),
+            ParticipantAdapter::MascotMcp(MascotMcpAdapter::new(lucky_cfg).unwrap()),
+        );
+        let meta4 = store
+            .create_thread("3人ラウンドロビンテスト", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        let coord4 = RelayCoordinator::new(
+            store.clone(),
+            Arc::new(Mutex::new(reg4)),
+            Arc::new(Mutex::new(adp4)),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        coord4
+            .start_relay(
+                meta4.thread_id.clone(),
+                "3人でおしゃべり".to_string(),
+                "p_mio".to_string(),
+                5,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+        for _ in 0..80 {
+            if !coord4.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d4 = store.load_thread(&meta4.thread_id).unwrap();
+        assert_eq!(d4.posts.len(), 3);
+        assert_eq!(d4.posts[0].speaker_name, "ミオ");
+        assert_eq!(d4.posts[1].speaker_name, "ヤマト");
+        assert_eq!(d4.posts[2].speaker_name, "ラッキー");
+        assert_eq!(d4.posts[2].is_demo, false);
+        assert_eq!(lucky_sends.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

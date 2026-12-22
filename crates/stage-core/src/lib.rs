@@ -45,3 +45,7 @@ pub fn default_logs_dir() -> PathBuf {
 pub fn default_mcp_info_path() -> PathBuf {
     default_data_root().join("mcp_server.json")
 }
+
+pub fn default_adapters_path() -> PathBuf {
+    default_data_root().join("adapters.json")
+}

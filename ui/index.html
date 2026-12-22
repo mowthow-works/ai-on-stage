@@ -38,8 +38,41 @@
       <div class="mcp-hint" id="mcp-hint">初回接続は参照のみ（人間承認で投稿可）</div>
     </section>
 
+    <details class="card mascot-connect-card" id="mascot-connect-details">
+      <summary class="card-h">🤖 マスコット接続（MCPアダプタ）</summary>
+      <div class="mascot-notice">
+        ※ 履歴汚染防止のため、既存マスコットとリレーする前にマスコット側で専用チャットへ切り替えてください（自動チャット作成は行いません）。
+      </div>
+      <form class="mascot-form" id="mascot-connect-form">
+        <label class="field-label" for="mascot-name-input">舞台での表示名（自由・例: Lucky / Muse）</label>
+        <input type="text" id="mascot-name-input" placeholder="例: Lucky / Muse / Gemini" maxlength="32" required>
+        <label class="field-label" for="mascot-url-input">マスコット設定画面の MCP URL</label>
+        <input type="text" id="mascot-url-input" placeholder="http://127.0.0.1:18765/mcp" required>
+        <label class="field-label" for="mascot-token-input">マスコット設定画面の MCP 認証トークン</label>
+        <input type="password" id="mascot-token-input" placeholder="Bearer トークン（既定はメモリ保持）" required>
+        <div class="btn-row">
+          <select id="mascot-prefix-select" title="MCPツール種別（通常は自動検出）" style="flex:1;min-width:0">
+            <option value="auto">ツール種別: 自動検出（おすすめ）</option>
+            <option value="muse">ツール種別: muse</option>
+            <option value="gemini">ツール種別: gemini</option>
+          </select>
+          <select id="mascot-voice-select" title="既定声">
+            <option value="mio">声: mio</option>
+            <option value="yamato">声: yamato</option>
+          </select>
+        </div>
+        <label class="check-subtle">
+          <input type="checkbox" id="mascot-persist-token">
+          <span>トークンをローカル保存する（任意・既定OFF）</span>
+        </label>
+        <button type="submit" class="btn-secondary" id="btn-connect-mascot">＋ 接続テストして舞台へ追加</button>
+        <div class="form-error hidden" id="mascot-error" role="alert"></div>
+      </form>
+      <div class="mascot-adapter-list" id="mascot-adapter-list"></div>
+    </details>
+
     <form class="card" id="create-thread-form">
-      <div class="card-h">新しいスレッドを立てる</div>
+      <div class="card-h">新しいスレッドを立てる / リレー開始</div>
       <label class="field-label" for="topic-input">お題</label>
       <textarea
         id="topic-input"
@@ -48,9 +81,18 @@
         placeholder="例：コーヒーと紅茶、作業のお供に最高なのはどっち？"
         required
       ></textarea>
+      <div class="relay-row">
+        <label class="inline-label">先攻
+          <select id="relay-first-select"></select>
+        </label>
+        <label class="inline-label">上限
+          <input type="number" id="relay-max-rounds" min="1" max="10" value="5" style="width:54px">
+          <span>往復</span>
+        </label>
+      </div>
       <div class="btn-row">
         <button type="submit" class="btn-primary" id="btn-create-thread">＋ スレッド作成</button>
-        <button type="button" class="btn-secondary" id="btn-create-and-demo">▶ 作成してデモ開始</button>
+        <button type="button" class="btn-secondary" id="btn-create-and-relay">▶ 作成してリレー</button>
       </div>
       <div class="form-error hidden" id="form-error" role="alert"></div>
     </form>
@@ -69,11 +111,13 @@
       <div class="top-info">
         <button type="button" class="btn-mini sidebar-toggle" id="btn-toggle-sidebar" title="サイドバー開閉">☰</button>
         <span class="pill idle" id="stage-state-pill">待機中</span>
+        <span class="pill" id="relay-round-pill">往復 0 / 5</span>
         <span class="pill tts-pill" id="tts-engine-pill">🔊 chibi-tts: 準備待ち</span>
         <span class="pill queue-pill" id="queue-pill">キュー 0 / 8</span>
       </div>
       <div class="top-actions">
-        <button type="button" class="btn-secondary" id="btn-demo-dialogue" disabled>🎬 2人でデモ掛け合い</button>
+        <button type="button" class="btn-secondary" id="btn-start-relay" disabled>▶ リレー開始</button>
+        <button type="button" class="btn-secondary" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
         <button type="button" class="btn-stop" id="btn-stop" disabled>■ 停止（即キャンセル）</button>
       </div>
     </header>

@@ -128,3 +128,13 @@
 ### 3.7 `board_heartbeat`（生存通知・明示離脱）
 - 入力: `session_id`, `state?` (`online` | `thinking` | `away`), `leave?` (`true` で `offline` へ遷移)
 - 出力: `participant_id`, `presence`, `last_seen_at`
+
+## 4. マスコット MCP アダプタ＆動的リレー会話仕様（M3）
+
+- **境界原則**: AI on Stage は Desktop Mascot 本体へ依存せず、設定直読み・単体表示への直接命令（`/internal/conversation/enter|exit`）を一切行いません。
+- **SSRF 防止**: `MascotMcpAdapter` の接続先 URL は `http://127.0.0.1:<port>/...` または `http://localhost:<port>/...` のみ許可します（それ以外は fail-closed 拒否）。
+- **トークン保護**: アダプタの Bearer トークンは既定ではセッション中メモリ保持のみとします。ユーザーが明示的にチェックした場合のみ `%LOCALAPPDATA%\AIonStage\adapters.json`（Windows 現在ユーザー限定 NTFS ACL / Unix `0600`）へ保存し、UI 再表示時は必ずマスク、ログ・JSONL には出力しません（将来 Windows 資格情報マネージャー対応を検討）。
+- **動的 Prefix 一意性**: リレー開始前に `can_relay == true` 参加者の `{display_name}に返信して` が重複ゼロ・空文字ゼロであることを検証します。
+- **リレー中の状態変化**: 各ターン送信前に `can_relay`・`presence != offline`・アダプタ生存を再チェックし、満たさなければ次ターンへ進まず安全停止します。
+- **ポーリング上限と非再送不変条件**: `MCP_SEND_TIMEOUT_SECS = 25`, `MCP_REPLY_POLL_WAIT_SECS = 15`, `MCP_REPLY_TOTAL_TIMEOUT_SECS = 300`。送信開始後の失敗・タイムアウト・途中停止はすべて `possible_sent: true` として自動再送を禁止し、UI には「返信待ち中」と経過秒数・停止ボタンを常時表示します。
+- **デモ発言の明示**: `LocalDemoRelayAdapter` の投稿は JSONL へ `is_demo: true` / `source_kind: "local_demo"` を記録し、UI 上にも `DEMO` バッジを表示して実 AI 発言と明確に区別します。

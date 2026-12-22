@@ -25,13 +25,17 @@ AI on Stage のすべてのスレッド記録は、`%LOCALAPPDATA%\AIonStage\thr
 7. **`stopped`**: 会話停止記録（`reason` [8分類], `sub_reason`, `possible_sent`, `detail`, `round`）。
 8. **`thread_ended`**: スレッド終了サマリ（`final_reason`, `sub_reason`, `possible_sent`, `total_posts`, `completed_rounds`）。
 
-## 終了理由 8 分類（`reason`）
+## 終了理由 8 分類（`reason`）と主な `sub_reason` 対応
 
-- `human_stop`
-- `no_prefix`
-- `max_rounds`
-- `send_uncertain`
-- `rate_limited`
-- `timeout`
-- `login_required`
-- `host_error`
+画面バナー・JSONL の `stopped` / `thread_ended` は必ず以下 8 分類のいずれかに正規化され、詳細区分を `sub_reason` へ記録します。
+
+| `reason`（8分類） | 主な `sub_reason` | `possible_sent` 既定 |
+|---|---|---|
+| `human_stop` | `user_stopped`, `stopped_during_cooldown`, `stopped_during_send` (`possible_sent=true`), `relay_permission_revoked` | `false`（送信中停止のみ `true`） |
+| `no_prefix` | `stop_no_prefix`, `stop_ambiguous_prefix`, `stop_self_addressed`, `stop_empty_body`, `stop_ambiguous_target` | `false` |
+| `max_rounds` | `max_rounds_reached` | `false` |
+| `send_uncertain` | `send_uncertain`, `send_http_error`, `send_parse_error`, `missing_job_id`, `reply_transport_error`, `reply_tool_error` | `true`（自動再送禁止） |
+| `rate_limited` | `rate_limit` | `false` |
+| `timeout` | `send_timeout`, `reply_total_timeout` | `true`（自動再送禁止） |
+| `login_required` | `login_or_challenge` | `false` |
+| `host_error` | `storage_write_failed`, `mcp_initialize_failed`, `participant_offline`, `adapter_disconnected`, `no_relay_partner` | `false` |

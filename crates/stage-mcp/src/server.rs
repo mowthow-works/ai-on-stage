@@ -789,6 +789,8 @@ fn dispatch_tool_call(
                     detected_first_line: String::new(),
                     round: 1,
                     idempotency_key: req.idempotency_key,
+                    is_demo: false,
+                    source_kind: "mcp_board".to_string(),
                 })
                 .map_err(|e| ProtocolError {
                     code: if e.contains("not found") {
@@ -1380,6 +1382,35 @@ mod tests {
         .await;
         assert_eq!(search_res["result"]["isError"], false);
         assert_eq!(search_res["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
+
+        // 8b. 再接続（再度 board_hello）は常に新規 participant_id / session_id かつ observer（再承認必須）
+        let (_, reconnect_rpc) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_hello",
+                    "arguments": {
+                        "stage_protocol_version": "0.1",
+                        "display_name": "ミオ",
+                        "client_kind": "agent"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(reconnect_rpc["result"]["isError"], false);
+        let recon_sc = &reconnect_rpc["result"]["structuredContent"];
+        assert_ne!(recon_sc["participant_id"].as_str().unwrap(), participant_id);
+        assert_ne!(recon_sc["session_id"].as_str().unwrap(), session_id);
+        assert_eq!(recon_sc["permissions"]["can_post"], false);
 
         // 9. シャットダウンで mcp_server.json が削除される
         handle.shutdown();

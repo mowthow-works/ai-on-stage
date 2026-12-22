@@ -72,6 +72,10 @@ pub struct PostRecord {
     pub round: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub is_demo: bool,
+    #[serde(default)]
+    pub source_kind: String,
     pub created_at: String,
 }
 
@@ -188,6 +192,8 @@ pub struct NewPostInput {
     pub detected_first_line: String,
     pub round: u32,
     pub idempotency_key: Option<String>,
+    pub is_demo: bool,
+    pub source_kind: String,
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +364,12 @@ impl ConversationStore {
             detected_first_line: input.detected_first_line,
             round: input.round,
             idempotency_key: normalized_idem.clone(),
+            is_demo: input.is_demo,
+            source_kind: if input.source_kind.is_empty() {
+                "direct".to_string()
+            } else {
+                input.source_kind
+            },
             created_at: created_at.clone(),
         };
 
@@ -382,6 +394,8 @@ impl ConversationStore {
             "detected_first_line": record.detected_first_line,
             "round": record.round,
             "idempotency_key": record.idempotency_key,
+            "is_demo": record.is_demo,
+            "source_kind": record.source_kind,
             "created_at": created_at,
         });
 
@@ -564,6 +578,68 @@ impl ConversationStore {
         });
         self.append_event_locked(&input.thread_id, &ev)?;
         Ok(rec)
+    }
+
+    pub fn append_relay_decision(
+        &self,
+        thread_id: &str,
+        post_id: &str,
+        res_no: u32,
+        speaker: &str,
+        decision: &str,
+        next_speaker: Option<&str>,
+        round: u32,
+    ) -> Result<(), String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, _) = self.scan_counters_locked(thread_id)?;
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "relay_decision",
+            "seq": last_seq + 1,
+            "thread_id": thread_id,
+            "post_id": post_id,
+            "res_no": res_no,
+            "speaker": speaker,
+            "decision": decision,
+            "next_speaker": next_speaker,
+            "round": round,
+            "created_at": Local::now().to_rfc3339(),
+        });
+        self.append_event_locked(thread_id, &ev)
+    }
+
+    pub fn append_send_failed(
+        &self,
+        thread_id: &str,
+        target: &str,
+        reason: StopReason,
+        sub_reason: Option<&str>,
+        possible_sent: bool,
+        detail: &str,
+        round: u32,
+    ) -> Result<(), String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, _) = self.scan_counters_locked(thread_id)?;
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "send_failed",
+            "seq": last_seq + 1,
+            "thread_id": thread_id,
+            "target": target,
+            "reason": reason.as_str(),
+            "sub_reason": sub_reason,
+            "possible_sent": possible_sent,
+            "detail": detail,
+            "round": round,
+            "created_at": Local::now().to_rfc3339(),
+        });
+        self.append_event_locked(thread_id, &ev)
     }
 
     pub fn append_stopped(
@@ -1048,6 +1124,8 @@ mod tests {
                 detected_first_line: String::new(),
                 round: 1,
                 idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
             })
             .unwrap();
         assert_eq!(p1.res_no, 1);
@@ -1070,6 +1148,8 @@ mod tests {
                 detected_first_line: String::new(),
                 round: 1,
                 idempotency_key: Some("idem-1".to_string()),
+                is_demo: false,
+                source_kind: "direct".to_string(),
             })
             .unwrap();
         assert_eq!(p2.res_no, 2);
@@ -1092,6 +1172,8 @@ mod tests {
                 detected_first_line: String::new(),
                 round: 1,
                 idempotency_key: Some("idem-1".to_string()),
+                is_demo: false,
+                source_kind: "direct".to_string(),
             })
             .unwrap();
         assert!(is_dup);
@@ -1150,6 +1232,114 @@ mod tests {
 
         let detail = store.load_thread(&meta.thread_id).unwrap();
         assert_eq!(detail.corrupt_lines, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_protocol_limits_on_read_thread_page_and_search() {
+        let dir = temp_dir("limits");
+        let store = ConversationStore::new(dir.clone());
+
+        // 12 スレッド作成し、うち最新スレッドには 105 件の投稿を入れる
+        let long_body = format!("検索対象キーワード:{}", "あ".repeat(150));
+        let mut thread_ids = Vec::new();
+        for t in 0..12 {
+            let meta = store
+                .create_thread(
+                    &format!("スレッド{:02}", t),
+                    "stage_m2",
+                    vec![],
+                    HashMap::new(),
+                    5,
+                    json!({}),
+                )
+                .unwrap();
+            // created_at の降順ソートが安定するよう 1ms ずつずらす
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let post_count = if t == 11 { 105 } else { 1 };
+            for i in 0..post_count {
+                store
+                    .append_post(NewPostInput {
+                        thread_id: meta.thread_id.clone(),
+                        speaker: "p_mio".to_string(),
+                        speaker_name: "ミオ".to_string(),
+                        target: None,
+                        reply_to_post_id: None,
+                        mentions: vec![],
+                        body: if i == 0 {
+                            long_body.clone()
+                        } else {
+                            format!("検索対象キーワード レス{}", i)
+                        },
+                        raw_text: String::new(),
+                        voice_snapshot: json!({}),
+                        speech_enabled: false,
+                        prefix_decision: "direct_post".to_string(),
+                        detected_first_line: String::new(),
+                        round: 1,
+                        idempotency_key: None,
+                        is_demo: false,
+                        source_kind: "direct".to_string(),
+                    })
+                    .unwrap();
+            }
+            thread_ids.push(meta.thread_id);
+        }
+
+        let latest_tid = thread_ids.last().unwrap();
+        // board_read_thread: limit=200 指定でも上限 100 件へクランプ
+        let page1 = store.read_thread_page(latest_tid, None, 200, false).unwrap();
+        assert_eq!(page1.posts.len(), 100);
+        assert!(page1.has_more);
+        assert_eq!(page1.next_cursor, Some(100));
+
+        let page2 = store
+            .read_thread_page(latest_tid, page1.next_cursor, 50, false)
+            .unwrap();
+        assert_eq!(page2.posts.len(), 5);
+        assert!(!page2.has_more);
+        assert_eq!(page2.next_cursor, Some(105));
+
+        // board_search: limit=99 指定でも上限 50 件へクランプ、スニペット 120 文字上限
+        let hits = store.search_posts("検索対象キーワード", None, None, 99);
+        assert_eq!(hits.len(), 50);
+        assert!(hits.iter().all(|h| h.snippet.chars().count() <= 120));
+
+        // thread_id 未指定時は直近 10 スレッドまで（最古の 2 スレッドは検索対象外）
+        let oldest_hits = store.search_posts("スレッド", None, None, 50);
+        let _ = oldest_hits;
+        // 最古スレッドに固有キーワードを入れて直近10スレッド外であることを検証
+        store
+            .append_post(NewPostInput {
+                thread_id: thread_ids[0].clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "最古スレッド専用ユニーク語句".to_string(),
+                raw_text: String::new(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+        assert!(store
+            .search_posts("最古スレッド専用ユニーク語句", None, None, 20)
+            .is_empty());
+        // thread_id を明示指定すれば検索できる
+        assert_eq!(
+            store
+                .search_posts("最古スレッド専用ユニーク語句", Some(&thread_ids[0]), None, 20)
+                .len(),
+            1
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
