@@ -1,4 +1,6 @@
 pub mod adapter;
+pub mod avatar_cache;
+pub mod manifest_import;
 pub mod relay;
 
 use chrono::{DateTime, Duration as ChronoDuration, Local};
@@ -114,6 +116,14 @@ pub struct ParticipantManifest {
     pub role_tagline: String,
     #[serde(default)]
     pub emotions: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_revision: Option<String>,
+    #[serde(default)]
+    pub has_avatar_sprites: bool,
+    #[serde(default)]
+    pub supports_render_voice: bool,
 }
 
 impl Default for ParticipantManifest {
@@ -125,6 +135,10 @@ impl Default for ParticipantManifest {
             voice_engine: "chibi-tts".to_string(),
             role_tagline: String::new(),
             emotions: vec!["neutral".to_string(), "happy".to_string(), "serious".to_string()],
+            capabilities: Vec::new(),
+            avatar_revision: None,
+            has_avatar_sprites: false,
+            supports_render_voice: false,
         }
     }
 }
@@ -195,6 +209,7 @@ impl ParticipantRegistry {
                     "surprised".to_string(),
                     "gentle".to_string(),
                 ],
+                ..ParticipantManifest::default()
             },
         );
         reg.register_local_participant(
@@ -212,6 +227,7 @@ impl ParticipantRegistry {
                     "serious".to_string(),
                     "thinking".to_string(),
                 ],
+                ..ParticipantManifest::default()
             },
         );
         reg
@@ -392,6 +408,18 @@ impl ParticipantRegistry {
         p.presence = state;
         p.last_seen_at = now.to_rfc3339();
         self.last_seen_times.insert(participant_id.to_string(), now);
+        Ok(p.clone())
+    }
+
+    pub fn update_manifest(
+        &mut self,
+        participant_id: &str,
+        updater: impl FnOnce(&mut ParticipantManifest),
+    ) -> Result<Participant, String> {
+        let Some(p) = self.participants.get_mut(participant_id) else {
+            return Err("participant not found".to_string());
+        };
+        updater(&mut p.manifest);
         Ok(p.clone())
     }
 

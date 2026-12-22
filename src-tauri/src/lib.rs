@@ -5,15 +5,15 @@ use stage_audio::{
     SpeechRuntimeStatus, SpeechTimeouts, SpeechUiEvent,
 };
 use stage_core::export_html::{export_thread_to_html_file, ExportHtmlSummary};
-use stage_core::rate_pacer::RatePacerConfig;
+use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{
     ConversationStore, NewPostInput, PostRecord, ThreadDetail, ThreadSummary,
 };
 use stage_core::timeline::{build_replay_timeline, ParticipantVisualMeta, ReplayTimeline};
 use stage_core::{
-    default_adapters_path, default_exports_dir, default_mcp_info_path, default_threads_dir,
-    DEFAULT_MAX_ROUNDS,
+    default_adapters_path, default_avatar_cache_dir, default_exports_dir, default_mcp_info_path,
+    default_threads_dir, DEFAULT_MAX_ROUNDS,
 };
 use stage_mcp::server::{
     start_mcp_http_server, McpPublicStatus, McpServerConfig, McpServerEvent, McpServerHandle,
@@ -21,8 +21,10 @@ use stage_mcp::server::{
 use stage_mcp::DEFAULT_MCP_PORT;
 use stage_participants::adapter::{
     AdapterStore, MascotAdapterPublicInfo, MascotMcpAdapter, MascotMcpAdapterConfig,
-    ParticipantAdapter,
+    ParticipantAdapter, RenderedMascotSpeech, MAX_RENDER_DURATION_SECS,
 };
+use stage_participants::avatar_cache::{AvatarCacheStore, AvatarSpriteDataUrl};
+use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedStageManifest};
 use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
 use stage_participants::{
     Participant, ParticipantManifest, ParticipantPermissions, ParticipantRegistry, PresenceState,
@@ -31,12 +33,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 pub struct AppState {
     pub store: ConversationStore,
     pub registry: Arc<Mutex<ParticipantRegistry>>,
     pub adapters: Arc<Mutex<AdapterStore>>,
+    pub avatar_cache: AvatarCacheStore,
+    pub render_speech_limiter: Arc<Semaphore>,
+    pub render_pacer: Arc<Mutex<ParticipantRatePacer>>,
     pub speech_config: Arc<Mutex<SpeechConfig>>,
     pub audio: Arc<SpeechOrchestrator>,
     pub relay: Arc<RelayCoordinator>,
@@ -307,9 +312,10 @@ async fn register_mascot_adapter(
             "serious".to_string(),
             "gentle".to_string(),
         ],
+        ..ParticipantManifest::default()
     };
 
-    // 先にエンドポイント・トークン検証と疎通テスト（＋tool_prefix 自動検出）を実施
+    // 先にエンドポイント・トークン検証と疎通テスト（＋tool_prefix・公開ツール自動検出）を実施
     let probe_cfg = MascotMcpAdapterConfig {
         participant_id: "probe".to_string(),
         display_name: payload.display_name.clone(),
@@ -319,15 +325,33 @@ async fn register_mascot_adapter(
         voice_id: payload.voice_id.clone(),
         accent_color: payload.accent_color.clone(),
         persist_token: payload.persist_token,
+        supports_stage_profile: false,
+        supports_render_voice: false,
+        avatar_revision: None,
     };
     let probe_adapter = MascotMcpAdapter::new(probe_cfg)?;
-    let (resolved_prefix, _) = probe_adapter
+    let (resolved_prefix, detected_tools) = probe_adapter
         .health_check()
         .await
         .map_err(|e| format!("マスコット MCP 接続テストに失敗しました: {}", e))?;
 
+    let supports_stage_profile = detected_tools
+        .iter()
+        .any(|t| t == &format!("{}_get_stage_profile", resolved_prefix));
+    let supports_render_voice = detected_tools
+        .iter()
+        .any(|t| t == &format!("{}_render_speech", resolved_prefix));
+
     let mut manifest = manifest;
     manifest.role_tagline = format!("マスコット MCP 参加者 ({})", resolved_prefix);
+    manifest.supports_render_voice = supports_render_voice;
+    if supports_render_voice {
+        manifest.voice_engine = "mascot_render".to_string();
+        manifest.capabilities.push("render_voice".to_string());
+    }
+    if supports_stage_profile {
+        manifest.capabilities.push("avatar_assets".to_string());
+    }
 
     let participant = {
         let mut reg = state
@@ -337,7 +361,7 @@ async fn register_mascot_adapter(
         reg.register_mascot_participant(None, &payload.display_name, manifest)
     };
 
-    let final_cfg = MascotMcpAdapterConfig {
+    let mut final_cfg = MascotMcpAdapterConfig {
         participant_id: participant.participant_id.clone(),
         display_name: participant.display_name.clone(),
         endpoint_url: payload.endpoint_url,
@@ -346,9 +370,55 @@ async fn register_mascot_adapter(
         voice_id: payload.voice_id,
         accent_color: payload.accent_color,
         persist_token: payload.persist_token,
+        supports_stage_profile,
+        supports_render_voice,
+        avatar_revision: None,
     };
+    let mut final_adapter = MascotMcpAdapter::new(final_cfg.clone())?;
+    let mut updated_participant = participant.clone();
+
+    // 対応マスコットなら公開プロフィール・立ち絵/口パク画像を自動取得して安全キャッシュへ保存（失敗しても接続は継続）
+    if supports_stage_profile {
+        if let Ok(prof) = final_adapter.fetch_stage_profile().await {
+            let mut cached_rev: Option<String> = None;
+            if !prof.avatar_sprites.is_empty() {
+                if let Ok(saved) = state.avatar_cache.store_sprites(
+                    &participant.participant_id,
+                    prof.profile_revision.as_deref(),
+                    &prof.avatar_sprites,
+                ) {
+                    cached_rev = Some(saved.revision);
+                }
+            }
+            if let Ok(mut reg) = state.registry.lock() {
+                if let Ok(u) = reg.update_manifest(&participant.participant_id, |m| {
+                    if let Some(ref c) = prof.accent_color {
+                        m.accent_color = stage_core::timeline::sanitize_hex_color(c, &participant.participant_id);
+                    }
+                    if let Some(ref tag) = prof.role_tagline {
+                        if !tag.trim().is_empty() {
+                            m.role_tagline = tag.trim().chars().take(120).collect();
+                        }
+                    }
+                    if let Some(ref rev) = cached_rev {
+                        m.avatar_revision = Some(rev.clone());
+                        m.has_avatar_sprites = true;
+                    }
+                    for cap in &prof.capabilities {
+                        if !m.capabilities.contains(cap) {
+                            m.capabilities.push(cap.clone());
+                        }
+                    }
+                }) {
+                    updated_participant = u;
+                }
+            }
+            final_cfg.avatar_revision = cached_rev;
+            final_adapter = MascotMcpAdapter::new(final_cfg.clone())?;
+        }
+    }
+
     let public_info = final_cfg.to_public_info();
-    let final_adapter = MascotMcpAdapter::new(final_cfg)?;
 
     {
         let mut adp = state
@@ -367,7 +437,7 @@ async fn register_mascot_adapter(
             .insert(participant.participant_id.clone(), participant.permissions.tts_enabled);
     }
 
-    let _ = app.emit("stage:participant_updated", &participant);
+    let _ = app.emit("stage:participant_updated", &updated_participant);
     let _ = app.emit(
         "stage:mascot_adapters_updated",
         state
@@ -386,6 +456,7 @@ fn remove_mascot_adapter(
     state: State<'_, AppState>,
     participant_id: String,
 ) -> Result<(), String> {
+    state.avatar_cache.remove_participant_cache(&participant_id);
     if let Ok(mut adp) = state.adapters.lock() {
         adp.remove(&participant_id);
         let _ = adp.save_persisted_adapters(&default_adapters_path());
@@ -408,6 +479,171 @@ fn remove_mascot_adapter(
             .unwrap_or_default(),
     );
     Ok(())
+}
+
+#[tauri::command]
+fn parse_stage_manifest_text(raw_json: String) -> Result<ImportedStageManifest, String> {
+    parse_stage_manifest_json(&raw_json)
+}
+
+#[tauri::command]
+async fn refresh_mascot_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> Result<Participant, String> {
+    let adapter = {
+        let adp = state
+            .adapters
+            .lock()
+            .map_err(|_| "adapters lock poisoned".to_string())?;
+        match adp.get(&participant_id) {
+            Some(ParticipantAdapter::MascotMcp(m)) => m,
+            _ => return Err("対象のマスコット接続が見つかりません".to_string()),
+        }
+    };
+
+    let (resolved_prefix, detected_tools) = adapter
+        .health_check()
+        .await
+        .map_err(|e| format!("マスコット疎通確認に失敗しました: {}", e))?;
+
+    let supports_stage_profile = detected_tools
+        .iter()
+        .any(|t| t == &format!("{}_get_stage_profile", resolved_prefix));
+    let supports_render_voice = detected_tools
+        .iter()
+        .any(|t| t == &format!("{}_render_speech", resolved_prefix));
+
+    let mut new_cfg = adapter.config.clone();
+    new_cfg.tool_prefix = resolved_prefix;
+    new_cfg.supports_stage_profile = supports_stage_profile;
+    new_cfg.supports_render_voice = supports_render_voice;
+
+    let refreshed_adapter = MascotMcpAdapter::new(new_cfg.clone())?;
+    let mut cached_rev = new_cfg.avatar_revision.clone();
+    let mut profile_opt = None;
+
+    if supports_stage_profile {
+        let prof = refreshed_adapter
+            .fetch_stage_profile()
+            .await
+            .map_err(|e| format!("公開プロフィールの再取得に失敗しました: {}", e))?;
+        if !prof.avatar_sprites.is_empty() {
+            let saved = state.avatar_cache.store_sprites(
+                &participant_id,
+                prof.profile_revision.as_deref(),
+                &prof.avatar_sprites,
+            )?;
+            cached_rev = Some(saved.revision);
+        }
+        profile_opt = Some(prof);
+    }
+
+    new_cfg.avatar_revision = cached_rev.clone();
+    let final_adapter = MascotMcpAdapter::new(new_cfg)?;
+    {
+        let mut adp = state
+            .adapters
+            .lock()
+            .map_err(|_| "adapters lock poisoned".to_string())?;
+        adp.insert(
+            participant_id.clone(),
+            ParticipantAdapter::MascotMcp(final_adapter),
+        );
+        let _ = adp.save_persisted_adapters(&default_adapters_path());
+    }
+
+    let updated = {
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        reg.update_manifest(&participant_id, |m| {
+            m.supports_render_voice = supports_render_voice;
+            if supports_render_voice {
+                m.voice_engine = "mascot_render".to_string();
+            }
+            if let Some(ref rev) = cached_rev {
+                m.avatar_revision = Some(rev.clone());
+                m.has_avatar_sprites = true;
+            }
+            if let Some(ref prof) = profile_opt {
+                if let Some(ref c) = prof.accent_color {
+                    m.accent_color = stage_core::timeline::sanitize_hex_color(c, &participant_id);
+                }
+                if let Some(ref tag) = prof.role_tagline {
+                    if !tag.trim().is_empty() {
+                        m.role_tagline = tag.trim().chars().take(120).collect();
+                    }
+                }
+                for cap in &prof.capabilities {
+                    if !m.capabilities.contains(cap) {
+                        m.capabilities.push(cap.clone());
+                    }
+                }
+            }
+        })?
+    };
+
+    let _ = app.emit("stage:participant_updated", &updated);
+    let _ = app.emit(
+        "stage:mascot_adapters_updated",
+        state
+            .adapters
+            .lock()
+            .map(|a| a.list_mascot_public_info())
+            .unwrap_or_default(),
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_participant_avatars(
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> Result<Vec<AvatarSpriteDataUrl>, String> {
+    state.avatar_cache.load_sprite_data_urls(&participant_id)
+}
+
+#[tauri::command]
+async fn render_mascot_speech(
+    state: State<'_, AppState>,
+    participant_id: String,
+    text: String,
+    emotion: Option<String>,
+) -> Result<RenderedMascotSpeech, String> {
+    let adapter = {
+        let adp = state
+            .adapters
+            .lock()
+            .map_err(|_| "adapters lock poisoned".to_string())?;
+        match adp.get(&participant_id) {
+            Some(ParticipantAdapter::MascotMcp(m)) if m.config.supports_render_voice => m,
+            _ => {
+                return Err(
+                    "この参加者は render_speech に対応していないため chibi-tts へフォールバックします"
+                        .to_string(),
+                )
+            }
+        }
+    };
+
+    let rate_cfg = RatePacerConfig {
+        min_interval: Duration::from_millis(500),
+        window: Duration::from_secs(60),
+        max_per_window: 20,
+    };
+    adapter
+        .render_speech(
+            &text,
+            emotion.as_deref().unwrap_or("neutral"),
+            MAX_RENDER_DURATION_SECS,
+            &state.render_speech_limiter,
+            &state.render_pacer,
+            rate_cfg,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -816,12 +1052,17 @@ pub fn run() {
     let app = tauri::Builder::default()
         .setup(|app| {
             let store = ConversationStore::new(default_threads_dir());
+            let avatar_cache = AvatarCacheStore::new(default_avatar_cache_dir());
             let mut reg_init = ParticipantRegistry::with_m1_default_duo();
             let mut adp_init = AdapterStore::with_m1_demo_duo();
 
             // ユーザーが明示的にローカル保存したマスコット接続（persist_token=true）を復元
             for cfg in AdapterStore::load_persisted_configs(&default_adapters_path()) {
                 if let Ok(adapter) = MascotMcpAdapter::new(cfg.clone()) {
+                    let cached_manifest = avatar_cache
+                        .load_manifest(&cfg.participant_id)
+                        .ok()
+                        .flatten();
                     let manifest = ParticipantManifest {
                         avatar_label: cfg
                             .display_name
@@ -831,13 +1072,24 @@ pub fn run() {
                             .unwrap_or_else(|| "M".to_string()),
                         accent_color: cfg.accent_color.clone(),
                         voice_id: cfg.voice_id.clone(),
-                        voice_engine: "chibi-tts".to_string(),
+                        voice_engine: if cfg.supports_render_voice {
+                            "mascot_render".to_string()
+                        } else {
+                            "chibi-tts".to_string()
+                        },
                         role_tagline: format!("マスコット MCP 参加者 ({})", cfg.tool_prefix),
                         emotions: vec![
                             "neutral".to_string(),
                             "happy".to_string(),
                             "serious".to_string(),
                         ],
+                        avatar_revision: cached_manifest.as_ref().map(|m| m.revision.clone()),
+                        has_avatar_sprites: cached_manifest
+                            .as_ref()
+                            .map(|m| !m.sprites.is_empty())
+                            .unwrap_or(false),
+                        supports_render_voice: cfg.supports_render_voice,
+                        ..ParticipantManifest::default()
                     };
                     let p = reg_init.register_mascot_participant(
                         Some(&cfg.participant_id),
@@ -960,6 +1212,9 @@ pub fn run() {
                 store,
                 registry,
                 adapters,
+                avatar_cache,
+                render_speech_limiter: Arc::new(Semaphore::new(1)),
+                render_pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
                 speech_config,
                 audio,
                 relay,
@@ -975,6 +1230,10 @@ pub fn run() {
             get_mcp_token_for_copy,
             register_mascot_adapter,
             remove_mascot_adapter,
+            parse_stage_manifest_text,
+            refresh_mascot_profile,
+            get_participant_avatars,
+            render_mascot_speech,
             start_relay_conversation,
             list_threads,
             load_thread,

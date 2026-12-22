@@ -866,6 +866,9 @@ mod tests {
                 voice_id: voice.to_string(),
                 accent_color: "#15803d".to_string(),
                 persist_token: false,
+                supports_stage_profile: false,
+                supports_render_voice: false,
+                avatar_revision: None,
             };
             adp.insert(
                 pid.to_string(),
@@ -923,6 +926,9 @@ mod tests {
             voice_id: "mio".to_string(),
             accent_color: "#15803d".to_string(),
             persist_token: false,
+            supports_stage_profile: false,
+            supports_render_voice: false,
+            avatar_revision: None,
         };
         adp_arc.lock().unwrap().insert(
             "p_muse".to_string(),
@@ -1041,6 +1047,9 @@ mod tests {
             voice_id: "mio".to_string(),
             accent_color: "#7c3aed".to_string(),
             persist_token: false,
+            supports_stage_profile: false,
+            supports_render_voice: false,
+            avatar_revision: None,
         };
         adp4.insert(
             lucky_p.participant_id.clone(),

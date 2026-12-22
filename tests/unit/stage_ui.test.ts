@@ -4,9 +4,11 @@ import {
   findActiveCueIndex,
   findSeekTargetCueIndex,
   formatReplayTime,
+  mouthStateFromLevel,
+  resolveAvatarSpriteUrl,
   sampleLipSyncLevel,
 } from "../../ui/src/replay/helpers";
-import type { TimelineCue } from "../../ui/src/types/stage";
+import type { AvatarSpriteDataUrl, TimelineCue } from "../../ui/src/types/stage";
 
 describe("computeLipSyncEnvelope", () => {
   it("returns empty array for empty audio", () => {
@@ -97,5 +99,26 @@ describe("replay helpers", () => {
     expect(sampleLipSyncLevel(sampleCues[0], 0)).toBeCloseTo(0.2);
     expect(sampleLipSyncLevel(sampleCues[0], 65)).toBeCloseTo(0.8);
     expect(sampleLipSyncLevel(sampleCues[0], 130)).toBeCloseTo(1.0);
+  });
+
+  it("maps lip sync level to 3-stage mouth state and resolves avatar sprite with fallbacks", () => {
+    expect(mouthStateFromLevel(0.05)).toBe("closed");
+    expect(mouthStateFromLevel(0.25)).toBe("half");
+    expect(mouthStateFromLevel(0.7)).toBe("open");
+
+    const sprites: AvatarSpriteDataUrl[] = [
+      { emotion: "neutral", mouth: "closed", data_url: "data:image/png;base64,NC", width: 64, height: 64 },
+      { emotion: "neutral", mouth: "open", data_url: "data:image/png;base64,NO", width: 64, height: 64 },
+      { emotion: "happy", mouth: "closed", data_url: "data:image/png;base64,HC", width: 64, height: 64 },
+      { emotion: "happy", mouth: "open", data_url: "data:image/png;base64,HO", width: 64, height: 64 },
+    ];
+
+    expect(resolveAvatarSpriteUrl(sprites, "happy", 0.0)).toBe("data:image/png;base64,HC");
+    expect(resolveAvatarSpriteUrl(sprites, "happy", 0.8)).toBe("data:image/png;base64,HO");
+    // half 未定義時は open へフォールバック
+    expect(resolveAvatarSpriteUrl(sprites, "happy", 0.3)).toBe("data:image/png;base64,HO");
+    // 未知感情は neutral へフォールバック
+    expect(resolveAvatarSpriteUrl(sprites, "surprised", 0.9)).toBe("data:image/png;base64,NO");
+    expect(resolveAvatarSpriteUrl([], "neutral", 0)).toBeNull();
   });
 });

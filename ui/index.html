@@ -43,7 +43,13 @@
       <div class="mascot-notice">
         ※ 履歴汚染防止のため、既存マスコットとリレーする前にマスコット側で専用チャットへ切り替えてください（自動チャット作成は行いません）。
       </div>
+      <div class="manifest-import-row">
+        <input type="file" id="mascot-manifest-file" accept=".json,application/json" class="hidden">
+        <button type="button" class="btn-mini" id="btn-import-manifest">📋 stage_manifest.json 読込</button>
+      </div>
+      <div class="manifest-confirm hidden" id="manifest-confirm-box" role="status"></div>
       <form class="mascot-form" id="mascot-connect-form">
+        <input type="hidden" id="mascot-accent-input" value="#7c3aed">
         <label class="field-label" for="mascot-name-input">舞台での表示名（自由・例: Lucky / Muse）</label>
         <input type="text" id="mascot-name-input" placeholder="例: Lucky / Muse / Gemini" maxlength="32" required>
         <label class="field-label" for="mascot-url-input">マスコット設定画面の MCP URL</label>

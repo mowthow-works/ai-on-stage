@@ -1,9 +1,19 @@
-import type { SpeechCancelPayload, SpeechDispatchPayload } from "../types/stage";
+import { computeLipSyncEnvelope } from "./envelope";
+import type {
+  RenderedMascotSpeech,
+  SpeechCancelPayload,
+  SpeechDispatchPayload,
+} from "../types/stage";
 import type { WorkerRequest, WorkerResponse } from "./tts.worker";
 
 export interface SpeechPlayerCallbacks {
   onEngineStatus: (phase: "idle" | "loading" | "ready" | "error", detail: string) => void;
   onLipSyncLevel: (speakerId: string | null, level: number) => void;
+  onRenderMascotSpeech?: (
+    speakerId: string,
+    text: string,
+    emotion: string,
+  ) => Promise<RenderedMascotSpeech>;
   onReportProgress: (
     speechId: string,
     stage: "synth_started" | "first_audio" | "playing",
@@ -117,23 +127,67 @@ export class ChibiSpeechPlayer {
 
     try {
       await this.callbacks.onReportProgress(payload.speech_id, "synth_started");
-      const synth = await this.requestSynthesize(
-        payload.speech_id,
-        payload.text,
-        payload.voice_id,
-        shouldFail,
-      );
 
-      if (this.activeSpeechId !== payload.speech_id) {
-        return;
+      let buffer: AudioBuffer | null = null;
+      let envelope: number[] = [];
+      let durationMs = 0;
+
+      // マスコット専用音声レンダリング対応時は優先実行し、失敗・タイムアウト時は chibi-tts へ自動フォールバック
+      if (
+        payload.engine === "mascot_render" &&
+        !shouldFail &&
+        this.callbacks.onRenderMascotSpeech
+      ) {
+        try {
+          const rendered = await this.callbacks.onRenderMascotSpeech(
+            payload.speaker,
+            payload.text,
+            payload.emotion || "neutral",
+          );
+          if (this.activeSpeechId !== payload.speech_id) {
+            return;
+          }
+          const ctx = this.ensureAudioContext();
+          if (ctx.state === "suspended") {
+            await ctx.resume();
+          }
+          const rawBin = window.atob(rendered.audio_base64);
+          const bytes = new Uint8Array(rawBin.length);
+          for (let i = 0; i < rawBin.length; i += 1) {
+            bytes[i] = rawBin.charCodeAt(i);
+          }
+          buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+          durationMs = rendered.duration_ms ?? Math.round(buffer.duration * 1000);
+          envelope =
+            rendered.lip_sync_envelope && rendered.lip_sync_envelope.length > 0
+              ? rendered.lip_sync_envelope
+              : computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate, 20);
+        } catch {
+          // 失敗時は止めずに chibi-tts へフォールバック
+          buffer = null;
+        }
       }
 
       const ctx = this.ensureAudioContext();
       if (ctx.state === "suspended") {
         await ctx.resume();
       }
-      const buffer = ctx.createBuffer(1, synth.audio.length, synth.sampleRate);
-      buffer.copyToChannel(new Float32Array(synth.audio), 0);
+
+      if (!buffer) {
+        const synth = await this.requestSynthesize(
+          payload.speech_id,
+          payload.text,
+          payload.voice_id,
+          shouldFail,
+        );
+        if (this.activeSpeechId !== payload.speech_id) {
+          return;
+        }
+        buffer = ctx.createBuffer(1, synth.audio.length, synth.sampleRate);
+        buffer.copyToChannel(new Float32Array(synth.audio), 0);
+        envelope = synth.envelope;
+        durationMs = synth.durationMs;
+      }
 
       const source = ctx.createBufferSource();
       source.buffer = buffer;
@@ -169,7 +223,7 @@ export class ChibiSpeechPlayer {
           }
           const elapsedMs = Math.max(0, (ctx.currentTime - startedAt) * 1000);
           const idx = Math.floor(elapsedMs / 20);
-          const level = idx >= 0 && idx < synth.envelope.length ? synth.envelope[idx] : 0;
+          const level = idx >= 0 && idx < envelope.length ? envelope[idx] : 0;
           this.callbacks.onLipSyncLevel(payload.speaker, level);
           this.rafId = window.requestAnimationFrame(tickLipSync);
         };
@@ -185,7 +239,7 @@ export class ChibiSpeechPlayer {
         await this.callbacks.onReportResult(
           payload.speech_id,
           "completed",
-          synth.durationMs,
+          durationMs,
           null,
         );
       }

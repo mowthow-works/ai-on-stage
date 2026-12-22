@@ -86,6 +86,8 @@ pub struct SpeechDispatchPayload {
     pub speaker_name: String,
     pub engine: String,
     pub voice_id: String,
+    #[serde(default)]
+    pub emotion: String,
     pub text: String,
     pub synth_start_timeout_secs: u64,
     pub first_audio_timeout_secs: u64,
@@ -150,6 +152,7 @@ struct QueueItem {
     speaker_name: String,
     engine: String,
     voice_id: String,
+    emotion: String,
     speech_text: String,
     enqueued_at: Instant,
 }
@@ -245,6 +248,10 @@ impl SpeechOrchestrator {
         }
 
         let cleaned = strip_emotion_tags_for_speech(&req.raw_body);
+        let first_emotion = stage_core::emotion::extract_emotion_tags(&req.raw_body)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "neutral".to_string());
         if cleaned.is_empty() {
             let rec = self.store.append_speech_result(NewSpeechResultInput {
                 thread_id: req.thread_id,
@@ -273,6 +280,7 @@ impl SpeechOrchestrator {
             speaker_name: req.speaker_name,
             engine: req.engine.clone(),
             voice_id: req.voice_id.clone(),
+            emotion: first_emotion,
             speech_text: cleaned,
             enqueued_at: Instant::now(),
         };
@@ -464,6 +472,7 @@ impl SpeechOrchestrator {
                 speaker_name: item.speaker_name.clone(),
                 engine: item.engine.clone(),
                 voice_id: item.voice_id.clone(),
+                emotion: item.emotion.clone(),
                 text: item.speech_text.clone(),
                 synth_start_timeout_secs: self.timeouts.synth_start.as_secs().max(1),
                 first_audio_timeout_secs: self.timeouts.first_audio.as_secs().max(1),

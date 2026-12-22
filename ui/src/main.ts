@@ -5,10 +5,13 @@ import {
   findActiveCueIndex,
   findSeekTargetCueIndex,
   formatReplayTime,
+  resolveAvatarSpriteUrl,
   sampleLipSyncLevel,
 } from "./replay/helpers";
 import type {
+  AvatarSpriteDataUrl,
   ExportHtmlSummary,
+  ImportedStageManifest,
   InitialStateResponse,
   MascotAdapterPublicInfo,
   McpPublicStatus,
@@ -17,6 +20,7 @@ import type {
   PostApprovalRequestEvent,
   PostRecord,
   RelayRuntimeStatus,
+  RenderedMascotSpeech,
   ReplayTimeline,
   SpeechCancelPayload,
   SpeechConfig,
@@ -72,6 +76,8 @@ interface UiState {
   dismissedApprovals: Map<string, number>;
   demoRunning: boolean;
   lipSyncLevels: Record<string, number>;
+  participantEmotions: Record<string, string>;
+  avatarSprites: Map<string, { revision: string; sprites: AvatarSpriteDataUrl[] }>;
   renderedStageKey: string;
   latestAddedPostId: string | null;
   replay: ReplayUiState;
@@ -98,6 +104,8 @@ const state: UiState = {
   dismissedApprovals: new Map(),
   demoRunning: false,
   lipSyncLevels: {},
+  participantEmotions: {},
+  avatarSprites: new Map(),
   renderedStageKey: "",
   latestAddedPostId: null,
   replay: {
@@ -126,6 +134,10 @@ const els = {
   btnCopyMcpToken: document.getElementById("btn-copy-mcp-token") as HTMLButtonElement,
   mcpHint: document.getElementById("mcp-hint") as HTMLElement,
   mascotConnectForm: document.getElementById("mascot-connect-form") as HTMLFormElement,
+  mascotManifestFile: document.getElementById("mascot-manifest-file") as HTMLInputElement,
+  btnImportManifest: document.getElementById("btn-import-manifest") as HTMLButtonElement,
+  manifestConfirmBox: document.getElementById("manifest-confirm-box") as HTMLElement,
+  mascotAccentInput: document.getElementById("mascot-accent-input") as HTMLInputElement,
   mascotNameInput: document.getElementById("mascot-name-input") as HTMLInputElement,
   mascotUrlInput: document.getElementById("mascot-url-input") as HTMLInputElement,
   mascotPrefixSelect: document.getElementById("mascot-prefix-select") as HTMLSelectElement,
@@ -199,6 +211,13 @@ const speechPlayer = new ChibiSpeechPlayer({
     }
     updateMouthSvgs();
   },
+  async onRenderMascotSpeech(speakerId, text, emotion) {
+    return invoke<RenderedMascotSpeech>("render_mascot_speech", {
+      participantId: speakerId,
+      text,
+      emotion,
+    });
+  },
   async onReportProgress(speechId, stage) {
     await invoke("report_speech_progress", { speechId, stage });
   },
@@ -269,12 +288,16 @@ function renderMascotAdapterList(): void {
   for (const a of state.mascotAdapters) {
     const row = document.createElement("div");
     row.className = "mascot-adapter-item";
+    const capBadges = `${a.supports_stage_profile ? `<span class="cap-chip">🖼 立ち絵</span>` : ""}${a.supports_render_voice ? `<span class="cap-chip">🎙 専用声</span>` : ""}`;
     row.innerHTML = `
       <div>
-        <strong>${escapeHtml(a.display_name)}</strong> (${escapeHtml(a.tool_prefix)})<br>
+        <strong>${escapeHtml(a.display_name)}</strong> (${escapeHtml(a.tool_prefix)})${capBadges}<br>
         <span>${escapeHtml(a.endpoint_url)} / ${escapeHtml(a.token_masked)}</span>
       </div>
-      <button type="button" class="btn-mini" data-remove-mascot="${escapeHtml(a.participant_id)}">解除</button>
+      <div class="mascot-adapter-actions">
+        <button type="button" class="btn-mini" data-refresh-mascot="${escapeHtml(a.participant_id)}" title="公開プロフィールと立ち絵を再取得">🔄</button>
+        <button type="button" class="btn-mini" data-remove-mascot="${escapeHtml(a.participant_id)}">解除</button>
+      </div>
     `;
     els.mascotAdapterList.appendChild(row);
   }
@@ -461,10 +484,38 @@ function updateStageStatusOnly(): void {
   }
 }
 
+async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
+  if (!p.manifest.has_avatar_sprites) {
+    if (state.avatarSprites.delete(p.participant_id)) {
+      state.renderedStageKey = "";
+      renderStage();
+    }
+    return;
+  }
+  const rev = p.manifest.avatar_revision ?? "cached";
+  const existing = state.avatarSprites.get(p.participant_id);
+  if (existing && existing.revision === rev) {
+    return;
+  }
+  try {
+    const sprites = await invoke<AvatarSpriteDataUrl[]>("get_participant_avatars", {
+      participantId: p.participant_id,
+    });
+    state.avatarSprites.set(p.participant_id, { revision: rev, sprites });
+    state.renderedStageKey = "";
+    renderStage();
+  } catch {
+    // キャッシュ取得失敗時は SVG フォールバックを維持
+  }
+}
+
 function renderStage(): void {
   const effective = getEffectiveStageParticipants();
   const key = effective
-    .map((p) => `${p.participant_id}:${p.display_name}:${p.manifest.voice_id}:${p.manifest.accent_color}`)
+    .map((p) => {
+      const spriteEntry = state.avatarSprites.get(p.participant_id);
+      return `${p.participant_id}:${p.display_name}:${p.manifest.voice_id}:${p.manifest.accent_color}:${p.manifest.supports_render_voice ? "1" : "0"}:${spriteEntry?.revision ?? ""}:${spriteEntry?.sprites.length ?? 0}`;
+    })
     .join("|");
   if (key === state.renderedStageKey && els.stageGrid.childElementCount === effective.length) {
     updateStageStatusOnly();
@@ -480,9 +531,17 @@ function renderStage(): void {
     card.style.setProperty("--card-accent", p.manifest.accent_color || "#38bdf8");
     card.dataset.participantId = p.participant_id;
 
-    card.innerHTML = `
-      <div class="stage-avatar">
-        <svg viewBox="0 0 64 64" aria-hidden="true">
+    const spriteEntry = state.avatarSprites.get(p.participant_id);
+    const level = state.lipSyncLevels[p.participant_id] ?? 0;
+    const emo = state.participantEmotions[p.participant_id] ?? "neutral";
+    const spriteUrl =
+      spriteEntry && spriteEntry.sprites.length > 0
+        ? resolveAvatarSpriteUrl(spriteEntry.sprites, emo, level)
+        : null;
+
+    const avatarInnerHtml = spriteUrl
+      ? `<img class="avatar-sprite-img" data-sprite-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(spriteUrl)}" alt="${escapeHtml(p.display_name)}">`
+      : `<svg viewBox="0 0 64 64" aria-hidden="true">
           <circle cx="32" cy="32" r="28" fill="#1e293b" stroke="${escapeHtml(p.manifest.accent_color || "#38bdf8")}" stroke-width="2.5"></circle>
           <circle cx="22" cy="26" r="3.2" fill="#f8fafc"></circle>
           <circle cx="42" cy="26" r="3.2" fill="#f8fafc"></circle>
@@ -495,14 +554,22 @@ function renderStage(): void {
             ry="2"
             fill="#fb923c"
           ></ellipse>
-        </svg>
+        </svg>`;
+
+    const voiceLabel = p.manifest.supports_render_voice
+      ? `🎙 専用声（予備: ${p.manifest.voice_id || "mio"}）`
+      : `chibi-tts: ${p.manifest.voice_id || "mio"}`;
+
+    card.innerHTML = `
+      <div class="stage-avatar">
+        ${avatarInnerHtml}
       </div>
       <div class="stage-card-info">
         <div class="stage-card-name">
           <span>${escapeHtml(p.display_name)}</span>
         </div>
         <div class="stage-card-status">${escapeHtml(statusLabel)}</div>
-        <div class="stage-card-voice">chibi-tts: ${escapeHtml(p.manifest.voice_id || "mio")}</div>
+        <div class="stage-card-voice">${escapeHtml(voiceLabel)}</div>
       </div>
     `;
     els.stageGrid.appendChild(card);
@@ -539,6 +606,19 @@ function updateMouthSvgs(): void {
     const rx = 6.5 + level * 2.5;
     m.setAttribute("ry", ry.toFixed(1));
     m.setAttribute("rx", rx.toFixed(1));
+  }
+  const imgs = els.stageGrid.querySelectorAll<HTMLImageElement>(".avatar-sprite-img");
+  for (const img of imgs) {
+    const pid = img.dataset.spriteFor;
+    if (!pid) continue;
+    const entry = state.avatarSprites.get(pid);
+    if (!entry || entry.sprites.length === 0) continue;
+    const level = state.lipSyncLevels[pid] ?? 0;
+    const emo = state.participantEmotions[pid] ?? "neutral";
+    const nextUrl = resolveAvatarSpriteUrl(entry.sprites, emo, level);
+    if (nextUrl && img.src !== nextUrl) {
+      img.src = nextUrl;
+    }
   }
 }
 
@@ -809,6 +889,7 @@ function applyReplayCueVisual(cue: TimelineCue | null, scrollIntoView: boolean, 
 
   const changed = state.replay.activeCueIndex !== cue.cue_index;
   state.replay.activeCueIndex = cue.cue_index;
+  state.participantEmotions[cue.speaker] = cue.emotion_tags[0] || "neutral";
   setStageTheme(cue.background_theme);
   els.stageSubtitle.classList.remove("hidden");
   els.stageSubtitleSpeaker.style.color = cue.accent_color || "#fb923c";
@@ -1167,6 +1248,60 @@ function bindEvents(): void {
     }
   });
 
+  els.btnImportManifest.addEventListener("click", () => {
+    els.mascotManifestFile.value = "";
+    els.mascotManifestFile.click();
+  });
+
+  els.mascotManifestFile.addEventListener("change", async () => {
+    const file = els.mascotManifestFile.files?.[0];
+    if (!file) return;
+    showMascotError(null);
+    try {
+      const rawJson = await file.text();
+      const imported = await invoke<ImportedStageManifest>("parse_stage_manifest_text", {
+        rawJson,
+      });
+      els.mascotNameInput.value = imported.display_name;
+      els.mascotUrlInput.value = imported.endpoint_url;
+      els.mascotAccentInput.value = imported.accent_color || "#7c3aed";
+      if (
+        Array.from(els.mascotPrefixSelect.options).some(
+          (o) => o.value === imported.tool_prefix,
+        )
+      ) {
+        els.mascotPrefixSelect.value = imported.tool_prefix;
+      } else {
+        els.mascotPrefixSelect.value = "auto";
+      }
+      if (
+        Array.from(els.mascotVoiceSelect.options).some(
+          (o) => o.value === imported.voice_hint,
+        )
+      ) {
+        els.mascotVoiceSelect.value = imported.voice_hint;
+      }
+      els.mascotTokenInput.value = "";
+      const capsText =
+        imported.capabilities.length > 0 ? imported.capabilities.join(", ") : "基本接続";
+      const warnLine =
+        imported.ignored_sensitive_fields.length > 0
+          ? `\n⚠ 機密項目（${imported.ignored_sensitive_fields.join(", ")}）は安全のため無視しました。`
+          : "";
+      els.manifestConfirmBox.textContent =
+        `📋 マニフェスト読込済み（出所確認）：\n` +
+        `表示名: ${imported.display_name} / 接続先: ${imported.endpoint_url}\n` +
+        `対応機能: ${capsText} / 声ヒント: ${imported.voice_hint}` +
+        `${warnLine}\n` +
+        `内容を確認のうえ、認証トークンを手動入力して登録してください。`;
+      els.manifestConfirmBox.classList.remove("hidden");
+      els.mascotTokenInput.focus();
+    } catch (err) {
+      els.manifestConfirmBox.classList.add("hidden");
+      showMascotError(`stage_manifest.json 読込エラー: ${String(err)}`);
+    }
+  });
+
   els.mascotConnectForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     showMascotError(null);
@@ -1179,16 +1314,26 @@ function bindEvents(): void {
           tool_prefix: els.mascotPrefixSelect.value,
           auth_token: els.mascotTokenInput.value.trim(),
           voice_id: els.mascotVoiceSelect.value,
-          accent_color: "#7c3aed",
+          accent_color: els.mascotAccentInput.value || "#7c3aed",
           persist_token: els.mascotPersistToken.checked,
         },
       });
       els.mascotNameInput.value = "";
       els.mascotUrlInput.value = "";
+      els.mascotAccentInput.value = "#7c3aed";
       els.mascotPrefixSelect.value = "auto";
       els.mascotTokenInput.value = ""; // セキュリティのため即座にクリア
       els.mascotPersistToken.checked = false;
-      showNotice(`マスコット「${info.display_name}」（ツール: ${info.tool_prefix}）を接続し舞台へ追加しました`);
+      els.manifestConfirmBox.classList.add("hidden");
+      const extraCaps = [
+        info.supports_stage_profile ? "立ち絵対応" : "",
+        info.supports_render_voice ? "専用音声対応" : "",
+      ]
+        .filter(Boolean)
+        .join("・");
+      showNotice(
+        `マスコット「${info.display_name}」（ツール: ${info.tool_prefix}${extraCaps ? ` / ${extraCaps}` : ""}）を接続し舞台へ追加しました`,
+      );
     } catch (err) {
       showMascotError(String(err));
     } finally {
@@ -1198,11 +1343,26 @@ function bindEvents(): void {
 
   els.mascotAdapterList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const refreshPid = target.dataset.refreshMascot;
+    if (refreshPid) {
+      showMascotError(null);
+      try {
+        const updated = await invoke<Participant>("refresh_mascot_profile", {
+          participantId: refreshPid,
+        });
+        await syncAvatarCacheForParticipant(updated);
+        showNotice(`「${updated.display_name}」の公開プロフィールと立ち絵キャッシュを再取得しました`);
+      } catch (err) {
+        showMascotError(String(err));
+      }
+      return;
+    }
     const pid = target.dataset.removeMascot;
     if (!pid) return;
     try {
       await invoke("remove_mascot_adapter", { participantId: pid });
-      showNotice("マスコット接続を解除しました");
+      state.avatarSprites.delete(pid);
+      showNotice("マスコット接続と表示用キャッシュを解除しました");
     } catch (err) {
       showMascotError(String(err));
     }
@@ -1397,6 +1557,10 @@ function bindEvents(): void {
 async function subscribeTauriEvents(): Promise<void> {
   await listen<PostRecord>("stage:post_added", (ev) => {
     const post = ev.payload;
+    if (post.emotion_tags && post.emotion_tags.length > 0) {
+      state.participantEmotions[post.speaker] = post.emotion_tags[0];
+      updateMouthSvgs();
+    }
     if (state.currentThread && state.currentThread.meta.thread_id === post.thread_id) {
       if (!state.currentThread.posts.some((p) => p.post_id === post.post_id)) {
         state.currentThread.posts.push(post);
@@ -1427,12 +1591,16 @@ async function subscribeTauriEvents(): Promise<void> {
     }
     renderParticipantsSidebar();
     renderStage();
+    void syncAvatarCacheForParticipant(updated);
   });
 
   await listen<Participant[]>("stage:participants_replaced", (ev) => {
     state.participants = ev.payload;
     renderParticipantsSidebar();
     renderStage();
+    for (const p of state.participants) {
+      void syncAvatarCacheForParticipant(p);
+    }
   });
 
   await listen<MascotAdapterPublicInfo[]>("stage:mascot_adapters_updated", (ev) => {
@@ -1460,6 +1628,10 @@ async function subscribeTauriEvents(): Promise<void> {
   });
 
   await listen<SpeechDispatchPayload>("stage:speech_dispatch", (ev) => {
+    if (ev.payload.emotion) {
+      state.participantEmotions[ev.payload.speaker] = ev.payload.emotion;
+      updateMouthSvgs();
+    }
     void speechPlayer.handleDispatch(ev.payload);
   });
 
@@ -1544,6 +1716,9 @@ async function bootstrap(): Promise<void> {
   renderApprovalBanner();
   renderParticipantsSidebar();
   renderStage();
+  for (const p of state.participants) {
+    void syncAvatarCacheForParticipant(p);
+  }
   renderThreadList();
   renderTopbarStatus();
 

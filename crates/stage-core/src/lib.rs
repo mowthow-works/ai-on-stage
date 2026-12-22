@@ -55,3 +55,7 @@ pub fn default_adapters_path() -> PathBuf {
 pub fn default_exports_dir() -> PathBuf {
     default_data_root().join("exports")
 }
+
+pub fn default_avatar_cache_dir() -> PathBuf {
+    default_data_root().join("cache").join("avatars")
+}

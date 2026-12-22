@@ -1,4 +1,4 @@
-import type { TimelineCue } from "../types/stage";
+import type { AvatarSpriteDataUrl, TimelineCue } from "../types/stage";
 
 /** ミリ秒を `MM:SS` 表記に整形する。 */
 export function formatReplayTime(ms: number): string {
@@ -6,6 +6,38 @@ export function formatReplayTime(ms: number): string {
   const m = String(Math.floor(totalSec / 60)).padStart(2, "0");
   const s = String(totalSec % 60).padStart(2, "0");
   return `${m}:${s}`;
+}
+
+/** 発話レベル（0..=1）を 3 段階の口パク状態へ変換する。 */
+export function mouthStateFromLevel(level: number): "closed" | "half" | "open" {
+  if (level >= 0.5) return "open";
+  if (level >= 0.15) return "half";
+  return "closed";
+}
+
+/** 感情名と発話レベルに最も合うキャッシュ済み立ち絵 data URL をフォールバック付きで解決する。 */
+export function resolveAvatarSpriteUrl(
+  sprites: AvatarSpriteDataUrl[],
+  emotion: string,
+  level: number,
+): string | null {
+  if (!sprites || sprites.length === 0) return null;
+  const emo = (emotion || "neutral").trim().toLowerCase() || "neutral";
+  const mouth = mouthStateFromLevel(level);
+
+  const find = (e: string, m: string) =>
+    sprites.find((s) => s.emotion === e && s.mouth === m)?.data_url ?? null;
+
+  return (
+    find(emo, mouth) ??
+    (mouth === "half" ? find(emo, "open") : null) ??
+    find(emo, "closed") ??
+    find("neutral", mouth) ??
+    (mouth === "half" ? find("neutral", "open") : null) ??
+    find("neutral", "closed") ??
+    sprites[0]?.data_url ??
+    null
+  );
 }
 
 /** 指定時刻 `ms` に該当するキューインデックスを返す（ギャップ中は null）。 */

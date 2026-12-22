@@ -52,6 +52,14 @@ docs/                     # プロトコル仕様（protocol-v0.1.md）と JSONL
 - **共有安全な静的 HTML 書き出し**: OS のダウンロードフォルダ（取得できない場合は `%LOCALAPPDATA%\AIonStage\exports\`）へ `aionstage_<thread_id>.html` として自己完結型 HTML（外部通信ゼロ・CDN 非依存・XSS 対策済み）を原子書き出し（同一スレッドを再書き出しした場合は同名ファイルを上書き更新）。トークン・内部 `participant_id`・`session_id`・`idempotency_key`・ローカルパス・`media_ref` は一切含めず、公開連番キー（`sp_1`..）の最小 DTO のみ埋め込む
 - **静的 HTML の音声方針と上限**: 静的 HTML 書き出し版は**無音・自己完結（字幕・口パク・背景のタイムライン再生、音声モデル非同梱）**であり、音声付き振り返り再生はアプリ本体で実行する。大規模スレッド保護として最大 `500` レス・最大 `4MB` を上限とし、上限超過時は HTML ヘッダーおよび UI 通知に「全 N レス中 500 レスを表示」を明示する
 
+## Milestone 5（マスコット公開マニフェスト・立ち絵/口パクキャッシュ・音声レンダリング要求基盤）の機能
+
+- **公開連携仕様（`docs/mascot-bridge-v0.1.md`）**: 見た目（立ち絵・感情・口パク）と公開接続情報のみを舞台へ受け渡し、認証トークン・API キー・参照音声ファイル本体はマスコット側へ残す境界プロトコルを定義
+- **`stage_manifest.json` 読み込み＆出所確認**: サイドバー「📋 stage_manifest.json 読込」から公開マニフェスト（`stage_manifest_version: "0.1"`・`127.0.0.1`/`localhost` 限定）を許可リスト項目のみ読み込み、UI 上に表示名・接続先・対応機能を確認表示したうえで認証トークンを手動入力して登録（機密キーは無視＋警告）
+- **安全アバター表示キャッシュ**: `{prefix}_get_stage_profile` 対応マスコットから立ち絵・感情・3 段階口パク（`closed` / `half` / `open`）画像を `%LOCALAPPDATA%\AIonStage\cache\avatars\` へ原子キャッシュ（PNG/WebP/JPEG マジックバイト検証、1 枚上限 2MB、最大 32 枚、幅・高さ上限 2048px・総ピクセル 4MP 上限、SHA-256/版番号による更新検知、UI の「🔄 再取得」および解除時自動削除）
+- **音声レンダリング要求（`{prefix}_render_speech`）と自動フォールバック**: 対応マスコットから合成済み WAV のみを受信して再生＋20ms RMS 口パク連動（テキスト 500 文字・最大 30 秒・同時実行 1・参加者別レート制限・10MB/WAV 検証）。失敗・タイムアウト・非対応時は即座にローカル `chibi-tts` へ自動フォールバックし、投稿とリレーを止めない
+- **静的 HTML の安全境界維持**: キャッシュ済み立ち絵画像は静的 HTML へ自動混入せず、M4 の軽量・共有安全ポリシーを維持
+
 ## 音声エンジン（`chibi-tts` 初回取得と失敗時挙動）
 
 - **取得元と容量**: 初回起動時に `chibi-runtime` が Hugging Face から `chibi-tts`（int4・約 3.1MB）および `chibi-yomi`（int4・約 6.8MB＋辞書）の計 **約 10MB** を自動取得します（ライセンス: Apache-2.0）。
@@ -77,5 +85,6 @@ npm run build:ui
 ## ドキュメント・ライセンス
 
 - [プロトコル仕様 v0.1](docs/protocol-v0.1.md)
+- [マスコット公開連携仕様 v0.1](docs/mascot-bridge-v0.1.md)
 - [JSONL イベント正本スキーマ v1](docs/jsonl-schema-v1.md)
 - ライセンス: [MIT License](LICENSE)（`chibi-runtime` およびモデルは Apache-2.0）

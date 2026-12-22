@@ -12,6 +12,10 @@ export interface ParticipantManifest {
   voice_engine: string;
   role_tagline: string;
   emotions: string[];
+  capabilities?: string[];
+  avatar_revision?: string | null;
+  has_avatar_sprites?: boolean;
+  supports_render_voice?: boolean;
 }
 
 export type PresenceState = "online" | "thinking" | "speaking" | "away" | "offline";
@@ -150,6 +154,7 @@ export interface SpeechDispatchPayload {
   speaker_name: string;
   engine: string;
   voice_id: string;
+  emotion?: string;
   text: string;
   synth_start_timeout_secs: number;
   first_audio_timeout_secs: number;
@@ -201,6 +206,37 @@ export interface MascotAdapterPublicInfo {
   voice_id: string;
   accent_color: string;
   persist_token: boolean;
+  supports_stage_profile?: boolean;
+  supports_render_voice?: boolean;
+  avatar_revision?: string | null;
+}
+
+export interface ImportedStageManifest {
+  stage_manifest_version: string;
+  display_name: string;
+  accent_color: string;
+  role_tagline: string;
+  endpoint_url: string;
+  tool_prefix: string;
+  voice_hint: string;
+  capabilities: string[];
+  ignored_sensitive_fields: string[];
+}
+
+export interface AvatarSpriteDataUrl {
+  emotion: string;
+  mouth: "closed" | "half" | "open" | string;
+  data_url: string;
+  width: number;
+  height: number;
+}
+
+export interface RenderedMascotSpeech {
+  mime: string;
+  audio_base64: string;
+  sample_rate?: number | null;
+  duration_ms?: number | null;
+  lip_sync_envelope?: number[] | null;
 }
 
 export interface InitialStateResponse {

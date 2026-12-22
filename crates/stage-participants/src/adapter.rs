@@ -5,21 +5,31 @@
 //! - 外部接続先は SSRF 防止のため `127.0.0.1` / `localhost` のみに制限する（fail-closed）。
 //! - 送信開始後の失敗・タイムアウト・途中停止はすべて `possible_sent: true` とし自動再送を禁止する。
 
+use crate::avatar_cache::{decode_base64_bounded, AvatarSpriteInput};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::stop_reason::{classify_send_error_text, StopReason};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 pub const MCP_SEND_TIMEOUT_SECS: u64 = 25;
 pub const MCP_REPLY_POLL_WAIT_SECS: u64 = 15;
 pub const MCP_REPLY_TOTAL_TIMEOUT_SECS: u64 = 300;
+pub const MCP_STAGE_PROFILE_TIMEOUT_SECS: u64 = 15;
+pub const MCP_RENDER_SPEECH_TIMEOUT_SECS: u64 = 20;
+pub const MAX_RENDER_TEXT_CHARS: usize = 500;
+pub const MAX_RENDER_DURATION_SECS: u64 = 30;
+pub const MAX_RENDER_AUDIO_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_DEFAULT_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ASSET_HTTP_BODY_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterSendFailure {
@@ -125,6 +135,12 @@ pub struct MascotMcpAdapterConfig {
     pub accent_color: String,
     #[serde(default)]
     pub persist_token: bool,
+    #[serde(default)]
+    pub supports_stage_profile: bool,
+    #[serde(default)]
+    pub supports_render_voice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +153,42 @@ pub struct MascotAdapterPublicInfo {
     pub voice_id: String,
     pub accent_color: String,
     pub persist_token: bool,
+    #[serde(default)]
+    pub supports_stage_profile: bool,
+    #[serde(default)]
+    pub supports_render_voice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MascotStageProfilePayload {
+    #[serde(default)]
+    pub profile_revision: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub role_tagline: Option<String>,
+    #[serde(default)]
+    pub voice_hint: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub avatar_sprites: Vec<AvatarSpriteInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderedMascotSpeech {
+    pub mime: String,
+    pub audio_base64: String,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub lip_sync_envelope: Option<Vec<f32>>,
 }
 
 impl MascotMcpAdapterConfig {
@@ -161,6 +213,9 @@ impl MascotMcpAdapterConfig {
             voice_id: self.voice_id.clone(),
             accent_color: self.accent_color.clone(),
             persist_token: self.persist_token,
+            supports_stage_profile: self.supports_stage_profile,
+            supports_render_voice: self.supports_render_voice,
+            avatar_revision: self.avatar_revision.clone(),
         }
     }
 }
@@ -489,6 +544,186 @@ impl MascotMcpAdapter {
             }
         }
     }
+
+    /// 公開プロトコル `{prefix}_get_stage_profile` を呼び出し、立ち絵・口パク画像と公開プロフィールを取得する。
+    pub async fn fetch_stage_profile(&self) -> Result<MascotStageProfilePayload, String> {
+        let init_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "ai-on-stage", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let (code, headers, _) = post_mcp_jsonrpc_bounded(
+            &self.endpoint,
+            &self.config.auth_token,
+            None,
+            &init_payload,
+            Duration::from_secs(5),
+            MAX_DEFAULT_HTTP_BODY_BYTES,
+        )
+        .await?;
+        if code != 200 {
+            return Err(format!("MCP initialize failed with HTTP {}", code));
+        }
+        let sid = headers.get("mcp-session-id").cloned();
+
+        let tool_name = format!("{}_get_stage_profile", self.config.tool_prefix);
+        let call_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": {}
+            }
+        });
+        let (code2, _, rpc_val) = post_mcp_jsonrpc_bounded(
+            &self.endpoint,
+            &self.config.auth_token,
+            sid.as_deref(),
+            &call_payload,
+            Duration::from_secs(MCP_STAGE_PROFILE_TIMEOUT_SECS),
+            MAX_ASSET_HTTP_BODY_BYTES,
+        )
+        .await?;
+        if code2 != 200 {
+            return Err(format!("{} failed with HTTP {}", tool_name, code2));
+        }
+        let (text, is_err) = parse_mcp_tool_result(&rpc_val)?;
+        if is_err {
+            return Err(format!("{} error: {}", tool_name, text));
+        }
+        serde_json::from_str::<MascotStageProfilePayload>(text.trim())
+            .map_err(|e| format!("{} JSON 解析エラー: {}", tool_name, e))
+    }
+
+    /// 公開プロトコル `{prefix}_render_speech` を呼び出し、合成済み WAV 音声のみを取得する（参照音声は非移転）。
+    /// 濫用防止としてテキスト長上限・再生時間上限・同時実行数 1（直列）・参加者別レート制限・10MB サイズ上限を強制する。
+    pub async fn render_speech(
+        &self,
+        text: &str,
+        emotion: &str,
+        max_duration_secs: u64,
+        concurrency_limiter: &Semaphore,
+        rate_pacer: &Mutex<ParticipantRatePacer>,
+        rate_cfg: RatePacerConfig,
+    ) -> Result<RenderedMascotSpeech, String> {
+        let trimmed: String = text.trim().chars().take(MAX_RENDER_TEXT_CHARS).collect();
+        if trimmed.is_empty() {
+            return Err("render_speech 対象テキストが空です".to_string());
+        }
+        let clamped_dur = max_duration_secs.clamp(1, MAX_RENDER_DURATION_SECS);
+        let safe_emotion: String = emotion
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || *c == '_' || *c == '-')
+            .take(24)
+            .collect();
+        let safe_emotion = if safe_emotion.is_empty() {
+            "neutral".to_string()
+        } else {
+            safe_emotion
+        };
+
+        // 1. 参加者別レート制限チェック
+        {
+            let mut pacer = rate_pacer
+                .lock()
+                .map_err(|_| "render_pacer lock poisoned".to_string())?;
+            let now = Instant::now();
+            let wait = pacer.compute_wait(&self.config.participant_id, now, rate_cfg);
+            if !wait.is_zero() {
+                return Err(format!(
+                    "render_speech レート上限超過（{}ms 後に再試行可能）",
+                    wait.as_millis()
+                ));
+            }
+            pacer.record_send(&self.config.participant_id, now);
+        }
+
+        // 2. 同時実行数 1 の直列化セマフォ（待機上限 2 秒で超過時は即フォールバック可能にする）
+        let _permit = tokio::time::timeout(Duration::from_secs(2), concurrency_limiter.acquire())
+            .await
+            .map_err(|_| "render_speech 同時実行上限（1）でビジーのためフォールバックします".to_string())?
+            .map_err(|_| "render_speech limiter closed".to_string())?;
+
+        // 3. initialize → tools/call {prefix}_render_speech
+        let init_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "ai-on-stage", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let (code, headers, _) = post_mcp_jsonrpc_bounded(
+            &self.endpoint,
+            &self.config.auth_token,
+            None,
+            &init_payload,
+            Duration::from_secs(5),
+            MAX_DEFAULT_HTTP_BODY_BYTES,
+        )
+        .await?;
+        if code != 200 {
+            return Err(format!("MCP initialize failed with HTTP {}", code));
+        }
+        let sid = headers.get("mcp-session-id").cloned();
+
+        let tool_name = format!("{}_render_speech", self.config.tool_prefix);
+        let call_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": {
+                    "text": trimmed,
+                    "emotion": safe_emotion,
+                    "max_duration_secs": clamped_dur
+                }
+            }
+        });
+        let (code2, _, rpc_val) = post_mcp_jsonrpc_bounded(
+            &self.endpoint,
+            &self.config.auth_token,
+            sid.as_deref(),
+            &call_payload,
+            Duration::from_secs(MCP_RENDER_SPEECH_TIMEOUT_SECS),
+            MAX_ASSET_HTTP_BODY_BYTES,
+        )
+        .await?;
+        if code2 != 200 {
+            return Err(format!("{} failed with HTTP {}", tool_name, code2));
+        }
+        let (resp_text, is_err) = parse_mcp_tool_result(&rpc_val)?;
+        if is_err {
+            return Err(format!("{} error: {}", tool_name, resp_text));
+        }
+        let parsed: RenderedMascotSpeech = serde_json::from_str(resp_text.trim())
+            .map_err(|e| format!("{} JSON 解析エラー: {}", tool_name, e))?;
+
+        // 4. 音声サイズ上限（10MB）および WAV マジックバイト検証（RIFF....WAVE）
+        let decoded = decode_base64_bounded(&parsed.audio_base64, MAX_RENDER_AUDIO_BYTES)?;
+        if decoded.len() < 12 || &decoded[0..4] != b"RIFF" || &decoded[8..12] != b"WAVE" {
+            return Err("render_speech 応答が有効な WAV データではありません".to_string());
+        }
+
+        Ok(RenderedMascotSpeech {
+            mime: "audio/wav".to_string(),
+            audio_base64: parsed.audio_base64,
+            sample_rate: parsed.sample_rate,
+            duration_ms: parsed.duration_ms,
+            lip_sync_envelope: parsed.lip_sync_envelope,
+        })
+    }
 }
 
 /// ローカルデモ参加者用のリレーアダプタ（実 AI と誤認されないよう `is_demo = true` を明示する）。
@@ -743,6 +978,7 @@ fn parse_mcp_tool_result(rpc_val: &Value) -> Result<(String, bool), String> {
 
 async fn read_http_response_raw(
     stream: &mut TcpStream,
+    max_body_bytes: usize,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
@@ -804,6 +1040,12 @@ async fn read_http_response_raw(
             if chunk_len == 0 {
                 break;
             }
+            if body.len().saturating_add(chunk_len) > max_body_bytes {
+                return Err(format!(
+                    "HTTP response body exceeds max size ({} bytes)",
+                    max_body_bytes
+                ));
+            }
             let mut chunk = vec![0u8; chunk_len];
             reader
                 .read_exact(&mut chunk)
@@ -818,6 +1060,12 @@ async fn read_http_response_raw(
             .trim()
             .parse::<usize>()
             .map_err(|_| "invalid content-length".to_string())?;
+        if cl > max_body_bytes {
+            return Err(format!(
+                "HTTP response Content-Length {} exceeds max size ({} bytes)",
+                cl, max_body_bytes
+            ));
+        }
         if cl > 0 {
             body.resize(cl, 0);
             reader
@@ -826,7 +1074,14 @@ async fn read_http_response_raw(
                 .map_err(|e| format!("body read error: {}", e))?;
         }
     } else {
-        let _ = reader.read_to_end(&mut body).await;
+        let mut limited = reader.take((max_body_bytes + 1) as u64);
+        let _ = limited.read_to_end(&mut body).await;
+        if body.len() > max_body_bytes {
+            return Err(format!(
+                "HTTP response body exceeds max size ({} bytes)",
+                max_body_bytes
+            ));
+        }
     }
 
     Ok((status_code, headers, body))
@@ -838,6 +1093,25 @@ async fn post_mcp_jsonrpc(
     session_id: Option<&str>,
     payload: &Value,
     timeout: Duration,
+) -> Result<(u16, HashMap<String, String>, Value), String> {
+    post_mcp_jsonrpc_bounded(
+        endpoint,
+        token,
+        session_id,
+        payload,
+        timeout,
+        MAX_DEFAULT_HTTP_BODY_BYTES,
+    )
+    .await
+}
+
+async fn post_mcp_jsonrpc_bounded(
+    endpoint: &ParsedLocalEndpoint,
+    token: &str,
+    session_id: Option<&str>,
+    payload: &Value,
+    timeout: Duration,
+    max_body_bytes: usize,
 ) -> Result<(u16, HashMap<String, String>, Value), String> {
     let addr = format!("127.0.0.1:{}", endpoint.port);
     let body_bytes = serde_json::to_vec(payload).map_err(|e| format!("json error: {}", e))?;
@@ -870,7 +1144,7 @@ async fn post_mcp_jsonrpc(
             .flush()
             .await
             .map_err(|e| format!("flush error: {}", e))?;
-        let (code, headers, resp_body) = read_http_response_raw(&mut stream).await?;
+        let (code, headers, resp_body) = read_http_response_raw(&mut stream, max_body_bytes).await?;
         let json_val: Value = serde_json::from_slice(&resp_body).map_err(|e| {
             format!(
                 "invalid MCP JSON (status {}): {}",
@@ -919,5 +1193,165 @@ mod tests {
             detect_tool_prefix_from_tools(&["other_tool".to_string()]),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn mock_mcp_stage_profile_and_render_speech_with_abuse_guards() {
+        use crate::avatar_cache::{encode_base64, AvatarCacheStore};
+        use stage_core::rate_pacer::RatePacerConfig;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 最小有効 PNG (64x64) と 最小有効 WAV ヘッダーを作成
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 1, 2, 3, 4]);
+        let png_b64 = encode_base64(&png);
+
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        let wav_b64 = encode_base64(&wav);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let png_b64 = png_b64.clone();
+                let wav_b64 = wav_b64.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let val: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                    let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let resp_json = if method == "initialize" {
+                        json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}})
+                    } else if method == "tools/list" {
+                        json!({"jsonrpc":"2.0","id":2,"result":{"tools":[
+                            {"name":"muse_send_message"},
+                            {"name":"muse_get_reply"},
+                            {"name":"muse_get_stage_profile"},
+                            {"name":"muse_render_speech"}
+                        ]}})
+                    } else if method == "tools/call" {
+                        let name = val["params"]["name"].as_str().unwrap_or("");
+                        if name == "muse_get_stage_profile" {
+                            let inner = json!({
+                                "profile_revision": "rev_1",
+                                "display_name": "ラッキー",
+                                "accent_color": "#7c3aed",
+                                "avatar_sprites": [
+                                    {"emotion": "neutral", "mouth": "closed", "data_base64": png_b64},
+                                    {"emotion": "happy", "mouth": "open", "data_base64": png_b64}
+                                ]
+                            })
+                            .to_string();
+                            json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":inner}]}})
+                        } else if name == "muse_render_speech" {
+                            let text_arg = val["params"]["arguments"]["text"].as_str().unwrap_or("");
+                            let inner = if text_arg.contains("BAD_WAV") {
+                                json!({"mime":"audio/wav","audio_base64": encode_base64(b"NOT_A_WAV_FILE")}).to_string()
+                            } else {
+                                json!({"mime":"audio/wav","audio_base64": wav_b64, "sample_rate": 16000, "duration_ms": 800}).to_string()
+                            };
+                            json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":inner}]}})
+                        } else {
+                            json!({"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"not found"}})
+                        }
+                    } else {
+                        json!({"jsonrpc":"2.0","id":1,"result":{}})
+                    };
+                    let body_str = resp_json.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let adapter = MascotMcpAdapter::new(MascotMcpAdapterConfig {
+            participant_id: "m_mock".to_string(),
+            display_name: "ラッキー".to_string(),
+            endpoint_url: format!("http://127.0.0.1:{}/mcp", port),
+            auth_token: "test_token_12345".to_string(),
+            tool_prefix: "auto".to_string(),
+            voice_id: "mio".to_string(),
+            accent_color: "#7c3aed".to_string(),
+            persist_token: false,
+            supports_stage_profile: false,
+            supports_render_voice: false,
+            avatar_revision: None,
+        })
+        .unwrap();
+
+        let (prefix, tools) = adapter.health_check().await.unwrap();
+        assert_eq!(prefix, "muse");
+        assert!(tools.contains(&"muse_get_stage_profile".to_string()));
+        assert!(tools.contains(&"muse_render_speech".to_string()));
+
+        let mut ready_cfg = adapter.config.clone();
+        ready_cfg.tool_prefix = prefix;
+        ready_cfg.supports_stage_profile = true;
+        ready_cfg.supports_render_voice = true;
+        let ready = MascotMcpAdapter::new(ready_cfg).unwrap();
+
+        // プロフィール取得 → 安全アバターキャッシュ保存
+        let prof = ready.fetch_stage_profile().await.unwrap();
+        assert_eq!(prof.avatar_sprites.len(), 2);
+        let cache_dir =
+            std::env::temp_dir().join(format!("aionstage_mock_av_{}", uuid::Uuid::new_v4().simple()));
+        let cache = AvatarCacheStore::new(cache_dir.clone());
+        let saved = cache
+            .store_sprites("m_mock", prof.profile_revision.as_deref(), &prof.avatar_sprites)
+            .unwrap();
+        assert_eq!(saved.sprites.len(), 2);
+
+        // render_speech 成功 + WAV マジックバイト検証 + レート制限確認
+        let limiter = Semaphore::new(1);
+        let pacer = Mutex::new(ParticipantRatePacer::default());
+        let rate_cfg = RatePacerConfig {
+            min_interval: Duration::from_millis(500),
+            window: Duration::from_secs(60),
+            max_per_window: 10,
+        };
+        let speech = ready
+            .render_speech("テスト発話", "happy", 60, &limiter, &pacer, rate_cfg)
+            .await
+            .unwrap();
+        assert_eq!(speech.mime, "audio/wav");
+        assert_eq!(speech.duration_ms, Some(800));
+
+        // 連打はレート制限で fail-closed 拒否
+        assert!(ready
+            .render_speech("連打テスト", "neutral", 10, &limiter, &pacer, rate_cfg)
+            .await
+            .is_err());
+
+        // 間隔を空けて不正 WAV はマジックバイト検証で拒否
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert!(ready
+            .render_speech("BAD_WAV", "neutral", 10, &limiter, &pacer, rate_cfg)
+            .await
+            .is_err());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }
