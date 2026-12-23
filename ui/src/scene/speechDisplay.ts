@@ -64,3 +64,71 @@ export function resolveLogDrawerPlacement(width: number, height: number): LogDra
   }
   return "right";
 }
+
+export interface ImmersiveSyncInput {
+  immersiveMode: boolean;
+  immersiveAutoEntered: boolean;
+  dismissedForSession: boolean;
+  sessionStarted: boolean;
+  speechStillActive: boolean;
+  hasDraftOrFocus: boolean;
+}
+
+export interface ImmersiveSyncDecision {
+  nextImmersiveMode: boolean;
+  nextAutoEntered: boolean;
+  nextDismissedForSession: boolean;
+  changed: boolean;
+}
+
+/**
+ * 会話／振り返りセッションの状態更新に対する自動没入モードの遷移を決定する。
+ * 同一セッション中にユーザーが手動でメニューへ戻した（`dismissedForSession === true`）場合は、
+ * セッションおよび発話キューが完全に終了するまで自動没入を再発動しない。
+ */
+export function computeAutoImmersiveTransition(
+  input: ImmersiveSyncInput,
+): ImmersiveSyncDecision {
+  const {
+    immersiveMode,
+    immersiveAutoEntered,
+    dismissedForSession,
+    sessionStarted,
+    speechStillActive,
+    hasDraftOrFocus,
+  } = input;
+
+  if (sessionStarted) {
+    if (!immersiveMode && !dismissedForSession && !hasDraftOrFocus) {
+      return {
+        nextImmersiveMode: true,
+        nextAutoEntered: true,
+        nextDismissedForSession: false,
+        changed: true,
+      };
+    }
+    return {
+      nextImmersiveMode: immersiveMode,
+      nextAutoEntered: immersiveAutoEntered,
+      nextDismissedForSession: dismissedForSession,
+      changed: false,
+    };
+  }
+
+  if (!speechStillActive) {
+    const shouldAutoExit = immersiveMode && immersiveAutoEntered;
+    return {
+      nextImmersiveMode: shouldAutoExit ? false : immersiveMode,
+      nextAutoEntered: shouldAutoExit ? false : immersiveAutoEntered,
+      nextDismissedForSession: false,
+      changed: shouldAutoExit,
+    };
+  }
+
+  return {
+    nextImmersiveMode: immersiveMode,
+    nextAutoEntered: immersiveAutoEntered,
+    nextDismissedForSession: dismissedForSession,
+    changed: false,
+  };
+}

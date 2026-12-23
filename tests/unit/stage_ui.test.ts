@@ -14,6 +14,7 @@ import {
   evaluateBackdropTreatment,
 } from "../../ui/src/scene/luminance";
 import {
+  computeAutoImmersiveTransition,
   estimateBubbleDisplayLines,
   resolveEffectiveSpeechMode,
   resolveLogDrawerPlacement,
@@ -231,5 +232,55 @@ describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scen
     expect(resolveSceneAtMs(initial, events, 2500)).toEqual(mid);
     expect(resolveSceneAtMs(initial, events, 9000)).toEqual(mid);
     expect(resolveSceneAtMs(initial, events, 500)).toEqual(initial);
+  });
+
+  it("does not re-enter immersive mode during the same active relay/replay session after user opens menu", () => {
+    // セッション開始時に自動で没入へ入る
+    const enter = computeAutoImmersiveTransition({
+      immersiveMode: false,
+      immersiveAutoEntered: false,
+      dismissedForSession: false,
+      sessionStarted: true,
+      speechStillActive: false,
+      hasDraftOrFocus: false,
+    });
+    expect(enter).toEqual({
+      nextImmersiveMode: true,
+      nextAutoEntered: true,
+      nextDismissedForSession: false,
+      changed: true,
+    });
+
+    // ユーザーがメニューへ戻した（dismissedForSession=true）直後のリレー経過イベントでは没入へ戻さない
+    const stayMenu = computeAutoImmersiveTransition({
+      immersiveMode: false,
+      immersiveAutoEntered: false,
+      dismissedForSession: true,
+      sessionStarted: true,
+      speechStillActive: true,
+      hasDraftOrFocus: false,
+    });
+    expect(stayMenu).toEqual({
+      nextImmersiveMode: false,
+      nextAutoEntered: false,
+      nextDismissedForSession: true,
+      changed: false,
+    });
+
+    // セッションおよび発話キューが完全終了したら抑制フラグをリセットする
+    const resetAfterEnd = computeAutoImmersiveTransition({
+      immersiveMode: false,
+      immersiveAutoEntered: false,
+      dismissedForSession: true,
+      sessionStarted: false,
+      speechStillActive: false,
+      hasDraftOrFocus: false,
+    });
+    expect(resetAfterEnd).toEqual({
+      nextImmersiveMode: false,
+      nextAutoEntered: false,
+      nextDismissedForSession: false,
+      changed: false,
+    });
   });
 });

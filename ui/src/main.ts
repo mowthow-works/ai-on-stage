@@ -11,7 +11,11 @@ import {
   sampleLipSyncLevel,
 } from "./replay/helpers";
 import { analyzeImageElementLuminance, evaluateBackdropTreatment } from "./scene/luminance";
-import { resolveEffectiveSpeechMode, resolveLogDrawerPlacement } from "./scene/speechDisplay";
+import {
+  computeAutoImmersiveTransition,
+  resolveEffectiveSpeechMode,
+  resolveLogDrawerPlacement,
+} from "./scene/speechDisplay";
 import type {
   AvatarSpriteDataUrl,
   BackgroundItem,
@@ -121,6 +125,7 @@ interface UiState {
   editMode: boolean;
   immersiveMode: boolean;
   immersiveAutoEntered: boolean;
+  immersiveDismissedForSession: boolean;
   immersiveHintShown: boolean;
   immersiveHintTimer: number | null;
   logDrawer: LogDrawerState;
@@ -209,6 +214,7 @@ const state: UiState = {
   editMode: false,
   immersiveMode: false,
   immersiveAutoEntered: false,
+  immersiveDismissedForSession: false,
   immersiveHintShown: false,
   immersiveHintTimer: null,
   logDrawer: {
@@ -688,8 +694,21 @@ function hasActiveDraftOrFocus(): boolean {
 }
 
 function setImmersiveMode(active: boolean, auto = false): void {
+  const sessionActive =
+    state.relayStatus.running ||
+    state.demoRunning ||
+    state.replay.active ||
+    Boolean(state.speechStatus.speaking_speech_id) ||
+    state.speechStatus.queue_len > 0;
   state.immersiveMode = active;
   state.immersiveAutoEntered = active ? auto : false;
+  if (!auto) {
+    if (!active && sessionActive) {
+      state.immersiveDismissedForSession = true;
+    } else if (active) {
+      state.immersiveDismissedForSession = false;
+    }
+  }
   document.body.classList.toggle("immersive-mode", active);
   els.immersiveFab.classList.toggle("hidden", !active);
   els.btnToggleImmersive.setAttribute("aria-pressed", String(active));
@@ -716,12 +735,17 @@ function syncAutoImmersiveState(): void {
     state.relayStatus.running || state.demoRunning || state.replay.active;
   const speechStillActive =
     Boolean(state.speechStatus.speaking_speech_id) || state.speechStatus.queue_len > 0;
-  if (sessionStarted) {
-    if (!state.immersiveMode && !hasActiveDraftOrFocus()) {
-      setImmersiveMode(true, true);
-    }
-  } else if (!speechStillActive && state.immersiveMode && state.immersiveAutoEntered) {
-    setImmersiveMode(false, false);
+  const decision = computeAutoImmersiveTransition({
+    immersiveMode: state.immersiveMode,
+    immersiveAutoEntered: state.immersiveAutoEntered,
+    dismissedForSession: state.immersiveDismissedForSession,
+    sessionStarted,
+    speechStillActive,
+    hasDraftOrFocus: hasActiveDraftOrFocus(),
+  });
+  state.immersiveDismissedForSession = decision.nextDismissedForSession;
+  if (decision.changed) {
+    setImmersiveMode(decision.nextImmersiveMode, decision.nextAutoEntered);
   }
 }
 
