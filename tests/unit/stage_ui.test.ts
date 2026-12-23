@@ -6,9 +6,24 @@ import {
   formatReplayTime,
   mouthStateFromLevel,
   resolveAvatarSpriteUrl,
+  resolveSceneAtMs,
   sampleLipSyncLevel,
 } from "../../ui/src/replay/helpers";
-import type { AvatarSpriteDataUrl, TimelineCue } from "../../ui/src/types/stage";
+import {
+  computeLuminanceMetrics,
+  evaluateBackdropTreatment,
+} from "../../ui/src/scene/luminance";
+import {
+  estimateBubbleDisplayLines,
+  resolveEffectiveSpeechMode,
+  resolveLogDrawerPlacement,
+} from "../../ui/src/scene/speechDisplay";
+import type {
+  AvatarSpriteDataUrl,
+  SceneState,
+  TimelineCue,
+  TimelineSceneEvent,
+} from "../../ui/src/types/stage";
 
 describe("computeLipSyncEnvelope", () => {
   it("returns empty array for empty audio", () => {
@@ -120,5 +135,101 @@ describe("replay helpers", () => {
     // 未知感情は neutral へフォールバック
     expect(resolveAvatarSpriteUrl(sprites, "surprised", 0.9)).toBe("data:image/png;base64,NO");
     expect(resolveAvatarSpriteUrl([], "neutral", 0)).toBeNull();
+  });
+});
+
+describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scene)", () => {
+  it("triggers strong dim/blur for bright backgrounds and dark scenes with bright top10% spots, and falls back safely on null", () => {
+    const brightRgba = new Uint8ClampedArray(100 * 4);
+    for (let i = 0; i < 100; i++) {
+      brightRgba[i * 4] = 186;
+      brightRgba[i * 4 + 1] = 230;
+      brightRgba[i * 4 + 2] = 253;
+      brightRgba[i * 4 + 3] = 255;
+    }
+    const brightMetrics = computeLuminanceMetrics(brightRgba);
+    expect(brightMetrics.meanL).toBeGreaterThan(0.8);
+    const brightAuto = evaluateBackdropTreatment(brightMetrics, "auto");
+    expect(brightAuto.autoLevel).toBe("bright");
+    expect(brightAuto.overlayOpacity).toBeGreaterThanOrEqual(0.5);
+    expect(brightAuto.blurPx).toBeGreaterThanOrEqual(4);
+
+    // 全体は暗い夜景（90% が暗部）だが上位 10% が真っ白 → top10L が効いて強暗転
+    const mixedRgba = new Uint8ClampedArray(100 * 4);
+    for (let i = 0; i < 100; i++) {
+      const v = i < 90 ? 15 : 250;
+      mixedRgba[i * 4] = v;
+      mixedRgba[i * 4 + 1] = v;
+      mixedRgba[i * 4 + 2] = v;
+      mixedRgba[i * 4 + 3] = 255;
+    }
+    const mixedMetrics = computeLuminanceMetrics(mixedRgba);
+    expect(mixedMetrics.meanL).toBeLessThan(0.2);
+    expect(mixedMetrics.top10L).toBeGreaterThan(0.9);
+    const mixedAuto = evaluateBackdropTreatment(mixedMetrics, "auto");
+    expect(mixedAuto.autoLevel).toBe("bright");
+    expect(mixedAuto.overlayOpacity).toBeGreaterThanOrEqual(0.5);
+
+    // Canvas 解析失敗（null）時は落とさず安全側の軽暗転へフォールバック
+    const fallbackAuto = evaluateBackdropTreatment(null, "auto");
+    expect(fallbackAuto.autoLevel).toBe("fallback");
+    expect(fallbackAuto.overlayOpacity).toBeGreaterThan(0.25);
+
+    // 手動上書き
+    expect(evaluateBackdropTreatment(brightMetrics, "off").overlayOpacity).toBe(0);
+    expect(evaluateBackdropTreatment(brightMetrics, "light").overlayOpacity).toBeCloseTo(0.22);
+    expect(evaluateBackdropTreatment(brightMetrics, "strong").overlayOpacity).toBeCloseTo(0.62);
+  });
+
+  it("overflows long Japanese text (>3 lines) from bubble to subtitle and switches drawer placement on narrow/portrait windows", () => {
+    expect(resolveEffectiveSpeechMode("bubble", "こんにちは！いい天気だね。")).toEqual({
+      mode: "bubble",
+      overflowedToSubtitle: false,
+    });
+    const fourLines = "1行目\n2行目\n3行目\n4行目";
+    expect(estimateBubbleDisplayLines(fourLines)).toBeGreaterThan(3);
+    expect(resolveEffectiveSpeechMode("bubble", fourLines)).toEqual({
+      mode: "subtitle",
+      overflowedToSubtitle: true,
+    });
+    expect(resolveEffectiveSpeechMode("bubble", "短文", 3.6)).toEqual({
+      mode: "subtitle",
+      overflowedToSubtitle: true,
+    });
+    expect(resolveEffectiveSpeechMode("subtitle", "こんにちは")).toEqual({
+      mode: "subtitle",
+      overflowedToSubtitle: false,
+    });
+
+    expect(resolveLogDrawerPlacement(1280, 820)).toBe("right");
+    expect(resolveLogDrawerPlacement(960, 820)).toBe("bottom");
+    expect(resolveLogDrawerPlacement(1000, 1200)).toBe("bottom");
+  });
+
+  it("resolves scene state deterministically across forward play and rewind seek", () => {
+    const initial: SceneState = {
+      schema_version: 1,
+      background_kind: "preset",
+      background_id: "preset_warm_lounge",
+      dim_override: "auto",
+      speech_display_mode: "bubble",
+    };
+    const mid: SceneState = {
+      schema_version: 1,
+      background_kind: "preset",
+      background_id: "preset_daylight_sky",
+      dim_override: "strong",
+      speech_display_mode: "subtitle",
+    };
+    const events: TimelineSceneEvent[] = [
+      { seq: 2, at_ms: 0, state: initial },
+      { seq: 5, at_ms: 2500, state: mid },
+    ];
+
+    expect(resolveSceneAtMs(initial, events, 0)).toEqual(initial);
+    expect(resolveSceneAtMs(initial, events, 2499)).toEqual(initial);
+    expect(resolveSceneAtMs(initial, events, 2500)).toEqual(mid);
+    expect(resolveSceneAtMs(initial, events, 9000)).toEqual(mid);
+    expect(resolveSceneAtMs(initial, events, 500)).toEqual(initial);
   });
 });

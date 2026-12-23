@@ -126,6 +126,9 @@
         <button type="button" class="btn-secondary" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
         <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled>🎞 振り返り再生</button>
         <button type="button" class="btn-secondary" id="btn-export-html" disabled>📄 HTML書き出し</button>
+        <button type="button" class="btn-secondary" id="btn-toggle-edit" aria-pressed="false">✏️ 場面編集</button>
+        <button type="button" class="btn-secondary" id="btn-toggle-log" aria-pressed="true">📋 ログ</button>
+        <button type="button" class="btn-secondary" id="btn-toggle-immersive" aria-pressed="false" title="会話中の没入ステージ表示を切替">🎭 没入</button>
         <button type="button" class="btn-stop" id="btn-stop" disabled>■ 停止（即キャンセル）</button>
       </div>
     </header>
@@ -155,32 +158,78 @@
       </div>
     </div>
 
-    <div class="workspace">
-      <section class="board-scroll" id="board-scroll" aria-live="polite">
-        <h1 class="thread-title" id="thread-title">スレッドを選択するか、左のフォームから新しいスレッドを立ててください</h1>
-        <div class="thread-meta-line" id="thread-meta-line"></div>
-        <div class="res-list" id="res-list"></div>
-        <div class="stop-banner hidden" id="stop-banner">
-          <span id="stop-banner-text"></span>
-          <span class="stop-code" id="stop-banner-code"></span>
+    <section class="scene-edit-bar hidden" id="scene-edit-bar" aria-label="小さな場面編集モード">
+      <div class="scene-edit-group">
+        <span class="scene-edit-label">🖼 背景</span>
+        <div class="scene-bg-list" id="scene-bg-list"></div>
+        <input type="file" id="scene-bg-upload-input" accept="image/png,image/jpeg,image/webp" class="hidden">
+        <button type="button" class="btn-mini" id="btn-scene-bg-upload">＋ 画像を選択</button>
+      </div>
+      <div class="scene-edit-group">
+        <span class="scene-edit-label">🌗 暗転</span>
+        <div class="seg-group" id="scene-dim-group" role="group" aria-label="暗転とぼかしの上書き">
+          <button type="button" class="seg-btn active" data-dim-override="auto">自動</button>
+          <button type="button" class="seg-btn" data-dim-override="light">弱</button>
+          <button type="button" class="seg-btn" data-dim-override="strong">強</button>
+          <button type="button" class="seg-btn" data-dim-override="off">なし</button>
         </div>
-        <div class="notice-banner hidden" id="notice-banner"></div>
-      </section>
+        <span class="scene-edit-hint" id="scene-luminance-hint">自動判定: 待機中</span>
+      </div>
+      <div class="scene-edit-group">
+        <span class="scene-edit-label">💬 言葉表示</span>
+        <div class="seg-group" id="scene-speech-group" role="group" aria-label="言葉表示形式">
+          <button type="button" class="seg-btn" data-speech-mode="bubble">吹き出し</button>
+          <button type="button" class="seg-btn active" data-speech-mode="subtitle">下部字幕</button>
+        </div>
+      </div>
+      <div class="scene-edit-error hidden" id="scene-edit-error" role="alert"></div>
+    </section>
 
-      <aside class="stage-pane theme-stage_dark" id="stage-pane" aria-label="参加メンバーのステージ">
-        <div class="stage-header">
-          <div class="stage-title">🎤 ステージ</div>
-          <div class="stage-sub" id="stage-sub">participants 配列から動的描画・口パク連動</div>
+    <div class="workspace" id="workspace" data-drawer-placement="right" data-drawer-open="true">
+      <section class="stage-pane theme-stage_dark" id="stage-pane" aria-label="参加メンバーのステージ">
+        <img class="stage-bg-img" id="stage-bg-img" src="/backgrounds/preset_stage_dark.svg" alt="">
+        <div class="stage-bg-overlay" id="stage-bg-overlay"></div>
+        <div class="stage-bg-missing hidden" id="stage-bg-missing" role="status"></div>
+
+        <div class="immersive-fab hidden" id="immersive-fab" aria-label="没入モード操作バー">
+          <span class="immersive-esc-hint hidden" id="immersive-esc-hint">Esc でメニューへ戻れます</span>
+          <button type="button" class="btn-stop immersive-stop" id="btn-immersive-stop" disabled>■ 停止</button>
+          <button type="button" class="btn-fab" id="btn-immersive-log">📋 ログ</button>
+          <button type="button" class="btn-fab" id="btn-immersive-edit">✏️ 編集</button>
+          <button type="button" class="btn-fab" id="btn-immersive-exit">☰ メニュー</button>
         </div>
-        <div class="stage-grid" id="stage-grid"></div>
+
+        <div class="stage-arena" id="stage-arena">
+          <div class="stage-grid" id="stage-grid"></div>
+        </div>
+
         <div class="stage-subtitle hidden" id="stage-subtitle" aria-live="polite">
-          <div class="stage-subtitle-speaker" id="stage-subtitle-speaker">振り返り字幕</div>
+          <div class="stage-subtitle-head">
+            <span class="stage-subtitle-dot" id="stage-subtitle-dot"></span>
+            <span class="stage-subtitle-speaker" id="stage-subtitle-speaker">字幕</span>
+            <span class="stage-subtitle-tag hidden" id="stage-subtitle-tag">長文→字幕</span>
+          </div>
           <div class="stage-subtitle-text" id="stage-subtitle-text"></div>
         </div>
-        <div class="sync-note" id="stage-note">
-          投稿は JSONL へ追記保存され、chibi-tts（mio / yamato）で順に読み上げられます。<br>
-          ※初回のみ Hugging Face から約10MBを自動取得してキャッシュします。オフラインや音声失敗時も投稿と表示は止まりません。
+      </section>
+
+      <aside class="log-drawer" id="log-drawer" aria-label="会話ログドロワー">
+        <div class="log-drawer-head">
+          <div class="log-drawer-titles">
+            <h1 class="thread-title" id="thread-title">スレッドを選択するか、左のフォームから新しいスレッドを立ててください</h1>
+            <div class="thread-meta-line" id="thread-meta-line"></div>
+          </div>
+          <button type="button" class="btn-mini" id="btn-close-log" title="ログドロワーを閉じる">×</button>
         </div>
+        <section class="board-scroll" id="board-scroll" aria-live="polite">
+          <div class="res-list" id="res-list"></div>
+          <div class="stop-banner hidden" id="stop-banner">
+            <span id="stop-banner-text"></span>
+            <span class="stop-code" id="stop-banner-code"></span>
+          </div>
+          <div class="notice-banner hidden" id="notice-banner"></div>
+        </section>
+        <button type="button" class="btn-jump-latest hidden" id="btn-jump-latest">↓ 最新へ戻る</button>
       </aside>
     </div>
 

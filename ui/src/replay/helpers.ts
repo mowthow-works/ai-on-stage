@@ -1,4 +1,9 @@
-import type { AvatarSpriteDataUrl, TimelineCue } from "../types/stage";
+import type {
+  AvatarSpriteDataUrl,
+  SceneState,
+  TimelineCue,
+  TimelineSceneEvent,
+} from "../types/stage";
 
 /** ミリ秒を `MM:SS` 表記に整形する。 */
 export function formatReplayTime(ms: number): string {
@@ -72,4 +77,24 @@ export function sampleLipSyncLevel(cue: TimelineCue, currentMs: number): number 
   const elapsed = Math.max(0, currentMs - cue.start_ms);
   const idx = Math.min(cue.lip_sync_track.length - 1, Math.floor(elapsed / step));
   return Math.max(0, Math.min(1, (cue.lip_sync_track[idx] ?? 0) / 10));
+}
+
+/** 再生時刻 `currentMs` 時点で有効な場面状態（`at_ms <= currentMs` の最後のイベント、無ければ `initialScene`）を返す。 */
+export function resolveSceneAtMs(
+  initialScene: SceneState,
+  sceneEvents: TimelineSceneEvent[] | undefined,
+  currentMs: number,
+): SceneState {
+  if (!sceneEvents || sceneEvents.length === 0) {
+    return initialScene;
+  }
+  let resolved = initialScene;
+  for (const ev of sceneEvents) {
+    if (ev.at_ms <= currentMs) {
+      resolved = ev.state;
+    } else {
+      break;
+    }
+  }
+  return resolved;
 }

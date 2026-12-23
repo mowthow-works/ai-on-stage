@@ -144,12 +144,54 @@ pub struct ThreadSummary {
     pub created_at: String,
 }
 
+pub const SCENE_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_SCENE_BACKGROUND_KIND: &str = "preset";
+pub const DEFAULT_SCENE_BACKGROUND_ID: &str = "preset_stage_dark";
+pub const DEFAULT_SCENE_DIM_OVERRIDE: &str = "auto";
+pub const DEFAULT_SCENE_SPEECH_MODE: &str = "subtitle";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SceneChangedRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    #[serde(default = "default_scene_schema_version")]
+    pub schema_version: u32,
+    pub background_kind: String,
+    pub background_id: String,
+    #[serde(default = "default_dim_override_string")]
+    pub dim_override: String,
+    pub speech_display_mode: String,
+    #[serde(default)]
+    pub actor: String,
+    pub created_at: String,
+}
+
+fn default_scene_schema_version() -> u32 {
+    SCENE_SCHEMA_VERSION
+}
+
+fn default_dim_override_string() -> String {
+    DEFAULT_SCENE_DIM_OVERRIDE.to_string()
+}
+
+#[derive(Clone, Debug)]
+pub struct NewSceneChangeInput {
+    pub thread_id: String,
+    pub background_kind: String,
+    pub background_id: String,
+    pub dim_override: String,
+    pub speech_display_mode: String,
+    pub actor: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ThreadDetail {
     pub meta: ThreadMeta,
     pub posts: Vec<PostRecord>,
     pub presence_events: Vec<PresenceRecord>,
     pub permission_events: Vec<PermissionChangeRecord>,
+    #[serde(default)]
+    pub scene_events: Vec<SceneChangedRecord>,
     pub speech_results: Vec<SpeechResultRecord>,
     pub stopped: Option<StoppedRecord>,
     pub last_seq: u64,
@@ -580,6 +622,135 @@ impl ConversationStore {
         Ok(rec)
     }
 
+    /// 場面変更（背景画像・暗転上書き・言葉表示モード）を `scene_changed` イベントとして追記する。
+    /// `seq` のみ消費し `res_no` は消費しない。直前の場面状態と完全一致する場合は追記せず `(existing, false)` を返す。
+    pub fn append_scene_changed(
+        &self,
+        input: NewSceneChangeInput,
+    ) -> Result<(SceneChangedRecord, bool), String> {
+        let kind = match input.background_kind.trim().to_ascii_lowercase().as_str() {
+            "preset" => "preset".to_string(),
+            "user" => "user".to_string(),
+            other => {
+                return Err(format!(
+                    "不正な background_kind です（preset / user のみ許可）: '{}'",
+                    other
+                ))
+            }
+        };
+        let bg_id = input.background_id.trim().to_string();
+        if !crate::background_cache::is_safe_background_id(&bg_id) {
+            return Err("不正な background_id です（英小文字・数字・_・-、4〜48文字）".to_string());
+        }
+        let dim = match input.dim_override.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto".to_string(),
+            "light" => "light".to_string(),
+            "strong" => "strong".to_string(),
+            "off" => "off".to_string(),
+            other => {
+                return Err(format!(
+                    "不正な dim_override です（auto / light / strong / off のみ許可）: '{}'",
+                    other
+                ))
+            }
+        };
+        let speech_mode = match input.speech_display_mode.trim().to_ascii_lowercase().as_str() {
+            "bubble" => "bubble".to_string(),
+            "subtitle" => "subtitle".to_string(),
+            other => {
+                return Err(format!(
+                    "不正な speech_display_mode です（bubble / subtitle のみ許可）: '{}'",
+                    other
+                ))
+            }
+        };
+        let actor: String = input
+            .actor
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(32)
+            .collect();
+        let actor = if actor.is_empty() {
+            "human".to_string()
+        } else {
+            actor
+        };
+
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+
+        // 末尾の scene_changed と完全一致なら追記スキップ（連打による JSONL 肥大化防止）
+        let path = self.thread_file_path(&input.thread_id)?;
+        if !path.is_file() {
+            return Err("thread not found".to_string());
+        }
+        let mut last_seq: u64 = 0;
+        let mut last_scene: Option<SceneChangedRecord> = None;
+        if let Ok(file) = fs::File::open(&path) {
+            let reader = BufReader::new(file);
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else { continue };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(s) = val.get("seq").and_then(|v| v.as_u64()) {
+                    last_seq = last_seq.max(s);
+                }
+                if val.get("type").and_then(|v| v.as_str()) == Some("scene_changed") {
+                    if let Ok(sc) = serde_json::from_value::<SceneChangedRecord>(val) {
+                        last_scene = Some(sc);
+                    }
+                }
+            }
+        }
+
+        if let Some(prev) = last_scene {
+            if prev.background_kind == kind
+                && prev.background_id == bg_id
+                && prev.dim_override == dim
+                && prev.speech_display_mode == speech_mode
+            {
+                return Ok((prev, false));
+            }
+        }
+
+        let seq = last_seq + 1;
+        let created_at = Local::now().to_rfc3339();
+        let rec = SceneChangedRecord {
+            seq,
+            thread_id: input.thread_id.clone(),
+            schema_version: SCENE_SCHEMA_VERSION,
+            background_kind: kind,
+            background_id: bg_id,
+            dim_override: dim,
+            speech_display_mode: speech_mode,
+            actor,
+            created_at: created_at.clone(),
+        };
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "schema_version": rec.schema_version,
+            "type": "scene_changed",
+            "seq": rec.seq,
+            "thread_id": rec.thread_id,
+            "background_kind": rec.background_kind,
+            "background_id": rec.background_id,
+            "dim_override": rec.dim_override,
+            "speech_display_mode": rec.speech_display_mode,
+            "actor": rec.actor,
+            "created_at": created_at,
+        });
+        self.append_event_locked(&input.thread_id, &ev)?;
+        Ok((rec, true))
+    }
+
     pub fn append_relay_decision(
         &self,
         thread_id: &str,
@@ -759,6 +930,7 @@ impl ConversationStore {
         let mut posts: Vec<PostRecord> = Vec::new();
         let mut presence_events: Vec<PresenceRecord> = Vec::new();
         let mut permission_events: Vec<PermissionChangeRecord> = Vec::new();
+        let mut scene_events: Vec<SceneChangedRecord> = Vec::new();
         let mut speech_results: Vec<SpeechResultRecord> = Vec::new();
         let mut stopped: Option<StoppedRecord> = None;
         let mut last_seq: u64 = 0;
@@ -800,6 +972,11 @@ impl ConversationStore {
                 "permission_changed" => {
                     if let Ok(pc) = serde_json::from_value::<PermissionChangeRecord>(val.clone()) {
                         permission_events.push(pc);
+                    }
+                }
+                "scene_changed" => {
+                    if let Ok(sc) = serde_json::from_value::<SceneChangedRecord>(val.clone()) {
+                        scene_events.push(sc);
                     }
                 }
                 "speech_result" => {
@@ -911,6 +1088,7 @@ impl ConversationStore {
             posts,
             presence_events,
             permission_events,
+            scene_events,
             speech_results,
             stopped,
             last_seq,
@@ -1339,6 +1517,85 @@ mod tests {
                 .len(),
             1
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_scene_changed_without_consuming_res_no_and_deduplicates_repeats() {
+        let dir = std::env::temp_dir().join(format!("aionstage_scene_{}", Uuid::new_v4().simple()));
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("場面イベント検証", "stage_relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+
+        let (s1, written1) = store
+            .append_scene_changed(NewSceneChangeInput {
+                thread_id: meta.thread_id.clone(),
+                background_kind: "preset".to_string(),
+                background_id: "preset_daylight_sky".to_string(),
+                dim_override: "auto".to_string(),
+                speech_display_mode: "bubble".to_string(),
+                actor: "human".to_string(),
+            })
+            .unwrap();
+        assert!(written1);
+        assert_eq!(s1.seq, 2);
+
+        // 同一内容の連打は追記スキップされ JSONL が増えない
+        let (s1_dup, written_dup) = store
+            .append_scene_changed(NewSceneChangeInput {
+                thread_id: meta.thread_id.clone(),
+                background_kind: "preset".to_string(),
+                background_id: "preset_daylight_sky".to_string(),
+                dim_override: "auto".to_string(),
+                speech_display_mode: "bubble".to_string(),
+                actor: "human".to_string(),
+            })
+            .unwrap();
+        assert!(!written_dup);
+        assert_eq!(s1_dup.seq, s1.seq);
+
+        // パストラバーサルや不正な mode は拒否
+        assert!(store
+            .append_scene_changed(NewSceneChangeInput {
+                thread_id: meta.thread_id.clone(),
+                background_kind: "user".to_string(),
+                background_id: "../etc/passwd".to_string(),
+                dim_override: "auto".to_string(),
+                speech_display_mode: "bubble".to_string(),
+                actor: "human".to_string(),
+            })
+            .is_err());
+
+        // 投稿は res_no = 1（scene_changed が res_no を消費していないこと）
+        let p1 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "テスト".to_string(),
+                raw_text: "テスト".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: true,
+                source_kind: "local_demo".to_string(),
+            })
+            .unwrap();
+        assert_eq!(p1.res_no, 1);
+        assert_eq!(p1.seq, 3);
+
+        let loaded = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(loaded.scene_events.len(), 1);
+        assert_eq!(loaded.scene_events[0].background_id, "preset_daylight_sky");
+        assert_eq!(loaded.scene_events[0].speech_display_mode, "bubble");
 
         let _ = fs::remove_dir_all(&dir);
     }

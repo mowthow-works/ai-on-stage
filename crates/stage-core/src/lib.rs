@@ -1,3 +1,4 @@
+pub mod background_cache;
 pub mod emotion;
 pub mod export_html;
 pub mod prefix;
@@ -58,4 +59,8 @@ pub fn default_exports_dir() -> PathBuf {
 
 pub fn default_avatar_cache_dir() -> PathBuf {
     default_data_root().join("cache").join("avatars")
+}
+
+pub fn default_background_cache_dir() -> PathBuf {
+    default_data_root().join("cache").join("backgrounds")
 }

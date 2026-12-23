@@ -8,12 +8,14 @@ use stage_core::export_html::{export_thread_to_html_file, ExportHtmlSummary};
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{
-    ConversationStore, NewPostInput, PostRecord, ThreadDetail, ThreadSummary,
+    ConversationStore, NewPostInput, NewSceneChangeInput, PostRecord, ThreadDetail, ThreadSummary,
+    DEFAULT_SCENE_BACKGROUND_ID, DEFAULT_SCENE_BACKGROUND_KIND, DEFAULT_SCENE_DIM_OVERRIDE,
+    DEFAULT_SCENE_SPEECH_MODE,
 };
 use stage_core::timeline::{build_replay_timeline, ParticipantVisualMeta, ReplayTimeline};
 use stage_core::{
-    default_adapters_path, default_avatar_cache_dir, default_exports_dir, default_mcp_info_path,
-    default_threads_dir, DEFAULT_MAX_ROUNDS,
+    default_adapters_path, default_avatar_cache_dir, default_background_cache_dir,
+    default_exports_dir, default_mcp_info_path, default_threads_dir, DEFAULT_MAX_ROUNDS,
 };
 use stage_mcp::server::{
     start_mcp_http_server, McpPublicStatus, McpServerConfig, McpServerEvent, McpServerHandle,
@@ -486,6 +488,27 @@ fn get_mcp_status(state: State<'_, AppState>) -> Option<McpPublicStatus> {
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|h| h.public_status()))
+}
+
+#[derive(Serialize)]
+pub struct UiBridgeInfo {
+    pub api_base_url: String,
+    pub ui_auth_token: String,
+}
+
+#[tauri::command]
+fn get_ui_bridge_info(state: State<'_, AppState>) -> Result<UiBridgeInfo, String> {
+    let guard = state
+        .mcp_handle
+        .lock()
+        .map_err(|_| "mcp_handle lock poisoned".to_string())?;
+    let Some(ref handle) = *guard else {
+        return Err("ローカル HTTP サーバーが起動していません".to_string());
+    };
+    Ok(UiBridgeInfo {
+        api_base_url: handle.api_base_url(),
+        ui_auth_token: handle.ui_auth_token().to_string(),
+    })
 }
 
 #[tauri::command]
@@ -1007,6 +1030,14 @@ fn export_thread_html(
     export_thread_to_html_file(&state.store, &target_dir, &thread_id, &visual_meta)
 }
 
+#[derive(Deserialize)]
+pub struct InitialScenePayload {
+    pub background_kind: Option<String>,
+    pub background_id: Option<String>,
+    pub dim_override: Option<String>,
+    pub speech_display_mode: Option<String>,
+}
+
 #[tauri::command]
 fn create_thread(
     app: AppHandle,
@@ -1014,6 +1045,7 @@ fn create_thread(
     topic: String,
     mode: Option<String>,
     max_rounds: Option<u32>,
+    initial_scene: Option<InitialScenePayload>,
 ) -> Result<ThreadDetail, String> {
     let participants = state
         .registry
@@ -1052,6 +1084,32 @@ fn create_thread(
             p.presence.as_str(),
         );
     }
+
+    // 振り返り再生の冒頭再現のため、スレッド作成時の初期場面状態を 1 件記録する
+    let init_bg_kind = initial_scene
+        .as_ref()
+        .and_then(|s| s.background_kind.clone())
+        .unwrap_or_else(|| DEFAULT_SCENE_BACKGROUND_KIND.to_string());
+    let init_bg_id = initial_scene
+        .as_ref()
+        .and_then(|s| s.background_id.clone())
+        .unwrap_or_else(|| DEFAULT_SCENE_BACKGROUND_ID.to_string());
+    let init_dim = initial_scene
+        .as_ref()
+        .and_then(|s| s.dim_override.clone())
+        .unwrap_or_else(|| DEFAULT_SCENE_DIM_OVERRIDE.to_string());
+    let init_speech = initial_scene
+        .as_ref()
+        .and_then(|s| s.speech_display_mode.clone())
+        .unwrap_or_else(|| DEFAULT_SCENE_SPEECH_MODE.to_string());
+    let _ = state.store.append_scene_changed(NewSceneChangeInput {
+        thread_id: meta.thread_id.clone(),
+        background_kind: init_bg_kind,
+        background_id: init_bg_id,
+        dim_override: init_dim,
+        speech_display_mode: init_speech,
+        actor: "system".to_string(),
+    });
 
     let detail = state.store.load_thread(&meta.thread_id)?;
     let _ = app.emit("stage:thread_created", &detail.meta);
@@ -1477,6 +1535,7 @@ pub fn run() {
                 McpServerConfig {
                     preferred_port: DEFAULT_MCP_PORT,
                     info_file_path: Some(default_mcp_info_path()),
+                    background_cache_dir: Some(default_background_cache_dir()),
                     presence_ttl_secs: 30,
                     pacer_config: RatePacerConfig::production(),
                 },
@@ -1490,6 +1549,9 @@ pub fn run() {
                     }
                     McpServerEvent::PostApprovalRequested(req) => {
                         let _ = mcp_app.emit("stage:post_approval_requested", &req);
+                    }
+                    McpServerEvent::SceneChanged(rec) => {
+                        let _ = mcp_app.emit("stage:scene_changed", &rec);
                     }
                 }),
             ))
@@ -1563,6 +1625,7 @@ pub fn run() {
             get_initial_state,
             get_mcp_status,
             get_mcp_token_for_copy,
+            get_ui_bridge_info,
             register_mascot_adapter,
             remove_mascot_adapter,
             parse_stage_manifest_text,

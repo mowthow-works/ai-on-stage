@@ -1,18 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
+import { DEFAULT_SCENE_STATE, StageClient } from "./client/stageClient";
 import {
   findActiveCueIndex,
   findSeekTargetCueIndex,
   formatReplayTime,
   resolveAvatarSpriteUrl,
+  resolveSceneAtMs,
   sampleLipSyncLevel,
 } from "./replay/helpers";
+import { analyzeImageElementLuminance, evaluateBackdropTreatment } from "./scene/luminance";
+import { resolveEffectiveSpeechMode, resolveLogDrawerPlacement } from "./scene/speechDisplay";
 import type {
   AvatarSpriteDataUrl,
+  BackgroundItem,
+  DimOverride,
   ExportHtmlSummary,
   ImportedStageManifest,
   InitialStateResponse,
+  LogDrawerPlacement,
   MascotAdapterPublicInfo,
   McpPublicStatus,
   Participant,
@@ -22,15 +29,20 @@ import type {
   RelayRuntimeStatus,
   RenderedMascotSpeech,
   ReplayTimeline,
+  SceneChangedRecord,
+  SceneState,
   SpeechCancelPayload,
   SpeechConfig,
   SpeechDispatchPayload,
+  SpeechDisplayMode,
   SpeechResultRecord,
   SpeechRuntimeStatus,
+  StageCapabilitiesResponse,
   StoppedRecord,
   ThreadDetail,
   ThreadSummary,
   TimelineCue,
+  UiBridgeInfo,
 } from "./types/stage";
 
 export function escapeHtml(str: string): string {
@@ -62,6 +74,23 @@ interface ReplayUiState {
   audioProgressRafId: number | null;
 }
 
+interface ActiveSpeechDisplay {
+  postId: string | null;
+  speakerId: string | null;
+  speakerName: string;
+  accentColor: string;
+  text: string;
+  mode: SpeechDisplayMode;
+  overflowed: boolean;
+  speaking: boolean;
+}
+
+interface LogDrawerState {
+  open: boolean;
+  autoFollow: boolean;
+  placement: LogDrawerPlacement;
+}
+
 interface UiState {
   dataDir: string;
   threads: ThreadSummary[];
@@ -82,9 +111,57 @@ interface UiState {
   renderedStageKey: string;
   latestAddedPostId: string | null;
   replay: ReplayUiState;
+  stageClient: StageClient | null;
+  capabilities: StageCapabilitiesResponse | null;
+  backgrounds: BackgroundItem[];
+  liveScene: SceneState;
+  activeScene: SceneState;
+  appliedBgUrl: string;
+  sceneApplyNonce: number;
+  editMode: boolean;
+  immersiveMode: boolean;
+  immersiveAutoEntered: boolean;
+  immersiveHintShown: boolean;
+  immersiveHintTimer: number | null;
+  logDrawer: LogDrawerState;
+  wasNarrowViewport: boolean;
+  activeSpeechDisplay: ActiveSpeechDisplay | null;
+  scenePersistTimer: number | null;
+  resizeTimer: number | null;
 }
 
 const APPROVAL_DISMISS_COOLDOWN_MS = 60_000;
+
+const FALLBACK_PRESET_BACKGROUNDS: BackgroundItem[] = [
+  {
+    background_kind: "preset",
+    background_id: "preset_stage_dark",
+    label: "夜のステージ",
+    mime: "image/svg+xml",
+    preset_url: "/backgrounds/preset_stage_dark.svg",
+  },
+  {
+    background_kind: "preset",
+    background_id: "preset_warm_lounge",
+    label: "あたたかいラウンジ",
+    mime: "image/svg+xml",
+    preset_url: "/backgrounds/preset_warm_lounge.svg",
+  },
+  {
+    background_kind: "preset",
+    background_id: "preset_daylight_sky",
+    label: "青空テラス",
+    mime: "image/svg+xml",
+    preset_url: "/backgrounds/preset_daylight_sky.svg",
+  },
+  {
+    background_kind: "preset",
+    background_id: "preset_board_minimal",
+    label: "シンプル掲示板",
+    mime: "image/svg+xml",
+    preset_url: "/backgrounds/preset_board_minimal.svg",
+  },
+];
 
 const state: UiState = {
   dataDir: "",
@@ -122,6 +199,27 @@ const state: UiState = {
     audioRunId: 0,
     audioProgressRafId: null,
   },
+  stageClient: null,
+  capabilities: null,
+  backgrounds: [...FALLBACK_PRESET_BACKGROUNDS],
+  liveScene: { ...DEFAULT_SCENE_STATE },
+  activeScene: { ...DEFAULT_SCENE_STATE },
+  appliedBgUrl: "",
+  sceneApplyNonce: 0,
+  editMode: false,
+  immersiveMode: false,
+  immersiveAutoEntered: false,
+  immersiveHintShown: false,
+  immersiveHintTimer: null,
+  logDrawer: {
+    open: true,
+    autoFollow: true,
+    placement: resolveLogDrawerPlacement(window.innerWidth, window.innerHeight),
+  },
+  wasNarrowViewport: window.innerWidth <= 960,
+  activeSpeechDisplay: null,
+  scenePersistTimer: null,
+  resizeTimer: null,
 };
 
 const els = {
@@ -167,7 +265,31 @@ const els = {
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
   btnReplayToggle: document.getElementById("btn-replay-toggle") as HTMLButtonElement,
   btnExportHtml: document.getElementById("btn-export-html") as HTMLButtonElement,
+  btnToggleEdit: document.getElementById("btn-toggle-edit") as HTMLButtonElement,
+  btnToggleLog: document.getElementById("btn-toggle-log") as HTMLButtonElement,
+  btnToggleImmersive: document.getElementById("btn-toggle-immersive") as HTMLButtonElement,
   btnStop: document.getElementById("btn-stop") as HTMLButtonElement,
+  sceneEditBar: document.getElementById("scene-edit-bar") as HTMLElement,
+  sceneBgList: document.getElementById("scene-bg-list") as HTMLElement,
+  sceneBgUploadInput: document.getElementById("scene-bg-upload-input") as HTMLInputElement,
+  btnSceneBgUpload: document.getElementById("btn-scene-bg-upload") as HTMLButtonElement,
+  sceneDimGroup: document.getElementById("scene-dim-group") as HTMLElement,
+  sceneLuminanceHint: document.getElementById("scene-luminance-hint") as HTMLElement,
+  sceneSpeechGroup: document.getElementById("scene-speech-group") as HTMLElement,
+  sceneEditError: document.getElementById("scene-edit-error") as HTMLElement,
+  workspace: document.getElementById("workspace") as HTMLElement,
+  stageBgImg: document.getElementById("stage-bg-img") as HTMLImageElement,
+  stageBgOverlay: document.getElementById("stage-bg-overlay") as HTMLElement,
+  stageBgMissing: document.getElementById("stage-bg-missing") as HTMLElement,
+  immersiveFab: document.getElementById("immersive-fab") as HTMLElement,
+  immersiveEscHint: document.getElementById("immersive-esc-hint") as HTMLElement,
+  btnImmersiveStop: document.getElementById("btn-immersive-stop") as HTMLButtonElement,
+  btnImmersiveLog: document.getElementById("btn-immersive-log") as HTMLButtonElement,
+  btnImmersiveEdit: document.getElementById("btn-immersive-edit") as HTMLButtonElement,
+  btnImmersiveExit: document.getElementById("btn-immersive-exit") as HTMLButtonElement,
+  logDrawer: document.getElementById("log-drawer") as HTMLElement,
+  btnCloseLog: document.getElementById("btn-close-log") as HTMLButtonElement,
+  btnJumpLatest: document.getElementById("btn-jump-latest") as HTMLButtonElement,
   boardScroll: document.getElementById("board-scroll") as HTMLElement,
   approvalBanner: document.getElementById("approval-banner") as HTMLElement,
   approvalBannerText: document.getElementById("approval-banner-text") as HTMLElement,
@@ -189,7 +311,9 @@ const els = {
   stagePane: document.getElementById("stage-pane") as HTMLElement,
   stageGrid: document.getElementById("stage-grid") as HTMLElement,
   stageSubtitle: document.getElementById("stage-subtitle") as HTMLElement,
+  stageSubtitleDot: document.getElementById("stage-subtitle-dot") as HTMLElement,
   stageSubtitleSpeaker: document.getElementById("stage-subtitle-speaker") as HTMLElement,
+  stageSubtitleTag: document.getElementById("stage-subtitle-tag") as HTMLElement,
   stageSubtitleText: document.getElementById("stage-subtitle-text") as HTMLElement,
   postForm: document.getElementById("post-form") as HTMLFormElement,
   speakerSelect: document.getElementById("speaker-select") as HTMLSelectElement,
@@ -262,6 +386,420 @@ function showNotice(msg: string | null): void {
   } else {
     els.noticeBanner.textContent = msg;
     els.noticeBanner.classList.remove("hidden");
+  }
+}
+
+function showSceneEditError(msg: string | null): void {
+  if (!msg) {
+    els.sceneEditError.textContent = "";
+    els.sceneEditError.classList.add("hidden");
+  } else {
+    els.sceneEditError.textContent = msg;
+    els.sceneEditError.classList.remove("hidden");
+  }
+}
+
+function scenesEqual(a: SceneState, b: SceneState): boolean {
+  return (
+    a.background_kind === b.background_kind &&
+    a.background_id === b.background_id &&
+    a.dim_override === b.dim_override &&
+    a.speech_display_mode === b.speech_display_mode
+  );
+}
+
+function extractLatestThreadScene(detail: ThreadDetail | null): SceneState {
+  const evs = detail?.scene_events;
+  if (!evs || evs.length === 0) {
+    return { ...DEFAULT_SCENE_STATE };
+  }
+  const last = evs[evs.length - 1];
+  return {
+    schema_version: last.schema_version || 1,
+    background_kind: last.background_kind,
+    background_id: last.background_id,
+    dim_override: last.dim_override,
+    speech_display_mode: last.speech_display_mode,
+  };
+}
+
+function presetIconFor(bgId: string): string {
+  switch (bgId) {
+    case "preset_stage_dark":
+      return "🌌";
+    case "preset_warm_lounge":
+      return "🌅";
+    case "preset_daylight_sky":
+      return "☀️";
+    case "preset_board_minimal":
+      return "📋";
+    default:
+      return "🖼";
+  }
+}
+
+function renderSceneEditControlsState(): void {
+  const sc = state.activeScene;
+  const bgBtns = els.sceneBgList.querySelectorAll<HTMLButtonElement>(".bg-chip");
+  for (const btn of bgBtns) {
+    const match =
+      btn.dataset.bgKind === sc.background_kind && btn.dataset.bgId === sc.background_id;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-pressed", String(match));
+  }
+  const dimBtns = els.sceneDimGroup.querySelectorAll<HTMLButtonElement>("[data-dim-override]");
+  for (const btn of dimBtns) {
+    const match = btn.dataset.dimOverride === sc.dim_override;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-pressed", String(match));
+  }
+  const modeBtns = els.sceneSpeechGroup.querySelectorAll<HTMLButtonElement>("[data-speech-mode]");
+  for (const btn of modeBtns) {
+    const match = btn.dataset.speechMode === sc.speech_display_mode;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-pressed", String(match));
+  }
+}
+
+function renderSceneBgList(): void {
+  els.sceneBgList.innerHTML = "";
+  const items =
+    state.backgrounds.length > 0 ? state.backgrounds : FALLBACK_PRESET_BACKGROUNDS;
+  for (const item of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bg-chip";
+    btn.dataset.bgKind = item.background_kind;
+    btn.dataset.bgId = item.background_id;
+    const icon =
+      item.background_kind === "preset" ? presetIconFor(item.background_id) : "🖼";
+    btn.textContent = `${icon} ${item.label}`;
+    btn.title =
+      item.background_kind === "user"
+        ? `ユーザー背景 (${item.background_id}${item.width && item.height ? ` / ${item.width}x${item.height}` : ""})`
+        : item.label;
+    els.sceneBgList.appendChild(btn);
+  }
+  renderSceneEditControlsState();
+}
+
+function applyBackdropLuminance(img: HTMLImageElement, dimOverride: DimOverride): void {
+  const metrics = analyzeImageElementLuminance(img);
+  const treatment = evaluateBackdropTreatment(metrics, dimOverride);
+  els.stageBgOverlay.style.backgroundColor = `rgba(15, 23, 42, ${treatment.overlayOpacity.toFixed(2)})`;
+  els.stageBgImg.style.filter =
+    treatment.blurPx > 0 ? `blur(${treatment.blurPx}px)` : "none";
+
+  const autoLabelMap: Record<typeof treatment.autoLevel, string> = {
+    dark: "暗め",
+    medium: "中間",
+    bright: "明るい（自動暗転＋ぼかし）",
+    fallback: "既定フォールバック",
+  };
+  const overrideLabelMap: Record<DimOverride, string> = {
+    auto: "自動",
+    light: "弱",
+    strong: "強",
+    off: "なし",
+  };
+  const metricText = metrics
+    ? ` 平均${Math.round(metrics.meanL * 100)}%/上位${Math.round(metrics.top10L * 100)}%`
+    : "";
+  const manualSuffix =
+    dimOverride !== "auto" ? ` → 手動:${overrideLabelMap[dimOverride]}` : "";
+  els.sceneLuminanceHint.textContent = `判定: ${autoLabelMap[treatment.autoLevel]}${metricText}${manualSuffix}`;
+}
+
+async function applySceneVisual(scene: SceneState): Promise<void> {
+  state.activeScene = { ...scene };
+  renderSceneEditControlsState();
+
+  const nonce = ++state.sceneApplyNonce;
+  let targetUrl = "/backgrounds/preset_stage_dark.svg";
+  let missingUserBg = false;
+
+  if (scene.background_kind === "preset") {
+    const matched = state.backgrounds.find(
+      (b) => b.background_kind === "preset" && b.background_id === scene.background_id,
+    );
+    targetUrl =
+      matched?.preset_url ??
+      `/backgrounds/${encodeURIComponent(scene.background_id)}.svg`;
+  } else if (state.stageClient) {
+    const resolved = await state.stageClient.resolveUserBackgroundUrl(scene.background_id);
+    if (nonce !== state.sceneApplyNonce) return;
+    if (resolved) {
+      targetUrl = resolved;
+    } else {
+      missingUserBg = true;
+    }
+  } else {
+    missingUserBg = true;
+  }
+
+  if (missingUserBg) {
+    els.stageBgMissing.textContent =
+      "⚠ 記録されていたユーザー背景画像が見つからないため既定背景を表示しています";
+    els.stageBgMissing.classList.remove("hidden");
+  } else {
+    els.stageBgMissing.textContent = "";
+    els.stageBgMissing.classList.add("hidden");
+  }
+
+  if (
+    targetUrl === state.appliedBgUrl &&
+    els.stageBgImg.complete &&
+    els.stageBgImg.naturalWidth > 0
+  ) {
+    els.stageBgImg.classList.remove("is-fading");
+    applyBackdropLuminance(els.stageBgImg, scene.dim_override);
+    return;
+  }
+
+  state.appliedBgUrl = targetUrl;
+  els.stageBgImg.classList.add("is-fading");
+
+  const finalizeLoad = () => {
+    if (nonce !== state.sceneApplyNonce) return;
+    els.stageBgImg.classList.remove("is-fading");
+    applyBackdropLuminance(els.stageBgImg, state.activeScene.dim_override);
+  };
+
+  els.stageBgImg.onload = finalizeLoad;
+  els.stageBgImg.onerror = () => {
+    if (nonce !== state.sceneApplyNonce) return;
+    els.stageBgImg.classList.remove("is-fading");
+    if (targetUrl !== "/backgrounds/preset_stage_dark.svg") {
+      state.appliedBgUrl = "/backgrounds/preset_stage_dark.svg";
+      els.stageBgMissing.textContent =
+        "⚠ 背景画像の読み込みに失敗したため既定背景を表示しています";
+      els.stageBgMissing.classList.remove("hidden");
+      els.stageBgImg.onload = finalizeLoad;
+      els.stageBgImg.onerror = null;
+      els.stageBgImg.src = "/backgrounds/preset_stage_dark.svg";
+    } else {
+      applyBackdropLuminance(els.stageBgImg, state.activeScene.dim_override);
+    }
+  };
+  els.stageBgImg.src = targetUrl;
+
+  if (els.stageBgImg.complete && els.stageBgImg.naturalWidth > 0) {
+    finalizeLoad();
+  }
+}
+
+function updateLiveScene(patch: Partial<SceneState>): void {
+  if (state.replay.active) {
+    showSceneEditError(
+      "振り返り再生中は場面編集を保存できません（再生を終了してから編集してください）",
+    );
+    return;
+  }
+  showSceneEditError(null);
+  const prevMode = state.liveScene.speech_display_mode;
+  const next: SceneState = {
+    ...state.liveScene,
+    ...patch,
+    schema_version: 1,
+  };
+  state.liveScene = next;
+  void applySceneVisual(next);
+
+  // ユーザーが明示的に言葉表示形式を切り替えた場合のみ、表示中の発話へ即時反映
+  if (patch.speech_display_mode && patch.speech_display_mode !== prevMode && state.activeSpeechDisplay) {
+    const resolved = resolveEffectiveSpeechMode(
+      next.speech_display_mode,
+      state.activeSpeechDisplay.text,
+    );
+    state.activeSpeechDisplay = {
+      ...state.activeSpeechDisplay,
+      mode: resolved.mode,
+      overflowed: resolved.overflowedToSubtitle,
+    };
+    renderSpeechDisplay();
+  }
+
+  if (state.scenePersistTimer !== null) {
+    window.clearTimeout(state.scenePersistTimer);
+    state.scenePersistTimer = null;
+  }
+  const threadId = state.currentThread?.meta.thread_id;
+  if (!threadId || !state.stageClient) {
+    return;
+  }
+  const snapshot: SceneState = { ...next };
+  state.scenePersistTimer = window.setTimeout(() => {
+    state.scenePersistTimer = null;
+    if (!state.stageClient || state.replay.active) return;
+    void state.stageClient.setThreadScene(threadId, snapshot, "human").catch((err) => {
+      showSceneEditError(`場面の保存に失敗しました（会話は継続します）: ${String(err)}`);
+    });
+  }, 250);
+}
+
+function setEditMode(open: boolean): void {
+  state.editMode = open;
+  els.sceneEditBar.classList.toggle("hidden", !open);
+  els.btnToggleEdit.setAttribute("aria-pressed", String(open));
+  els.btnToggleEdit.textContent = open ? "✏️ 場面編集（開）" : "✏️ 場面編集";
+  els.btnImmersiveEdit.textContent = open ? "✏️ 編集閉" : "✏️ 編集";
+  if (!open) {
+    showSceneEditError(null);
+  }
+}
+
+function syncLogDrawerLayout(): void {
+  const isNarrow = window.innerWidth <= 960;
+  if (isNarrow && !state.wasNarrowViewport) {
+    els.sidebar.classList.add("collapsed");
+  }
+  state.wasNarrowViewport = isNarrow;
+  const placement = resolveLogDrawerPlacement(window.innerWidth, window.innerHeight);
+  state.logDrawer.placement = placement;
+  els.workspace.dataset.drawerPlacement = placement;
+  els.workspace.dataset.drawerOpen = String(state.logDrawer.open);
+  els.btnToggleLog.setAttribute("aria-pressed", String(state.logDrawer.open));
+  els.btnToggleLog.textContent = state.logDrawer.open ? "📋 ログ（開）" : "📋 ログ";
+  els.btnImmersiveLog.textContent = state.logDrawer.open ? "📋 ログ閉" : "📋 ログ";
+}
+
+function setLogDrawerOpen(open: boolean): void {
+  state.logDrawer.open = open;
+  syncLogDrawerLayout();
+  if (open && state.logDrawer.autoFollow) {
+    window.requestAnimationFrame(() => {
+      els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
+    });
+  }
+}
+
+function hasActiveDraftOrFocus(): boolean {
+  const active = document.activeElement;
+  if (active === els.postBodyInput || active === els.topicInput) {
+    return true;
+  }
+  if (els.postBodyInput.value.trim().length > 0) {
+    return true;
+  }
+  if (els.topicInput.value.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function setImmersiveMode(active: boolean, auto = false): void {
+  state.immersiveMode = active;
+  state.immersiveAutoEntered = active ? auto : false;
+  document.body.classList.toggle("immersive-mode", active);
+  els.immersiveFab.classList.toggle("hidden", !active);
+  els.btnToggleImmersive.setAttribute("aria-pressed", String(active));
+  els.btnImmersiveStop.disabled = els.btnStop.disabled;
+
+  if (state.immersiveHintTimer !== null) {
+    window.clearTimeout(state.immersiveHintTimer);
+    state.immersiveHintTimer = null;
+  }
+  if (active && !state.immersiveHintShown) {
+    state.immersiveHintShown = true;
+    els.immersiveEscHint.classList.remove("hidden");
+    state.immersiveHintTimer = window.setTimeout(() => {
+      els.immersiveEscHint.classList.add("hidden");
+      state.immersiveHintTimer = null;
+    }, 4500);
+  } else if (!active) {
+    els.immersiveEscHint.classList.add("hidden");
+  }
+}
+
+function syncAutoImmersiveState(): void {
+  const sessionStarted =
+    state.relayStatus.running || state.demoRunning || state.replay.active;
+  const speechStillActive =
+    Boolean(state.speechStatus.speaking_speech_id) || state.speechStatus.queue_len > 0;
+  if (sessionStarted) {
+    if (!state.immersiveMode && !hasActiveDraftOrFocus()) {
+      setImmersiveMode(true, true);
+    }
+  } else if (!speechStillActive && state.immersiveMode && state.immersiveAutoEntered) {
+    setImmersiveMode(false, false);
+  }
+}
+
+function renderSpeechDisplay(): void {
+  const allBubbles = els.stageGrid.querySelectorAll<HTMLElement>(".char-bubble");
+  for (const b of allBubbles) {
+    b.classList.add("hidden");
+  }
+
+  const display = state.activeSpeechDisplay;
+  if (!display) {
+    els.stageSubtitle.classList.add("hidden");
+    els.stageSubtitle.classList.remove("speaking");
+    return;
+  }
+
+  if (display.mode === "bubble" && display.speakerId) {
+    const bubble = els.stageGrid.querySelector<HTMLElement>(
+      `.char-bubble[data-bubble-for="${CSS.escape(display.speakerId)}"]`,
+    );
+    if (bubble) {
+      const textEl = bubble.querySelector<HTMLElement>(".char-bubble-text");
+      if (textEl) {
+        textEl.textContent = display.text;
+      }
+      bubble.classList.remove("hidden");
+      els.stageSubtitle.classList.add("hidden");
+      els.stageSubtitle.classList.remove("speaking");
+      return;
+    }
+  }
+
+  els.stageSubtitle.style.setProperty("--subtitle-accent", display.accentColor || "#fb923c");
+  els.stageSubtitle.classList.remove("hidden");
+  els.stageSubtitle.classList.toggle("speaking", display.speaking);
+  els.stageSubtitleSpeaker.style.color = display.accentColor || "#fb923c";
+  els.stageSubtitleSpeaker.textContent = display.speakerName;
+  els.stageSubtitleTag.classList.toggle("hidden", !display.overflowed);
+  els.stageSubtitleText.textContent = display.text;
+}
+
+function setLiveSpeechDisplay(
+  postId: string | null,
+  speakerId: string,
+  speakerName: string,
+  accentColor: string,
+  text: string,
+  speaking: boolean,
+): void {
+  const cleanText = text.trim();
+  if (!cleanText) return;
+  const resolved = resolveEffectiveSpeechMode(
+    state.liveScene.speech_display_mode,
+    cleanText,
+  );
+  state.activeSpeechDisplay = {
+    postId,
+    speakerId,
+    speakerName,
+    accentColor: accentColor || "#fb923c",
+    text: cleanText,
+    mode: resolved.mode,
+    overflowed: resolved.overflowedToSubtitle,
+    speaking,
+  };
+  renderSpeechDisplay();
+}
+
+async function stopStageAction(): Promise<void> {
+  if (state.replay.active) {
+    exitReplayMode();
+  }
+  try {
+    await invoke("stop_stage", {
+      threadId: state.currentThread?.meta.thread_id ?? null,
+    });
+  } catch (err) {
+    showNotice(String(err));
   }
 }
 
@@ -537,7 +1075,15 @@ async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
 }
 
 function renderStage(): void {
-  const effective = getEffectiveStageParticipants();
+  const rawEffective = getEffectiveStageParticipants();
+  // 参加者は舞台上にちょうど1回だけ表示する
+  const seenIds = new Set<string>();
+  const effective: Participant[] = [];
+  for (const p of rawEffective) {
+    if (seenIds.has(p.participant_id)) continue;
+    seenIds.add(p.participant_id);
+    effective.push(p);
+  }
   const key = effective
     .map((p) => {
       const spriteEntry = state.avatarSprites.get(p.participant_id);
@@ -546,6 +1092,7 @@ function renderStage(): void {
     .join("|");
   if (key === state.renderedStageKey && els.stageGrid.childElementCount === effective.length) {
     updateStageStatusOnly();
+    renderSpeechDisplay();
     return;
   }
   state.renderedStageKey = key;
@@ -588,11 +1135,19 @@ function renderStage(): void {
       : `chibi-tts: ${p.manifest.voice_id || "mio"}`;
 
     card.innerHTML = `
+      <div class="char-bubble hidden" data-bubble-for="${escapeHtml(p.participant_id)}">
+        <div class="char-bubble-speaker" style="color:${escapeHtml(p.manifest.accent_color || "#fb923c")}">
+          <span class="stage-card-dot"></span>
+          <span>${escapeHtml(p.display_name)}</span>
+        </div>
+        <div class="char-bubble-text"></div>
+      </div>
       <div class="stage-avatar">
         ${avatarInnerHtml}
       </div>
       <div class="stage-card-info">
         <div class="stage-card-name">
+          <span class="stage-card-dot"></span>
           <span>${escapeHtml(p.display_name)}</span>
         </div>
         <div class="stage-card-status">${escapeHtml(statusLabel)}</div>
@@ -602,6 +1157,7 @@ function renderStage(): void {
     els.stageGrid.appendChild(card);
   }
   updateMouthSvgs();
+  renderSpeechDisplay();
 }
 
 function updateSpeakingHighlightOnly(): void {
@@ -777,7 +1333,9 @@ function renderThreadDetail(): void {
     els.stopBanner.classList.add("hidden");
   }
 
-  els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
+  if (state.logDrawer.open && state.logDrawer.autoFollow) {
+    els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
+  }
 }
 
 function renderTopbarStatus(): void {
@@ -789,6 +1347,7 @@ function renderTopbarStatus(): void {
   const active = relayRunning || state.demoRunning || isSpeaking || hasQueued || replayRunning;
 
   els.btnStop.disabled = !active;
+  els.btnImmersiveStop.disabled = !active;
   els.btnStartRelay.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
   els.btnDemoDialogue.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
   els.btnReplayToggle.disabled = !hasPosts || relayRunning || state.demoRunning;
@@ -796,6 +1355,8 @@ function renderTopbarStatus(): void {
   els.btnExportHtml.disabled = !state.currentThread;
   els.queuePill.textContent = `キュー ${state.speechStatus.queue_len} / ${state.speechStatus.max_queue_len}`;
   els.relayRoundPill.textContent = `各 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds} 回`;
+
+  syncAutoImmersiveState();
 
   if (replayRunning) {
     els.stageStatePill.textContent = state.replay.playing
@@ -836,7 +1397,14 @@ async function selectThread(threadId: string): Promise<void> {
     exitReplayMode();
   }
   showNotice(null);
+  showSceneEditError(null);
   state.currentThread = await invoke<ThreadDetail>("load_thread", { threadId });
+  state.logDrawer.autoFollow = true;
+  els.btnJumpLatest.classList.add("hidden");
+  state.activeSpeechDisplay = null;
+  state.liveScene = extractLatestThreadScene(state.currentThread);
+  void applySceneVisual(state.liveScene);
+  renderSpeechDisplay();
   renderThreadList();
   renderThreadDetail();
   renderTopbarStatus();
@@ -901,10 +1469,27 @@ function updateReplayReadout(): void {
 
 function applyReplayCueVisual(cue: TimelineCue | null, scrollIntoView: boolean, driveLipSyncFromTrack: boolean): void {
   updateReplayReadout();
+  const tl = state.replay.timeline;
+  const sceneAtMs = tl
+    ? resolveSceneAtMs(
+        tl.initial_scene ?? DEFAULT_SCENE_STATE,
+        tl.scene_events,
+        state.replay.currentMs,
+      )
+    : { ...DEFAULT_SCENE_STATE };
+  const sceneModeChanged = sceneAtMs.speech_display_mode !== state.activeScene.speech_display_mode;
+  if (!scenesEqual(sceneAtMs, state.activeScene)) {
+    void applySceneVisual(sceneAtMs);
+  }
+
   if (!cue) {
     state.replay.activeCueIndex = null;
     updateReplayBoardHighlight(null, false);
     updateStageStatusOnly();
+    if (state.activeSpeechDisplay) {
+      state.activeSpeechDisplay = { ...state.activeSpeechDisplay, speaking: false };
+      renderSpeechDisplay();
+    }
     if (driveLipSyncFromTrack) {
       for (const k of Object.keys(state.lipSyncLevels)) {
         state.lipSyncLevels[k] = 0;
@@ -918,10 +1503,27 @@ function applyReplayCueVisual(cue: TimelineCue | null, scrollIntoView: boolean, 
   state.replay.activeCueIndex = cue.cue_index;
   state.participantEmotions[cue.speaker] = cue.emotion_tags[0] || "neutral";
   setStageTheme(cue.background_theme);
-  els.stageSubtitle.classList.remove("hidden");
-  els.stageSubtitleSpeaker.style.color = cue.accent_color || "#fb923c";
-  els.stageSubtitleSpeaker.textContent = `#${cue.res_no} ${cue.speaker_name}${cue.is_demo ? " [DEMO]" : ""}`;
-  els.stageSubtitleText.textContent = cue.subtitle_text || cue.body;
+
+  if (
+    changed ||
+    sceneModeChanged ||
+    !state.activeSpeechDisplay ||
+    state.activeSpeechDisplay.postId !== cue.post_id
+  ) {
+    const text = cue.subtitle_text || cue.body;
+    const resolved = resolveEffectiveSpeechMode(sceneAtMs.speech_display_mode, text);
+    state.activeSpeechDisplay = {
+      postId: cue.post_id,
+      speakerId: cue.speaker,
+      speakerName: `#${cue.res_no} ${cue.speaker_name}${cue.is_demo ? " [DEMO]" : ""}`,
+      accentColor: cue.accent_color || "#fb923c",
+      text,
+      mode: resolved.mode,
+      overflowed: resolved.overflowedToSubtitle,
+      speaking: state.replay.playing,
+    };
+    renderSpeechDisplay();
+  }
 
   if (changed) {
     updateReplayBoardHighlight(cue.post_id, scrollIntoView);
@@ -955,8 +1557,17 @@ function startSilentReplayLoop(): void {
       state.replay.currentMs = tl.total_duration_ms;
       state.replay.playing = false;
       applyReplayCueVisual(null, false, true);
-      els.stageSubtitleSpeaker.textContent = "振り返り再生完了";
-      els.stageSubtitleText.textContent = `全 ${tl.cues.length} レスの振り返り再生が完了しました。`;
+      state.activeSpeechDisplay = {
+        postId: null,
+        speakerId: null,
+        speakerName: "振り返り再生完了",
+        accentColor: "#38bdf8",
+        text: `全 ${tl.cues.length} レスの振り返り再生が完了しました。`,
+        mode: "subtitle",
+        overflowed: false,
+        speaking: false,
+      };
+      renderSpeechDisplay();
       updateReplayReadout();
       renderTopbarStatus();
       return;
@@ -1052,8 +1663,17 @@ async function runAudioReplayFromCue(startIndex: number): Promise<void> {
     state.replay.currentMs = tl.total_duration_ms;
     state.replay.playing = false;
     applyReplayCueVisual(null, false, true);
-    els.stageSubtitleSpeaker.textContent = "振り返り再生完了";
-    els.stageSubtitleText.textContent = `全 ${tl.cues.length} レスの振り返り再生が完了しました。`;
+    state.activeSpeechDisplay = {
+      postId: null,
+      speakerId: null,
+      speakerName: "振り返り再生完了",
+      accentColor: "#38bdf8",
+      text: `全 ${tl.cues.length} レスの振り返り再生が完了しました。`,
+      mode: "subtitle",
+      overflowed: false,
+      speaking: false,
+    };
+    renderSpeechDisplay();
     updateReplayReadout();
     renderTopbarStatus();
   }
@@ -1111,15 +1731,34 @@ async function enterReplayMode(): Promise<void> {
     }
 
     stopReplayLoopsOnly();
+    const preloadBgIds: string[] = [];
+    if (timeline.initial_scene?.background_kind === "user") {
+      preloadBgIds.push(timeline.initial_scene.background_id);
+    }
+    for (const ev of timeline.scene_events ?? []) {
+      if (ev.state.background_kind === "user") {
+        preloadBgIds.push(ev.state.background_id);
+      }
+    }
+    if (preloadBgIds.length > 0 && state.stageClient) {
+      await state.stageClient.preloadUserBackgrounds(preloadBgIds);
+    }
+
     state.replay.active = true;
     state.replay.playing = true;
     state.replay.audioEnabled = els.replayAudioToggle.checked;
     state.replay.timeline = timeline;
     state.replay.currentMs = 0;
     state.replay.activeCueIndex = null;
+    state.activeSpeechDisplay = null;
 
     els.replayBar.classList.remove("hidden");
-    els.stageSubtitle.classList.remove("hidden");
+    const initScene = resolveSceneAtMs(
+      timeline.initial_scene ?? DEFAULT_SCENE_STATE,
+      timeline.scene_events,
+      0,
+    );
+    await applySceneVisual(initScene);
     renderStage();
     renderThreadDetail();
     renderTopbarStatus();
@@ -1143,10 +1782,13 @@ function exitReplayMode(): void {
   state.replay.timeline = null;
   state.replay.currentMs = 0;
   state.replay.activeCueIndex = null;
+  state.activeSpeechDisplay = null;
 
   els.replayBar.classList.add("hidden");
-  els.stageSubtitle.classList.add("hidden");
+  showSceneEditError(null);
   setStageTheme("stage_dark");
+  void applySceneVisual(state.liveScene);
+  renderSpeechDisplay();
   updateReplayBoardHighlight(null, false);
   for (const k of Object.keys(state.lipSyncLevels)) {
     state.lipSyncLevels[k] = 0;
@@ -1217,9 +1859,19 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
       topic,
       mode: "stage_relay",
       maxRounds,
+      initialScene: {
+        background_kind: state.liveScene.background_kind,
+        background_id: state.liveScene.background_id,
+        dim_override: state.liveScene.dim_override,
+        speech_display_mode: state.liveScene.speech_display_mode,
+      },
     });
     els.topicInput.value = "";
     state.currentThread = detail;
+    state.logDrawer.autoFollow = true;
+    els.btnJumpLatest.classList.add("hidden");
+    state.activeSpeechDisplay = null;
+    renderSpeechDisplay();
     await refreshThreads();
     renderThreadDetail();
     renderTopbarStatus();
@@ -1584,17 +2236,141 @@ function bindEvents(): void {
     seekReplayToMs(cue.start_ms, true);
   });
 
-  els.btnStop.addEventListener("click", async () => {
+  els.btnStop.addEventListener("click", () => {
+    void stopStageAction();
+  });
+
+  els.btnImmersiveStop.addEventListener("click", () => {
+    void stopStageAction();
+  });
+
+  els.btnToggleEdit.addEventListener("click", () => {
+    setEditMode(!state.editMode);
+  });
+
+  els.btnImmersiveEdit.addEventListener("click", () => {
+    setEditMode(!state.editMode);
+  });
+
+  els.btnToggleLog.addEventListener("click", () => {
+    setLogDrawerOpen(!state.logDrawer.open);
+  });
+
+  els.btnCloseLog.addEventListener("click", () => {
+    setLogDrawerOpen(false);
+  });
+
+  els.btnImmersiveLog.addEventListener("click", () => {
+    setLogDrawerOpen(!state.logDrawer.open);
+  });
+
+  els.btnToggleImmersive.addEventListener("click", () => {
+    setImmersiveMode(!state.immersiveMode, false);
+  });
+
+  els.btnImmersiveExit.addEventListener("click", () => {
+    setImmersiveMode(false, false);
+  });
+
+  els.sceneBgList.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".bg-chip");
+    if (!btn) return;
+    const bgKind = btn.dataset.bgKind as SceneState["background_kind"] | undefined;
+    const bgId = btn.dataset.bgId;
+    if (!bgKind || !bgId) return;
+    updateLiveScene({ background_kind: bgKind, background_id: bgId });
+  });
+
+  els.btnSceneBgUpload.addEventListener("click", () => {
     if (state.replay.active) {
-      exitReplayMode();
+      showSceneEditError("振り返り再生中は背景の追加はできません");
+      return;
     }
+    els.sceneBgUploadInput.value = "";
+    els.sceneBgUploadInput.click();
+  });
+
+  els.sceneBgUploadInput.addEventListener("change", async () => {
+    const file = els.sceneBgUploadInput.files?.[0];
+    if (!file) return;
+    showSceneEditError(null);
+    if (!state.stageClient) {
+      showSceneEditError("ローカル HTTP API へ未接続のため背景をアップロードできません");
+      return;
+    }
+    els.btnSceneBgUpload.disabled = true;
     try {
-      await invoke("stop_stage", {
-        threadId: state.currentThread?.meta.thread_id ?? null,
+      const uploaded = await state.stageClient.uploadBackground(file);
+      state.backgrounds = await state.stageClient.listBackgrounds();
+      renderSceneBgList();
+      updateLiveScene({
+        background_kind: "user",
+        background_id: uploaded.background_id,
       });
     } catch (err) {
-      showNotice(String(err));
+      showSceneEditError(String(err));
+    } finally {
+      els.btnSceneBgUpload.disabled = false;
     }
+  });
+
+  els.sceneDimGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-dim-override]");
+    const override = btn?.dataset.dimOverride as DimOverride | undefined;
+    if (!override) return;
+    updateLiveScene({ dim_override: override });
+  });
+
+  els.sceneSpeechGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-speech-mode]");
+    const mode = btn?.dataset.speechMode as SpeechDisplayMode | undefined;
+    if (!mode) return;
+    updateLiveScene({ speech_display_mode: mode });
+  });
+
+  els.boardScroll.addEventListener("scroll", () => {
+    const dist =
+      els.boardScroll.scrollHeight -
+      els.boardScroll.scrollTop -
+      els.boardScroll.clientHeight;
+    if (dist > 40) {
+      if (state.logDrawer.autoFollow) {
+        state.logDrawer.autoFollow = false;
+        els.btnJumpLatest.classList.remove("hidden");
+      }
+    } else if (dist <= 20) {
+      if (!state.logDrawer.autoFollow) {
+        state.logDrawer.autoFollow = true;
+        els.btnJumpLatest.classList.add("hidden");
+      }
+    }
+  });
+
+  els.btnJumpLatest.addEventListener("click", () => {
+    state.logDrawer.autoFollow = true;
+    els.btnJumpLatest.classList.add("hidden");
+    els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.resizeTimer !== null) {
+      window.clearTimeout(state.resizeTimer);
+    }
+    state.resizeTimer = window.setTimeout(() => {
+      state.resizeTimer = null;
+      syncLogDrawerLayout();
+    }, 120);
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.immersiveMode) {
+      ev.preventDefault();
+      setImmersiveMode(false, false);
+    }
+  });
+
+  window.addEventListener("beforeunload", () => {
+    state.stageClient?.dispose();
   });
 }
 
@@ -1609,6 +2385,19 @@ async function subscribeTauriEvents(): Promise<void> {
       if (!state.currentThread.posts.some((p) => p.post_id === post.post_id)) {
         state.currentThread.posts.push(post);
         state.latestAddedPostId = post.post_id;
+      }
+      const ttsBusy =
+        Boolean(state.speechStatus.speaking_speech_id) || state.speechStatus.queue_len > 0;
+      if (!state.replay.active && !ttsBusy) {
+        const p = state.participants.find((item) => item.participant_id === post.speaker);
+        setLiveSpeechDisplay(
+          post.post_id,
+          post.speaker,
+          post.speaker_name || p?.display_name || post.speaker,
+          p?.manifest.accent_color || "#fb923c",
+          post.body,
+          false,
+        );
       }
       renderThreadDetail();
       state.latestAddedPostId = null;
@@ -1696,6 +2485,19 @@ async function subscribeTauriEvents(): Promise<void> {
       state.participantEmotions[ev.payload.speaker] = ev.payload.emotion;
       updateMouthSvgs();
     }
+    if (!state.replay.active) {
+      const p = state.participants.find(
+        (item) => item.participant_id === ev.payload.speaker,
+      );
+      setLiveSpeechDisplay(
+        ev.payload.post_id,
+        ev.payload.speaker,
+        p?.display_name ?? ev.payload.speaker,
+        p?.manifest.accent_color || "#fb923c",
+        ev.payload.text,
+        true,
+      );
+    }
     void speechPlayer.handleDispatch(ev.payload);
   });
 
@@ -1705,9 +2507,47 @@ async function subscribeTauriEvents(): Promise<void> {
 
   await listen<SpeechRuntimeStatus>("stage:speech_status", (ev) => {
     state.speechStatus = ev.payload;
+    if (!state.replay.active && state.activeSpeechDisplay) {
+      const stillSpeaking = Boolean(
+        state.speechStatus.speaking_speech_id &&
+          state.speechStatus.speaking_post_id === state.activeSpeechDisplay.postId,
+      );
+      if (state.activeSpeechDisplay.speaking !== stillSpeaking) {
+        state.activeSpeechDisplay = {
+          ...state.activeSpeechDisplay,
+          speaking: stillSpeaking,
+        };
+        renderSpeechDisplay();
+      }
+    }
     renderTopbarStatus();
     updateSpeakingHighlightOnly();
     updateStageStatusOnly();
+  });
+
+  await listen<SceneChangedRecord>("stage:scene_changed", (ev) => {
+    const rec = ev.payload;
+    if (state.currentThread && state.currentThread.meta.thread_id === rec.thread_id) {
+      if (!state.currentThread.scene_events) {
+        state.currentThread.scene_events = [];
+      }
+      if (!state.currentThread.scene_events.some((s) => s.seq === rec.seq)) {
+        state.currentThread.scene_events.push(rec);
+      }
+      if (!state.replay.active) {
+        const nextScene: SceneState = {
+          schema_version: rec.schema_version || 1,
+          background_kind: rec.background_kind,
+          background_id: rec.background_id,
+          dim_override: rec.dim_override,
+          speech_display_mode: rec.speech_display_mode,
+        };
+        if (!scenesEqual(nextScene, state.liveScene)) {
+          state.liveScene = nextScene;
+          void applySceneVisual(nextScene);
+        }
+      }
+    }
   });
 
   await listen<SpeechResultRecord>("stage:speech_result", (ev) => {
@@ -1782,6 +2622,28 @@ async function bootstrap(): Promise<void> {
   state.demoRunning = init.demo_running;
 
   els.dataDirNote.textContent = `JSONL正本保存先: ${state.dataDir}`;
+  if (window.innerWidth <= 960) {
+    els.sidebar.classList.add("collapsed");
+  }
+  syncLogDrawerLayout();
+  renderSceneBgList();
+
+  try {
+    const bridge = await invoke<UiBridgeInfo>("get_ui_bridge_info");
+    state.stageClient = new StageClient(bridge);
+    const [caps, bgs] = await Promise.all([
+      state.stageClient.getCapabilities(),
+      state.stageClient.listBackgrounds(),
+    ]);
+    state.capabilities = caps;
+    if (bgs.length > 0) {
+      state.backgrounds = bgs;
+      renderSceneBgList();
+    }
+  } catch (err) {
+    showSceneEditError(`ローカル UI API 初期化をフォールバックしました: ${String(err)}`);
+  }
+
   renderMcpCard();
   renderMascotAdapterList();
   renderApprovalBanner();
@@ -1795,6 +2657,8 @@ async function bootstrap(): Promise<void> {
 
   if (state.threads.length > 0) {
     await selectThread(state.threads[0].thread_id);
+  } else {
+    void applySceneVisual(state.liveScene);
   }
 
   speechPlayer.warmup();

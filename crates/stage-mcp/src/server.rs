@@ -8,8 +8,11 @@ use crate::{
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use stage_core::background_cache::BackgroundCacheStore;
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
-use stage_core::store::{ConversationStore, NewPostInput, PostRecord};
+use stage_core::store::{
+    ConversationStore, NewPostInput, NewSceneChangeInput, PostRecord, SceneChangedRecord,
+};
 use stage_participants::{
     check_protocol_version, Participant, ParticipantRegistry, PresenceState,
     DEFAULT_PRESENCE_TTL_SECS, STAGE_PROTOCOL_VERSION,
@@ -26,6 +29,7 @@ use uuid::Uuid;
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_UI_UPLOAD_BODY_BYTES: usize = 8 * 1024 * 1024; // 5MB 画像の Base64 + JSON ラッパ上限
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerInfo {
@@ -65,6 +69,8 @@ pub enum McpServerEvent {
     },
     /// 未承認投稿時の承認バナー用イベント（投稿本文は一切含めない）
     PostApprovalRequested(PostApprovalRequestEvent),
+    /// 場面変更（背景・暗転・言葉表示モード）が JSONL へ記録されたイベント
+    SceneChanged(SceneChangedRecord),
 }
 
 pub type McpEventSink = Arc<dyn Fn(McpServerEvent) + Send + Sync>;
@@ -73,6 +79,7 @@ pub type McpEventSink = Arc<dyn Fn(McpServerEvent) + Send + Sync>;
 pub struct McpServerConfig {
     pub preferred_port: u16,
     pub info_file_path: Option<PathBuf>,
+    pub background_cache_dir: Option<PathBuf>,
     pub presence_ttl_secs: i64,
     pub pacer_config: RatePacerConfig,
 }
@@ -82,6 +89,7 @@ impl Default for McpServerConfig {
         Self {
             preferred_port: DEFAULT_MCP_PORT,
             info_file_path: None,
+            background_cache_dir: None,
             presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
             pacer_config: RatePacerConfig::production(),
         }
@@ -90,6 +98,8 @@ impl Default for McpServerConfig {
 
 pub struct McpServerHandle {
     pub info: McpServerInfo,
+    /// UI 専用 HTTP API（`/api/v1/*`）の独立 Bearer トークン（`mcp_server.json` には絶対に出力しない）。
+    ui_auth_token: String,
     info_file_path: Option<PathBuf>,
     shutdown_flag: Arc<AtomicBool>,
     accept_task: tokio::task::JoinHandle<()>,
@@ -124,6 +134,14 @@ impl McpServerHandle {
         &self.info.auth_token
     }
 
+    pub fn ui_auth_token(&self) -> &str {
+        &self.ui_auth_token
+    }
+
+    pub fn api_base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.info.port)
+    }
+
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
         self.accept_task.abort();
@@ -144,7 +162,9 @@ impl Drop for McpServerHandle {
 struct ServerContext {
     port: u16,
     auth_token: String,
+    ui_auth_token: String,
     store: ConversationStore,
+    background_cache: BackgroundCacheStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
@@ -218,6 +238,12 @@ pub async fn start_mcp_http_server(
         .port();
 
     let auth_token = generate_random_hex_token();
+    let ui_auth_token = generate_random_hex_token();
+    let background_cache = BackgroundCacheStore::new(
+        config
+            .background_cache_dir
+            .unwrap_or_else(stage_core::default_background_cache_dir),
+    );
     let info = McpServerInfo {
         pid: std::process::id(),
         port,
@@ -235,7 +261,9 @@ pub async fn start_mcp_http_server(
     let ctx = ServerContext {
         port,
         auth_token,
+        ui_auth_token: ui_auth_token.clone(),
         store: store.clone(),
+        background_cache,
         registry: Arc::clone(&registry),
         pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
         pacer_config: config.pacer_config,
@@ -304,6 +332,7 @@ pub async fn start_mcp_http_server(
 
     Ok(McpServerHandle {
         info,
+        ui_auth_token,
         info_file_path: config.info_file_path,
         shutdown_flag,
         accept_task,
@@ -347,6 +376,57 @@ pub fn validate_http_security(
     }
 
     Ok(())
+}
+
+/// UI 専用 `/api/v1/*` 向けの厳格なセキュリティ検証。
+/// - `Host` は `127.0.0.1:<port>` / `localhost:<port>` のみ許可（DNS リバインディング防止）
+/// - `Origin` は Tauri WebView 既知 Origin のみ許可（ワイルドカード `*` 禁止）
+/// - 認証トークンは MCP 参加者トークンとは独立した `ui_auth_token` のみ受理（Bearer ヘッダ限定、URL クエリ禁止）
+pub fn validate_ui_http_security(
+    headers: &HashMap<String, String>,
+    expected_port: u16,
+    expected_ui_token: &str,
+    require_auth: bool,
+) -> Result<Option<String>, (u16, &'static str)> {
+    let host = headers
+        .get("host")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed_ip = format!("127.0.0.1:{}", expected_port);
+    let allowed_local = format!("localhost:{}", expected_port);
+    if host != allowed_ip && host != allowed_local {
+        return Err((403, "Forbidden Host"));
+    }
+
+    let allowed_origin = if let Some(origin) = headers.get("origin") {
+        let raw_orig = origin.trim();
+        let orig_lower = raw_orig.to_ascii_lowercase();
+        let ok = orig_lower == "http://127.0.0.1:1420"
+            || orig_lower == "http://localhost:1420"
+            || orig_lower == "http://tauri.localhost"
+            || orig_lower == "https://tauri.localhost"
+            || orig_lower == "tauri://localhost"
+            || orig_lower == format!("http://127.0.0.1:{}", expected_port)
+            || orig_lower == format!("http://localhost:{}", expected_port);
+        if !ok {
+            return Err((403, "Forbidden Origin"));
+        }
+        Some(raw_orig.to_string())
+    } else {
+        None
+    };
+
+    if require_auth {
+        let auth = headers.get("authorization").map(|s| s.trim()).unwrap_or("");
+        let Some(provided) = auth.strip_prefix("Bearer ").map(|s| s.trim()) else {
+            return Err((401, "Unauthorized"));
+        };
+        if provided.is_empty() || !constant_time_eq(provided, expected_ui_token) {
+            return Err((401, "Unauthorized"));
+        }
+    }
+
+    Ok(allowed_origin)
 }
 
 async fn read_http_request(
@@ -394,18 +474,25 @@ async fn read_http_request(
         }
     }
 
+    let path_only = target.split('?').next().unwrap_or("/");
+    let max_body = if method == "POST" && path_only == "/api/v1/backgrounds" {
+        MAX_UI_UPLOAD_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+
     let mut body = Vec::new();
     if let Some(cl_str) = headers.get("content-length") {
         let cl = cl_str
             .trim()
             .parse::<usize>()
             .map_err(|_| (400, "Invalid Content-Length"))?;
-        if cl > MAX_HTTP_BODY_BYTES {
+        if cl > max_body {
             return Err((413, "Payload Too Large"));
         }
         if cl > 0 {
             body.resize(cl, 0);
-            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut body))
+            tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut body))
                 .await
                 .map_err(|_| (408, "Body Timeout"))?
                 .map_err(|_| (400, "Body Read Error"))?;
@@ -415,17 +502,318 @@ async fn read_http_request(
     Ok((method, target, headers, body))
 }
 
+fn format_cors_headers(cors_origin: Option<&str>, is_preflight: bool) -> String {
+    let Some(orig) = cors_origin else {
+        return String::new();
+    };
+    if is_preflight {
+        format!(
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\n",
+            orig
+        )
+    } else {
+        format!(
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n",
+            orig
+        )
+    }
+}
+
 async fn write_json_response(stream: &mut TcpStream, code: u16, reason: &str, payload: &Value) {
+    write_json_response_with_cors(stream, code, reason, payload, None).await;
+}
+
+async fn write_json_response_with_cors(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    payload: &Value,
+    cors_origin: Option<&str>,
+) {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let cors = format_cors_headers(cors_origin, false);
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         code,
         reason,
-        body.len()
+        body.len(),
+        cors
     );
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(&body).await;
     let _ = stream.flush().await;
+}
+
+async fn write_binary_response_with_cors(
+    stream: &mut TcpStream,
+    mime: &str,
+    bytes: &[u8],
+    cors_origin: Option<&str>,
+) {
+    let cors = format_cors_headers(cors_origin, false);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: private, max-age=3600\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        mime,
+        bytes.len(),
+        cors
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(bytes).await;
+    let _ = stream.flush().await;
+}
+
+async fn handle_ui_api(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+    ctx: &ServerContext,
+) {
+    if method == "OPTIONS" {
+        match validate_ui_http_security(headers, ctx.port, &ctx.ui_auth_token, false) {
+            Ok(cors_orig) => {
+                let cors = format_cors_headers(cors_orig.as_deref(), true);
+                let head = format!(
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n{}Connection: close\r\n\r\n",
+                    cors
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+            Err((code, msg)) => {
+                write_json_response(stream, code, msg, &json!({ "error": msg })).await;
+            }
+        }
+        return;
+    }
+
+    let cors_origin = match validate_ui_http_security(headers, ctx.port, &ctx.ui_auth_token, true) {
+        Ok(o) => o,
+        Err((code, msg)) => {
+            let cors_for_err = if code == 401 {
+                validate_ui_http_security(headers, ctx.port, &ctx.ui_auth_token, false)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            write_json_response_with_cors(
+                stream,
+                code,
+                msg,
+                &json!({ "error": msg }),
+                cors_for_err.as_deref(),
+            )
+            .await;
+            return;
+        }
+    };
+
+    if method == "GET" && path == "/api/v1/capabilities" {
+        write_json_response_with_cors(
+            stream,
+            200,
+            "OK",
+            &json!({
+                "schema_version": 1,
+                "runtime_mode": "local_tauri",
+                "capabilities": {
+                    "scene_http_api": true,
+                    "user_background_upload": true,
+                    "local_mascot_lease": true,
+                    "native_download_dir": true,
+                    "window_exit_auto_leave": true
+                }
+            }),
+            cors_origin.as_deref(),
+        )
+        .await;
+        return;
+    }
+
+    if method == "GET" && path == "/api/v1/backgrounds" {
+        let items = ctx.background_cache.list_all_backgrounds();
+        write_json_response_with_cors(
+            stream,
+            200,
+            "OK",
+            &json!({ "items": items }),
+            cors_origin.as_deref(),
+        )
+        .await;
+        return;
+    }
+
+    if method == "POST" && path == "/api/v1/backgrounds" {
+        let parsed: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_response_with_cors(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": format!("JSON parse error: {}", e) }),
+                    cors_origin.as_deref(),
+                )
+                .await;
+                return;
+            }
+        };
+        let label = parsed
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ユーザー背景");
+        let data_base64 = parsed
+            .get("data_base64")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match ctx.background_cache.store_user_image_base64(data_base64, label) {
+            Ok(item) => {
+                write_json_response_with_cors(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({ "item": item }),
+                    cors_origin.as_deref(),
+                )
+                .await;
+            }
+            Err(err) => {
+                write_json_response_with_cors(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": err }),
+                    cors_origin.as_deref(),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    if method == "GET" {
+        if let Some(bg_id) = path.strip_prefix("/api/v1/backgrounds/") {
+            if !bg_id.is_empty() && !bg_id.contains('/') {
+                match ctx.background_cache.load_user_image(bg_id) {
+                    Ok((bytes, mime)) => {
+                        write_binary_response_with_cors(
+                            stream,
+                            &mime,
+                            &bytes,
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        write_json_response_with_cors(
+                            stream,
+                            404,
+                            "Not Found",
+                            &json!({ "error": err }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    if method == "POST" {
+        if let Some(rest) = path.strip_prefix("/api/v1/threads/") {
+            if let Some(thread_id) = rest.strip_suffix("/scene") {
+                if !thread_id.is_empty() && !thread_id.contains('/') {
+                    let parsed: Value = match serde_json::from_slice(body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            write_json_response_with_cors(
+                                stream,
+                                400,
+                                "Bad Request",
+                                &json!({ "error": format!("JSON parse error: {}", e) }),
+                                cors_origin.as_deref(),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    let background_kind = parsed
+                        .get("background_kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("preset")
+                        .to_string();
+                    let background_id = parsed
+                        .get("background_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("preset_stage_dark")
+                        .to_string();
+                    let dim_override = parsed
+                        .get("dim_override")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("auto")
+                        .to_string();
+                    let speech_display_mode = parsed
+                        .get("speech_display_mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("subtitle")
+                        .to_string();
+                    let actor = parsed
+                        .get("actor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("human")
+                        .to_string();
+
+                    match ctx.store.append_scene_changed(NewSceneChangeInput {
+                        thread_id: thread_id.to_string(),
+                        background_kind,
+                        background_id,
+                        dim_override,
+                        speech_display_mode,
+                        actor,
+                    }) {
+                        Ok((rec, written)) => {
+                            if written {
+                                (ctx.sink)(McpServerEvent::SceneChanged(rec.clone()));
+                            }
+                            write_json_response_with_cors(
+                                stream,
+                                200,
+                                "OK",
+                                &json!({ "record": rec, "written": written }),
+                                cors_origin.as_deref(),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let code = if err.contains("not found") { 404 } else { 400 };
+                            let reason = if code == 404 { "Not Found" } else { "Bad Request" };
+                            write_json_response_with_cors(
+                                stream,
+                                code,
+                                reason,
+                                &json!({ "error": err }),
+                                cors_origin.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    write_json_response_with_cors(
+        stream,
+        404,
+        "Not Found",
+        &json!({ "error": "Not Found" }),
+        cors_origin.as_deref(),
+    )
+    .await;
 }
 
 async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
@@ -438,6 +826,11 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
     };
 
     let path = target.split('?').next().unwrap_or("/");
+
+    if path.starts_with("/api/v1/") {
+        handle_ui_api(&mut stream, &method, path, &headers, &body, &ctx).await;
+        return;
+    }
 
     if method == "GET" && path == "/health" {
         if let Err((code, msg)) = validate_http_security(&headers, ctx.port, &ctx.auth_token, false)
@@ -1097,6 +1490,7 @@ mod tests {
             McpServerConfig {
                 preferred_port: 0,
                 info_file_path: Some(info_path.clone()),
+                background_cache_dir: Some(dir.join("backgrounds")),
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig {
                     min_interval: Duration::from_secs(10),
@@ -1412,7 +1806,145 @@ mod tests {
         assert_ne!(recon_sc["session_id"].as_str().unwrap(), session_id);
         assert_eq!(recon_sc["permissions"]["can_post"], false);
 
-        // 9. シャットダウンで mcp_server.json が削除される
+        // 9. UI 専用 /api/v1/* トークン分離・CORS・背景アップロード・scene_changed の検証
+        let ui_tok = handle.ui_auth_token().to_string();
+        assert_ne!(ui_tok, tok);
+
+        // 9a. 参加者用 MCP トークンで /api/v1/capabilities を叩くと必ず 401 になる
+        let (code_mcp_on_ui, _) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/capabilities",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_mcp_on_ui, 401);
+
+        // 9b. UI 専用トークンで /mcp を叩くと必ず 401 になる（逆方向も厳格分離）
+        let (code_ui_on_mcp, _) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&ui_tok),
+            Some(&json!({"jsonrpc": "2.0", "id": 99, "method": "initialize"})),
+        )
+        .await;
+        assert_eq!(code_ui_on_mcp, 401);
+
+        // 9c. 外部 Origin からの /api/v1/* は 403 拒否
+        let (code_bad_ui_orig, _) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/capabilities",
+            &host,
+            Some("https://evil.example"),
+            Some(&ui_tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_bad_ui_orig, 403);
+
+        // 9d. 許可 Origin からの OPTIONS プリフライトは 204 成功
+        let (code_opt, _) = raw_http_call(
+            port,
+            "OPTIONS",
+            "/api/v1/backgrounds",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(code_opt, 204);
+
+        // 9e. UI 専用トークンで capabilities と backgrounds 一覧取得
+        let (code_caps, caps_json) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/capabilities",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_caps, 200);
+        assert_eq!(caps_json["capabilities"]["scene_http_api"], true);
+
+        let (code_bgs, bgs_json) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/backgrounds",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_bgs, 200);
+        assert!(bgs_json["items"].as_array().unwrap().len() >= 4);
+
+        // 9f. ユーザー背景アップロード（16x16 PNG ヘッダ）→ /api/v1/threads/{id}/scene 記録＆重複スキップ
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAA";
+        let (code_up, up_json) = raw_http_call(
+            port,
+            "POST",
+            "/api/v1/backgrounds",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            Some(&json!({ "label": "テスト背景", "data_base64": png_b64 })),
+        )
+        .await;
+        assert_eq!(code_up, 200);
+        let uploaded_id = up_json["item"]["background_id"].as_str().unwrap().to_string();
+        assert!(uploaded_id.starts_with("usr_"));
+
+        let scene_path = format!("/api/v1/threads/{}/scene", meta.thread_id);
+        let (code_sc1, sc1_json) = raw_http_call(
+            port,
+            "POST",
+            &scene_path,
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            Some(&json!({
+                "background_kind": "user",
+                "background_id": uploaded_id,
+                "dim_override": "auto",
+                "speech_display_mode": "bubble",
+                "actor": "human"
+            })),
+        )
+        .await;
+        assert_eq!(code_sc1, 200);
+        assert_eq!(sc1_json["written"], true);
+
+        let (code_sc2, sc2_json) = raw_http_call(
+            port,
+            "POST",
+            &scene_path,
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            Some(&json!({
+                "background_kind": "user",
+                "background_id": uploaded_id,
+                "dim_override": "auto",
+                "speech_display_mode": "bubble",
+                "actor": "human"
+            })),
+        )
+        .await;
+        assert_eq!(code_sc2, 200);
+        assert_eq!(sc2_json["written"], false);
+
+        // 10. シャットダウンで mcp_server.json が削除される
         handle.shutdown();
         assert!(!info_path.exists());
         let _ = fs::remove_dir_all(&dir);
