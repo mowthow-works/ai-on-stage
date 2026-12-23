@@ -208,6 +208,7 @@ export interface MascotAdapterPublicInfo {
   persist_token: boolean;
   supports_stage_profile?: boolean;
   supports_render_voice?: boolean;
+  supports_stage_participation?: boolean;
   avatar_revision?: string | null;
 }
 
@@ -248,6 +249,7 @@ export interface InitialStateResponse {
   relay_status: RelayRuntimeStatus;
   mcp_status?: McpPublicStatus | null;
   mascot_adapters: MascotAdapterPublicInfo[];
+  active_mascot_leases?: string[];
   demo_running: boolean;
 }
 

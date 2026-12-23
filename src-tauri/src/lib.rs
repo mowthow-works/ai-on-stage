@@ -21,7 +21,8 @@ use stage_mcp::server::{
 use stage_mcp::DEFAULT_MCP_PORT;
 use stage_participants::adapter::{
     AdapterStore, MascotAdapterPublicInfo, MascotMcpAdapter, MascotMcpAdapterConfig,
-    ParticipantAdapter, RenderedMascotSpeech, MAX_RENDER_DURATION_SECS,
+    ParticipantAdapter, RenderedMascotSpeech, DEFAULT_STAGE_LEASE_TTL_SECS,
+    MAX_RENDER_DURATION_SECS, STAGE_LEASE_RENEW_INTERVAL_SECS,
 };
 use stage_participants::avatar_cache::{AvatarCacheStore, AvatarSpriteDataUrl};
 use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedStageManifest};
@@ -35,10 +36,17 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::sync::{watch, Semaphore};
 
+pub struct ActiveMascotLease {
+    pub lease_id: String,
+    pub stop_tx: watch::Sender<bool>,
+    pub adapter: MascotMcpAdapter,
+}
+
 pub struct AppState {
     pub store: ConversationStore,
     pub registry: Arc<Mutex<ParticipantRegistry>>,
     pub adapters: Arc<Mutex<AdapterStore>>,
+    pub stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
     pub avatar_cache: AvatarCacheStore,
     pub render_speech_limiter: Arc<Semaphore>,
     pub render_pacer: Arc<Mutex<ParticipantRatePacer>>,
@@ -48,6 +56,203 @@ pub struct AppState {
     pub mcp_handle: Arc<Mutex<Option<McpServerHandle>>>,
     pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_demo_thread_id: Arc<Mutex<Option<String>>>,
+}
+
+async fn start_stage_participation_lease(
+    app: AppHandle,
+    stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
+    participant_id: String,
+    adapter: MascotMcpAdapter,
+) {
+    // 既存リースがあれば停止
+    if let Ok(mut map) = stage_leases.lock() {
+        if let Some(prev) = map.remove(&participant_id) {
+            let _ = prev.stop_tx.send(true);
+        }
+    }
+
+    let Ok(resp) = adapter
+        .stage_participation("enter", None, DEFAULT_STAGE_LEASE_TTL_SECS, "AI on Stage")
+        .await
+    else {
+        return;
+    };
+    let Some(initial_lease_id) = resp.lease_id else {
+        return;
+    };
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    if let Ok(mut map) = stage_leases.lock() {
+        map.insert(
+            participant_id.clone(),
+            ActiveMascotLease {
+                lease_id: initial_lease_id.clone(),
+                stop_tx,
+                adapter: adapter.clone(),
+            },
+        );
+    }
+    let _ = app.emit(
+        "stage:mascot_lease_changed",
+        json!({
+            "participant_id": participant_id,
+            "active": true,
+            "reason": serde_json::Value::Null,
+        }),
+    );
+
+    let leases_bg = Arc::clone(&stage_leases);
+    tauri::async_runtime::spawn(async move {
+        let current_lease_id = initial_lease_id;
+        let mut tick = tokio::time::interval(Duration::from_secs(STAGE_LEASE_RENEW_INTERVAL_SECS));
+        tick.tick().await; // 初回即時 tick を消費
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    let renew_res = adapter
+                        .stage_participation(
+                            "renew",
+                            Some(&current_lease_id),
+                            DEFAULT_STAGE_LEASE_TTL_SECS,
+                            "AI on Stage",
+                        )
+                        .await;
+                    let lost_reason: Option<String> = match renew_res {
+                        Ok(r) if r.active => None,
+                        Ok(r) => Some(r.reason.unwrap_or_else(|| "released_by_mascot".to_string())),
+                        Err(err) => Some(err),
+                    };
+                    if let Some(reason) = lost_reason {
+                        // トレイ手動復帰・他舞台の後勝ち取得・ブリッジOFF等を尊重し、
+                        // 自動再 enter で再隠蔽せずリースを終了して UI へ通知する。
+                        if let Ok(mut map) = leases_bg.lock() {
+                            if map
+                                .get(&participant_id)
+                                .map(|e| e.lease_id == current_lease_id)
+                                .unwrap_or(false)
+                            {
+                                map.remove(&participant_id);
+                            }
+                        }
+                        let _ = app.emit(
+                            "stage:mascot_lease_changed",
+                            json!({
+                                "participant_id": participant_id,
+                                "active": false,
+                                "reason": reason,
+                            }),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn release_stage_participation_lease(
+    stage_leases: &Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
+    participant_id: &str,
+) {
+    let taken = stage_leases
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(participant_id));
+    if let Some(entry) = taken {
+        let _ = entry.stop_tx.send(true);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            entry.adapter.stage_participation(
+                "leave",
+                Some(&entry.lease_id),
+                DEFAULT_STAGE_LEASE_TTL_SECS,
+                "AI on Stage",
+            ),
+        )
+        .await;
+    }
+}
+
+/// 舞台参加リース対応マスコットの生存を厳密な `renew(lease_id)` で確認する。
+/// マスコット側でトレイ手動復帰・別セッション上書き・連携OFF等が起きていた場合は、
+/// 自動再 enter せずリースを終了して UI へ `🔓 単体復帰中` を通知し、二重発話防止のため Err を返す。
+async fn verify_mascot_stage_lease_strict(
+    app: &AppHandle,
+    stage_leases: &Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
+    participant_id: &str,
+    display_name: &str,
+) -> Result<(), String> {
+    let current = stage_leases
+        .lock()
+        .ok()
+        .and_then(|map| map.get(participant_id).map(|e| (e.lease_id.clone(), e.adapter.clone())));
+
+    let Some((lease_id, adapter)) = current else {
+        let _ = app.emit(
+            "stage:mascot_lease_changed",
+            json!({
+                "participant_id": participant_id,
+                "active": false,
+                "reason": "lease_not_active",
+            }),
+        );
+        return Err(format!(
+            "マスコット「{}」はデスクトップ単体へ復帰中のため、二重発話防止のためリレーを停止しました。舞台へ戻すには「🔄 舞台へ戻す」を押すか、リレー権限を OFF にしてください。",
+            display_name
+        ));
+    };
+
+    let renew_res = adapter
+        .stage_participation(
+            "renew",
+            Some(&lease_id),
+            DEFAULT_STAGE_LEASE_TTL_SECS,
+            "AI on Stage",
+        )
+        .await;
+
+    let lost_reason: Option<String> = match renew_res {
+        Ok(r) if r.active => None,
+        Ok(r) => Some(r.reason.unwrap_or_else(|| "released_by_mascot".to_string())),
+        Err(err) => Some(err),
+    };
+
+    if let Some(reason) = lost_reason {
+        if let Ok(mut map) = stage_leases.lock() {
+            if map
+                .get(participant_id)
+                .map(|e| e.lease_id == lease_id)
+                .unwrap_or(false)
+            {
+                if let Some(removed) = map.remove(participant_id) {
+                    let _ = removed.stop_tx.send(true);
+                }
+            }
+        }
+        let _ = app.emit(
+            "stage:mascot_lease_changed",
+            json!({
+                "participant_id": participant_id,
+                "active": false,
+                "reason": reason,
+            }),
+        );
+        return Err(format!(
+            "マスコット「{}」がデスクトップ単体へ復帰したため、二重発話防止のためリレーを停止しました。舞台へ戻すには「🔄 舞台へ戻す」を押すか、リレー権限を OFF にしてください。",
+            display_name
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -60,6 +265,7 @@ pub struct InitialStateResponse {
     pub relay_status: RelayRuntimeStatus,
     pub mcp_status: Option<McpPublicStatus>,
     pub mascot_adapters: Vec<MascotAdapterPublicInfo>,
+    pub active_mascot_leases: Vec<String>,
     pub demo_running: bool,
 }
 
@@ -254,6 +460,11 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse,
         .lock()
         .map(|a| a.list_mascot_public_info())
         .unwrap_or_default();
+    let active_mascot_leases: Vec<String> = state
+        .stage_leases
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     Ok(InitialStateResponse {
         data_dir: state.store.root_dir().to_string_lossy().to_string(),
         threads,
@@ -263,6 +474,7 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse,
         relay_status,
         mcp_status,
         mascot_adapters,
+        active_mascot_leases,
         demo_running,
     })
 }
@@ -327,6 +539,7 @@ async fn register_mascot_adapter(
         persist_token: payload.persist_token,
         supports_stage_profile: false,
         supports_render_voice: false,
+        supports_stage_participation: false,
         avatar_revision: None,
     };
     let probe_adapter = MascotMcpAdapter::new(probe_cfg)?;
@@ -341,6 +554,9 @@ async fn register_mascot_adapter(
     let supports_render_voice = detected_tools
         .iter()
         .any(|t| t == &format!("{}_render_speech", resolved_prefix));
+    let supports_stage_participation = detected_tools
+        .iter()
+        .any(|t| t == &format!("{}_stage_participation", resolved_prefix));
 
     let mut manifest = manifest;
     manifest.role_tagline = format!("マスコット MCP 参加者 ({})", resolved_prefix);
@@ -351,6 +567,9 @@ async fn register_mascot_adapter(
     }
     if supports_stage_profile {
         manifest.capabilities.push("avatar_assets".to_string());
+    }
+    if supports_stage_participation {
+        manifest.capabilities.push("stage_participation".to_string());
     }
 
     let participant = {
@@ -372,6 +591,7 @@ async fn register_mascot_adapter(
         persist_token: payload.persist_token,
         supports_stage_profile,
         supports_render_voice,
+        supports_stage_participation,
         avatar_revision: None,
     };
     let mut final_adapter = MascotMcpAdapter::new(final_cfg.clone())?;
@@ -420,6 +640,7 @@ async fn register_mascot_adapter(
 
     let public_info = final_cfg.to_public_info();
 
+    let lease_adapter = final_adapter.clone();
     {
         let mut adp = state
             .adapters
@@ -430,6 +651,16 @@ async fn register_mascot_adapter(
             ParticipantAdapter::MascotMcp(final_adapter),
         );
         let _ = adp.save_persisted_adapters(&default_adapters_path());
+    }
+
+    if supports_stage_participation {
+        start_stage_participation_lease(
+            app.clone(),
+            Arc::clone(&state.stage_leases),
+            participant.participant_id.clone(),
+            lease_adapter,
+        )
+        .await;
     }
 
     if let Ok(mut scfg) = state.speech_config.lock() {
@@ -451,11 +682,12 @@ async fn register_mascot_adapter(
 }
 
 #[tauri::command]
-fn remove_mascot_adapter(
+async fn remove_mascot_adapter(
     app: AppHandle,
     state: State<'_, AppState>,
     participant_id: String,
 ) -> Result<(), String> {
+    release_stage_participation_lease(&state.stage_leases, &participant_id).await;
     state.avatar_cache.remove_participant_cache(&participant_id);
     if let Ok(mut adp) = state.adapters.lock() {
         adp.remove(&participant_id);
@@ -514,11 +746,15 @@ async fn refresh_mascot_profile(
     let supports_render_voice = detected_tools
         .iter()
         .any(|t| t == &format!("{}_render_speech", resolved_prefix));
+    let supports_stage_participation = detected_tools
+        .iter()
+        .any(|t| t == &format!("{}_stage_participation", resolved_prefix));
 
     let mut new_cfg = adapter.config.clone();
     new_cfg.tool_prefix = resolved_prefix;
     new_cfg.supports_stage_profile = supports_stage_profile;
     new_cfg.supports_render_voice = supports_render_voice;
+    new_cfg.supports_stage_participation = supports_stage_participation;
 
     let refreshed_adapter = MascotMcpAdapter::new(new_cfg.clone())?;
     let mut cached_rev = new_cfg.avatar_revision.clone();
@@ -542,6 +778,7 @@ async fn refresh_mascot_profile(
 
     new_cfg.avatar_revision = cached_rev.clone();
     let final_adapter = MascotMcpAdapter::new(new_cfg)?;
+    let lease_adapter = final_adapter.clone();
     {
         let mut adp = state
             .adapters
@@ -552,6 +789,25 @@ async fn refresh_mascot_profile(
             ParticipantAdapter::MascotMcp(final_adapter),
         );
         let _ = adp.save_persisted_adapters(&default_adapters_path());
+    }
+
+    if supports_stage_participation {
+        let already_active = state
+            .stage_leases
+            .lock()
+            .map(|m| m.contains_key(&participant_id))
+            .unwrap_or(false);
+        if !already_active {
+            start_stage_participation_lease(
+                app.clone(),
+                Arc::clone(&state.stage_leases),
+                participant_id.clone(),
+                lease_adapter,
+            )
+            .await;
+        }
+    } else {
+        release_stage_participation_lease(&state.stage_leases, &participant_id).await;
     }
 
     let updated = {
@@ -647,10 +903,41 @@ async fn render_mascot_speech(
 }
 
 #[tauri::command]
-fn start_relay_conversation(
+async fn start_relay_conversation(
+    app: AppHandle,
     state: State<'_, AppState>,
     payload: StartRelayPayload,
 ) -> Result<(), String> {
+    // リレー開始前に、参加対象の舞台参加リース対応マスコットへ厳密 renew で生存確認する（トレイ手動復帰直後の二重発話防止）
+    let lease_targets: Vec<(String, String)> = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let adp = state
+            .adapters
+            .lock()
+            .map_err(|_| "adapters lock poisoned".to_string())?;
+        reg.list()
+            .into_iter()
+            .filter(|p| {
+                p.permissions.can_relay
+                    && p.permissions.can_post
+                    && p.presence != PresenceState::Offline
+            })
+            .filter_map(|p| match adp.get(&p.participant_id) {
+                Some(ParticipantAdapter::MascotMcp(m)) if m.config.supports_stage_participation => {
+                    Some((p.participant_id, p.display_name))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    for (pid, name) in lease_targets {
+        verify_mascot_stage_lease_strict(&app, &state.stage_leases, &pid, &name).await?;
+    }
+
     state.relay.start_relay(
         payload.thread_id,
         payload.topic,
@@ -1208,10 +1495,58 @@ pub fn run() {
             ))
             .ok();
 
+            let stage_leases = Arc::new(Mutex::new(HashMap::<String, ActiveMascotLease>::new()));
+
+            // リレー途中の各ターン送信直前にもマスコット舞台参加リースの生存を厳密確認する（途中トレイ手動復帰での二重発話防止）
+            let guard_app = app.handle().clone();
+            let guard_leases = Arc::clone(&stage_leases);
+            let guard_reg = Arc::clone(&registry);
+            relay.set_pre_turn_guard(Arc::new(move |pid: String| {
+                let app_c = guard_app.clone();
+                let leases_c = Arc::clone(&guard_leases);
+                let display_name = guard_reg
+                    .lock()
+                    .ok()
+                    .and_then(|r| r.get(&pid).map(|p| p.display_name.clone()))
+                    .unwrap_or_else(|| pid.clone());
+                Box::pin(async move {
+                    verify_mascot_stage_lease_strict(&app_c, &leases_c, &pid, &display_name).await
+                })
+            }));
+
+            let leases_for_boot = Arc::clone(&stage_leases);
+            let adapters_for_boot = Arc::clone(&adapters);
+            let app_for_boot = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mascots: Vec<(String, MascotMcpAdapter)> = adapters_for_boot
+                    .lock()
+                    .map(|adp| {
+                        adp.list_mascot_public_info()
+                            .into_iter()
+                            .filter(|i| i.supports_stage_participation)
+                            .filter_map(|i| match adp.get(&i.participant_id) {
+                                Some(ParticipantAdapter::MascotMcp(m)) => Some((i.participant_id, m)),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (pid, m) in mascots {
+                    start_stage_participation_lease(
+                        app_for_boot.clone(),
+                        Arc::clone(&leases_for_boot),
+                        pid,
+                        m,
+                    )
+                    .await;
+                }
+            });
+
             app.manage(AppState {
                 store,
                 registry,
                 adapters,
+                stage_leases,
                 avatar_cache,
                 render_speech_limiter: Arc::new(Semaphore::new(1)),
                 render_pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
@@ -1256,6 +1591,30 @@ pub fn run() {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.relay.request_stop();
                 state.audio.cancel_all("アプリ終了");
+                let pending_leaves: Vec<ActiveMascotLease> = state
+                    .stage_leases
+                    .lock()
+                    .map(|mut map| map.drain().map(|(_, v)| v).collect())
+                    .unwrap_or_default();
+                if !pending_leaves.is_empty() {
+                    tauri::async_runtime::block_on(async move {
+                        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                            for entry in pending_leaves {
+                                let _ = entry.stop_tx.send(true);
+                                let _ = entry
+                                    .adapter
+                                    .stage_participation(
+                                        "leave",
+                                        Some(&entry.lease_id),
+                                        DEFAULT_STAGE_LEASE_TTL_SECS,
+                                        "AI on Stage",
+                                    )
+                                    .await;
+                            }
+                        })
+                        .await;
+                    });
+                }
                 if let Ok(mut guard) = state.mcp_handle.lock() {
                     if let Some(handle) = guard.take() {
                         handle.shutdown();

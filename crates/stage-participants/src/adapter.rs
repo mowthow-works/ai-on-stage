@@ -27,6 +27,8 @@ pub const MCP_RENDER_SPEECH_TIMEOUT_SECS: u64 = 20;
 pub const MAX_RENDER_TEXT_CHARS: usize = 500;
 pub const MAX_RENDER_DURATION_SECS: u64 = 30;
 pub const MAX_RENDER_AUDIO_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+pub const DEFAULT_STAGE_LEASE_TTL_SECS: u64 = 45;
+pub const STAGE_LEASE_RENEW_INTERVAL_SECS: u64 = 5;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_DEFAULT_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ASSET_HTTP_BODY_BYTES: usize = 24 * 1024 * 1024;
@@ -139,6 +141,8 @@ pub struct MascotMcpAdapterConfig {
     pub supports_stage_profile: bool,
     #[serde(default)]
     pub supports_render_voice: bool,
+    #[serde(default)]
+    pub supports_stage_participation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_revision: Option<String>,
 }
@@ -157,8 +161,23 @@ pub struct MascotAdapterPublicInfo {
     pub supports_stage_profile: bool,
     #[serde(default)]
     pub supports_render_voice: bool,
+    #[serde(default)]
+    pub supports_stage_participation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageParticipationResponse {
+    pub active: bool,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub expires_in_secs: u64,
+    #[serde(default)]
+    pub mascot_hidden: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -215,6 +234,7 @@ impl MascotMcpAdapterConfig {
             persist_token: self.persist_token,
             supports_stage_profile: self.supports_stage_profile,
             supports_render_voice: self.supports_render_voice,
+            supports_stage_participation: self.supports_stage_participation,
             avatar_revision: self.avatar_revision.clone(),
         }
     }
@@ -724,6 +744,77 @@ impl MascotMcpAdapter {
             lip_sync_envelope: parsed.lip_sync_envelope,
         })
     }
+
+    /// 公開プロトコル `{prefix}_stage_participation` へ舞台参加リース（enter / renew / leave）を通知する。
+    /// 単体マスコットの非表示・吹き出し/読み上げ抑止・復帰はマスコット側の自律制御に委ねる。
+    pub async fn stage_participation(
+        &self,
+        action: &str,
+        lease_id: Option<&str>,
+        ttl_secs: u64,
+        stage_name: &str,
+    ) -> Result<StageParticipationResponse, String> {
+        let init_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "ai-on-stage", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let (code, headers, _) = post_mcp_jsonrpc_bounded(
+            &self.endpoint,
+            &self.config.auth_token,
+            None,
+            &init_payload,
+            Duration::from_secs(3),
+            MAX_DEFAULT_HTTP_BODY_BYTES,
+        )
+        .await?;
+        if code != 200 {
+            return Err(format!("MCP initialize failed with HTTP {}", code));
+        }
+        let sid = headers.get("mcp-session-id").cloned();
+
+        let tool_name = format!("{}_stage_participation", self.config.tool_prefix);
+        let mut args = serde_json::Map::new();
+        args.insert("action".to_string(), json!(action));
+        args.insert("ttl_secs".to_string(), json!(ttl_secs));
+        args.insert("stage_name".to_string(), json!(stage_name));
+        if let Some(lid) = lease_id {
+            args.insert("lease_id".to_string(), json!(lid));
+        }
+
+        let call_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": Value::Object(args)
+            }
+        });
+        let (code2, _, rpc_val) = post_mcp_jsonrpc_bounded(
+            &self.endpoint,
+            &self.config.auth_token,
+            sid.as_deref(),
+            &call_payload,
+            Duration::from_secs(4),
+            MAX_DEFAULT_HTTP_BODY_BYTES,
+        )
+        .await?;
+        if code2 != 200 {
+            return Err(format!("{} failed with HTTP {}", tool_name, code2));
+        }
+        let (resp_text, is_err) = parse_mcp_tool_result(&rpc_val)?;
+        if is_err {
+            return Err(format!("{} error: {}", tool_name, resp_text));
+        }
+        serde_json::from_str::<StageParticipationResponse>(resp_text.trim())
+            .map_err(|e| format!("{} JSON 解析エラー: {}", tool_name, e))
+    }
 }
 
 /// ローカルデモ参加者用のリレーアダプタ（実 AI と誤認されないよう `is_demo = true` を明示する）。
@@ -773,7 +864,7 @@ impl LocalDemoRelayAdapter {
             )
         } else {
             format!(
-                "[happy] いいアイデアだね！（{}往復目）もう一歩だけ掘り下げてみようか。",
+                "[happy] いいアイデアだね！（{}巡目）もう一歩だけ掘り下げてみようか。",
                 round
             )
         };
@@ -1245,7 +1336,8 @@ mod tests {
                             {"name":"muse_send_message"},
                             {"name":"muse_get_reply"},
                             {"name":"muse_get_stage_profile"},
-                            {"name":"muse_render_speech"}
+                            {"name":"muse_render_speech"},
+                            {"name":"muse_stage_participation"}
                         ]}})
                     } else if method == "tools/call" {
                         let name = val["params"]["name"].as_str().unwrap_or("");
@@ -1267,6 +1359,13 @@ mod tests {
                                 json!({"mime":"audio/wav","audio_base64": encode_base64(b"NOT_A_WAV_FILE")}).to_string()
                             } else {
                                 json!({"mime":"audio/wav","audio_base64": wav_b64, "sample_rate": 16000, "duration_ms": 800}).to_string()
+                            };
+                            json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":inner}]}})
+                        } else if name == "muse_stage_participation" {
+                            let action = val["params"]["arguments"]["action"].as_str().unwrap_or("");
+                            let inner = match action {
+                                "enter" | "renew" => json!({"active":true,"lease_id":"lease_mock_1","expires_in_secs":45,"mascot_hidden":true}).to_string(),
+                                _ => json!({"active":false,"lease_id":null,"expires_in_secs":0,"mascot_hidden":false,"reason":"stage_leave"}).to_string(),
                             };
                             json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":inner}]}})
                         } else {
@@ -1297,6 +1396,7 @@ mod tests {
             persist_token: false,
             supports_stage_profile: false,
             supports_render_voice: false,
+            supports_stage_participation: false,
             avatar_revision: None,
         })
         .unwrap();
@@ -1305,12 +1405,32 @@ mod tests {
         assert_eq!(prefix, "muse");
         assert!(tools.contains(&"muse_get_stage_profile".to_string()));
         assert!(tools.contains(&"muse_render_speech".to_string()));
+        assert!(tools.contains(&"muse_stage_participation".to_string()));
 
         let mut ready_cfg = adapter.config.clone();
         ready_cfg.tool_prefix = prefix;
         ready_cfg.supports_stage_profile = true;
         ready_cfg.supports_render_voice = true;
+        ready_cfg.supports_stage_participation = true;
         let ready = MascotMcpAdapter::new(ready_cfg).unwrap();
+
+        // 舞台参加リース enter -> renew -> leave の往復検証
+        let ent = ready
+            .stage_participation("enter", None, 45, "AI on Stage")
+            .await
+            .unwrap();
+        assert!(ent.active && ent.mascot_hidden);
+        let lid = ent.lease_id.unwrap();
+        let ren = ready
+            .stage_participation("renew", Some(&lid), 45, "AI on Stage")
+            .await
+            .unwrap();
+        assert!(ren.active);
+        let lv = ready
+            .stage_participation("leave", Some(&lid), 45, "AI on Stage")
+            .await
+            .unwrap();
+        assert!(!lv.active && !lv.mascot_hidden);
 
         // プロフィール取得 → 安全アバターキャッシュ保存
         let prof = ready.fetch_stage_profile().await.unwrap();

@@ -67,6 +67,13 @@ pub enum RelayEvent {
 
 pub type RelayEventSink = Arc<dyn Fn(RelayEvent) + Send + Sync>;
 
+/// 各ターン送信前に舞台参加リースの生存を厳密確認するためのフック（失効時は Err(理由) で安全停止）。
+pub type PreTurnLeaseGuard = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct RelayCoordinator {
     store: ConversationStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
@@ -75,6 +82,7 @@ pub struct RelayCoordinator {
     pacer_config: RatePacerConfig,
     runtime: Arc<Mutex<RelayRuntimeStatus>>,
     stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    pre_turn_guard: Arc<Mutex<Option<PreTurnLeaseGuard>>>,
     sink: RelayEventSink,
 }
 
@@ -94,8 +102,15 @@ impl RelayCoordinator {
             pacer_config,
             runtime: Arc::new(Mutex::new(RelayRuntimeStatus::default())),
             stop_tx: Arc::new(Mutex::new(None)),
+            pre_turn_guard: Arc::new(Mutex::new(None)),
             sink,
         })
+    }
+
+    pub fn set_pre_turn_guard(&self, guard: PreTurnLeaseGuard) {
+        if let Ok(mut slot) = self.pre_turn_guard.lock() {
+            *slot = Some(guard);
+        }
     }
 
     pub fn status(&self) -> RelayRuntimeStatus {
@@ -195,6 +210,9 @@ impl RelayCoordinator {
             (self.sink)(RelayEvent::Status(rt.clone()));
         }
 
+        // 開始時のリレー参加人数 N をスナップショットとして固定（途中参加による巡目ぶれを防ぐ）
+        let turns_per_round = (eligible.len().max(2)) as u32;
+
         let coord = Arc::clone(self);
         spawn_fn(Box::pin(async move {
             coord
@@ -203,6 +221,7 @@ impl RelayCoordinator {
                     trimmed_topic,
                     first_participant.participant_id,
                     clamped_rounds,
+                    turns_per_round,
                     stop_rx,
                 )
                 .await;
@@ -302,6 +321,7 @@ impl RelayCoordinator {
         topic: String,
         first_speaker_id: String,
         max_rounds: u32,
+        turns_per_round: u32,
         mut stop_rx: watch::Receiver<bool>,
     ) {
         let mut introduced: HashMap<String, bool> = HashMap::new();
@@ -312,12 +332,16 @@ impl RelayCoordinator {
         let mut last_post_id: Option<String> = None;
         let mut completed_rounds: u32 = 0;
 
-        let max_turns = max_rounds.saturating_mul(2);
+        let turns_per_round = turns_per_round.max(2);
+        let max_turns = max_rounds.saturating_mul(turns_per_round);
 
         let mut final_reason = StopReason::MaxRounds;
         let mut final_sub: Option<String> = Some("max_rounds_reached".to_string());
         let mut final_possible_sent = false;
-        let mut final_detail = format!("{} 往復上限に達したため会話を終了しました", max_rounds);
+        let mut final_detail = format!(
+            "各参加者 最大 {} 回（計 {} 発言）の上限に達したため会話を終了しました",
+            max_rounds, max_turns
+        );
 
         for turn_idx in 0..max_turns {
             if *stop_rx.borrow() {
@@ -328,7 +352,7 @@ impl RelayCoordinator {
                 break;
             }
 
-            let round = (turn_idx / 2) + 1;
+            let round = (turn_idx / turns_per_round) + 1;
 
             // リレー中の権限・presence・アダプタ生存を再チェック
             let (recipient, adapter) = match self.check_participant_still_eligible(&current_speaker_id) {
@@ -341,6 +365,21 @@ impl RelayCoordinator {
                     break;
                 }
             };
+
+            // 舞台参加リース対応マスコットは送信直前にも厳密生存確認（リレー途中のトレイ手動復帰による二重発話を防止）
+            if matches!(&adapter, ParticipantAdapter::MascotMcp(m) if m.config.supports_stage_participation)
+            {
+                let guard_opt = self.pre_turn_guard.lock().ok().and_then(|g| g.clone());
+                if let Some(guard) = guard_opt {
+                    if let Err(detail) = guard(recipient.participant_id.clone()).await {
+                        final_reason = StopReason::HumanStop;
+                        final_sub = Some("mascot_manual_restore".to_string());
+                        final_possible_sent = false;
+                        final_detail = detail;
+                        break;
+                    }
+                }
+            }
 
             // ターン間レート制御クールダウン（1秒刻み更新＆停止即応）
             let initial_wait = self
@@ -594,7 +633,7 @@ impl RelayCoordinator {
                         participant: recipient.clone(),
                     });
 
-                    if turn_idx % 2 == 1 {
+                    if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
                     }
 
@@ -610,7 +649,10 @@ impl RelayCoordinator {
                         final_reason = StopReason::MaxRounds;
                         final_sub = Some("max_rounds_reached".to_string());
                         final_possible_sent = false;
-                        final_detail = format!("{} 往復上限に達したため会話を終了しました", max_rounds);
+                        final_detail = format!(
+                            "各参加者 最大 {} 回（計 {} 発言）の上限に達したため会話を終了しました",
+                            max_rounds, max_turns
+                        );
                         break;
                     }
 
@@ -665,7 +707,7 @@ impl RelayCoordinator {
                         post,
                         participant: recipient.clone(),
                     });
-                    if turn_idx % 2 == 1 {
+                    if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
                     }
                     final_reason = StopReason::NoPrefix;
@@ -868,6 +910,7 @@ mod tests {
                 persist_token: false,
                 supports_stage_profile: false,
                 supports_render_voice: false,
+                supports_stage_participation: false,
                 avatar_revision: None,
             };
             adp.insert(
@@ -928,6 +971,7 @@ mod tests {
             persist_token: false,
             supports_stage_profile: false,
             supports_render_voice: false,
+            supports_stage_participation: false,
             avatar_revision: None,
         };
         adp_arc.lock().unwrap().insert(
@@ -1049,6 +1093,7 @@ mod tests {
             persist_token: false,
             supports_stage_profile: false,
             supports_render_voice: false,
+            supports_stage_participation: false,
             avatar_revision: None,
         };
         adp4.insert(
@@ -1089,6 +1134,146 @@ mod tests {
         assert_eq!(d4.posts[2].speaker_name, "ラッキー");
         assert_eq!(d4.posts[2].is_demo, false);
         assert_eq!(lucky_sends.load(Ordering::SeqCst), 1);
+
+        // 5つ目のテスト：3人参加で上限3巡（各3回）なら計9発言（各3回ずつ）回り、2回で止まらないこと
+        let lucky3_sends = Arc::new(AtomicUsize::new(0));
+        let lucky3_port = spawn_mock_mascot_mcp(
+            "muse",
+            vec![
+                "ミオに返信して\n1巡目のラッキーだよ！".to_string(),
+                "ミオに返信して\n2巡目のラッキーだよ！".to_string(),
+                "ミオに返信して\n3巡目のラッキーだよ！".to_string(),
+            ],
+            0,
+            Arc::clone(&lucky3_sends),
+        )
+        .await;
+        let mut reg5 = ParticipantRegistry::with_m1_default_duo();
+        let mut adp5 = AdapterStore::with_m1_demo_duo();
+        let lucky5 = reg5.register_mascot_participant(None, "ラッキー", ParticipantManifest::default());
+        let lucky5_cfg = MascotMcpAdapterConfig {
+            participant_id: lucky5.participant_id.clone(),
+            display_name: "ラッキー".to_string(),
+            endpoint_url: format!("http://127.0.0.1:{}/mcp", lucky3_port),
+            auth_token: "test-token-1234".to_string(),
+            tool_prefix: "muse".to_string(),
+            voice_id: "mio".to_string(),
+            accent_color: "#7c3aed".to_string(),
+            persist_token: false,
+            supports_stage_profile: false,
+            supports_render_voice: false,
+            supports_stage_participation: false,
+            avatar_revision: None,
+        };
+        adp5.insert(
+            lucky5.participant_id.clone(),
+            ParticipantAdapter::MascotMcp(MascotMcpAdapter::new(lucky5_cfg).unwrap()),
+        );
+        let meta5 = store
+            .create_thread("3人各3回テスト", "relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+        let coord5 = RelayCoordinator::new(
+            store.clone(),
+            Arc::new(Mutex::new(reg5)),
+            Arc::new(Mutex::new(adp5)),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        coord5
+            .start_relay(
+                meta5.thread_id.clone(),
+                "3人各3回でおしゃべり".to_string(),
+                "p_mio".to_string(),
+                3,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+        for _ in 0..120 {
+            if !coord5.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d5 = store.load_thread(&meta5.thread_id).unwrap();
+        assert_eq!(d5.posts.len(), 9);
+        assert_eq!(lucky3_sends.load(Ordering::SeqCst), 3);
+        assert_eq!(d5.posts[2].round, 1);
+        assert_eq!(d5.posts[5].round, 2);
+        assert_eq!(d5.posts[8].round, 3);
+        assert_eq!(
+            d5.stopped.as_ref().unwrap().sub_reason.as_deref(),
+            Some("max_rounds_reached")
+        );
+
+        // 6つ目のテスト：リレー途中でマスコットが単体復帰した場合、pre_turn_guard が送信前に安全停止すること
+        let guard_sends = Arc::new(AtomicUsize::new(0));
+        let guard_port = spawn_mock_mascot_mcp(
+            "muse",
+            vec!["送信されてはいけない".to_string()],
+            0,
+            Arc::clone(&guard_sends),
+        )
+        .await;
+        let mut reg6 = ParticipantRegistry::with_m1_default_duo();
+        let mut adp6 = AdapterStore::with_m1_demo_duo();
+        let lucky6 = reg6.register_mascot_participant(None, "ラッキー", ParticipantManifest::default());
+        let lucky6_cfg = MascotMcpAdapterConfig {
+            participant_id: lucky6.participant_id.clone(),
+            display_name: "ラッキー".to_string(),
+            endpoint_url: format!("http://127.0.0.1:{}/mcp", guard_port),
+            auth_token: "test-token-1234".to_string(),
+            tool_prefix: "muse".to_string(),
+            voice_id: "mio".to_string(),
+            accent_color: "#7c3aed".to_string(),
+            persist_token: false,
+            supports_stage_profile: false,
+            supports_render_voice: false,
+            supports_stage_participation: true,
+            avatar_revision: None,
+        };
+        adp6.insert(
+            lucky6.participant_id.clone(),
+            ParticipantAdapter::MascotMcp(MascotMcpAdapter::new(lucky6_cfg).unwrap()),
+        );
+        let meta6 = store
+            .create_thread("単体復帰ガードテスト", "relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+        let coord6 = RelayCoordinator::new(
+            store.clone(),
+            Arc::new(Mutex::new(reg6)),
+            Arc::new(Mutex::new(adp6)),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        coord6.set_pre_turn_guard(Arc::new(|_pid| {
+            Box::pin(async { Err("マスコットが単体復帰したため安全停止しました".to_string()) })
+        }));
+        coord6
+            .start_relay(
+                meta6.thread_id.clone(),
+                "単体復帰ガード".to_string(),
+                "p_mio".to_string(),
+                3,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+        for _ in 0..80 {
+            if !coord6.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d6 = store.load_thread(&meta6.thread_id).unwrap();
+        assert_eq!(d6.posts.len(), 2); // ミオ・ヤマトの2発言後、ラッキーへ送る直前で停止
+        assert_eq!(guard_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            d6.stopped.as_ref().unwrap().sub_reason.as_deref(),
+            Some("mascot_manual_restore")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -72,6 +72,7 @@ interface UiState {
   relayStatus: RelayRuntimeStatus;
   mcpStatus: McpPublicStatus | null;
   mascotAdapters: MascotAdapterPublicInfo[];
+  mascotLeaseActive: Record<string, boolean>;
   pendingApproval: PostApprovalRequestEvent | null;
   dismissedApprovals: Map<string, number>;
   demoRunning: boolean;
@@ -100,6 +101,7 @@ const state: UiState = {
   },
   mcpStatus: null,
   mascotAdapters: [],
+  mascotLeaseActive: {},
   pendingApproval: null,
   dismissedApprovals: new Map(),
   demoRunning: false,
@@ -288,7 +290,12 @@ function renderMascotAdapterList(): void {
   for (const a of state.mascotAdapters) {
     const row = document.createElement("div");
     row.className = "mascot-adapter-item";
-    const capBadges = `${a.supports_stage_profile ? `<span class="cap-chip">🖼 立ち絵</span>` : ""}${a.supports_render_voice ? `<span class="cap-chip">🎙 専用声</span>` : ""}`;
+    const leaseBadge = a.supports_stage_participation
+      ? state.mascotLeaseActive[a.participant_id] === false
+        ? `<span class="cap-chip" title="マスコット側で単体表示へ復帰しました。🔄 で舞台参加を再開できます">🔓 単体復帰中</span>`
+        : `<span class="cap-chip">🎭 舞台参加中</span>`
+      : "";
+    const capBadges = `${a.supports_stage_profile ? `<span class="cap-chip">🖼 立ち絵</span>` : ""}${a.supports_render_voice ? `<span class="cap-chip">🎙 専用声</span>` : ""}${leaseBadge}`;
     row.innerHTML = `
       <div>
         <strong>${escapeHtml(a.display_name)}</strong> (${escapeHtml(a.tool_prefix)})${capBadges}<br>
@@ -324,9 +331,22 @@ function renderParticipantsSidebar(): void {
     const ttsOn =
       state.speechConfig.participants[p.participant_id] ?? p.permissions.tts_enabled;
     const isExternal = p.client_kind !== "local_demo";
+    const mascotAdapter = state.mascotAdapters.find((a) => a.participant_id === p.participant_id);
+    const leaseReleased = Boolean(
+      mascotAdapter?.supports_stage_participation &&
+        state.mascotLeaseActive[p.participant_id] === false,
+    );
+    const leaseActive = Boolean(
+      mascotAdapter?.supports_stage_participation &&
+        state.mascotLeaseActive[p.participant_id] !== false,
+    );
     const badgeHtml =
       p.client_kind === "mascot"
-        ? `<span class="perm-badge approved">🤖 MCP</span>`
+        ? leaseReleased
+          ? `<span class="perm-badge observer" title="マスコット側でデスクトップ単体へ復帰しています">🔓 単体復帰中</span><button type="button" class="btn-mini" data-rejoin-mascot="${escapeHtml(p.participant_id)}" title="マスコットを再び舞台へ参加させます（単体非表示・二重発話抑止）">🔄 舞台へ戻す</button>`
+          : leaseActive
+            ? `<span class="perm-badge approved">🤖 MCP</span><span class="perm-badge approved">🎭 舞台参加中</span>`
+            : `<span class="perm-badge approved">🤖 MCP</span>`
         : isExternal
           ? p.permissions.can_post
             ? `<span class="perm-badge approved">✍ 投稿可</span>`
@@ -422,15 +442,22 @@ function getStageStatusText(p: Participant): { text: string; isSpeaking: boolean
   const isSpeaking = speakingId === p.participant_id || p.presence === "speaking";
   const isWaitingReply =
     activeRelaySpeaker === p.participant_id && state.relayStatus.phase === "waiting_reply";
+  const mascotAdapter = state.mascotAdapters.find((a) => a.participant_id === p.participant_id);
+  const leaseReleased = Boolean(
+    mascotAdapter?.supports_stage_participation &&
+      state.mascotLeaseActive[p.participant_id] === false,
+  );
   const text = isSpeaking
     ? "🔊 発話中…"
     : isWaitingReply
       ? `⏳ 返信待ち中 (${state.relayStatus.waiting_elapsed_secs ?? 0}s)`
-      : p.presence === "online"
-        ? p.client_kind !== "local_demo" && !p.permissions.can_post
-          ? "👀 参照のみ（承認待ち）"
-          : "● 待機中（オンライン）"
-        : `○ ${p.presence}`;
+      : leaseReleased
+        ? "🔓 単体復帰中（🔄で舞台へ戻せます）"
+        : p.presence === "online"
+          ? p.client_kind !== "local_demo" && !p.permissions.can_post
+            ? "👀 参照のみ（承認待ち）"
+            : "● 待機中（オンライン）"
+          : `○ ${p.presence}`;
   return { text, isSpeaking };
 }
 
@@ -768,7 +795,7 @@ function renderTopbarStatus(): void {
   els.btnReplayToggle.textContent = replayRunning ? "🎞 振り返り中…" : "🎞 振り返り再生";
   els.btnExportHtml.disabled = !state.currentThread;
   els.queuePill.textContent = `キュー ${state.speechStatus.queue_len} / ${state.speechStatus.max_queue_len}`;
-  els.relayRoundPill.textContent = `往復 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds}`;
+  els.relayRoundPill.textContent = `各 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds} 回`;
 
   if (replayRunning) {
     els.stageStatePill.textContent = state.replay.playing
@@ -1328,6 +1355,7 @@ function bindEvents(): void {
       const extraCaps = [
         info.supports_stage_profile ? "立ち絵対応" : "",
         info.supports_render_voice ? "専用音声対応" : "",
+        info.supports_stage_participation ? "単体非表示・二重発話抑止" : "",
       ]
         .filter(Boolean)
         .join("・");
@@ -1338,6 +1366,22 @@ function bindEvents(): void {
       showMascotError(String(err));
     } finally {
       els.btnConnectMascot.disabled = false;
+    }
+  });
+
+  els.participantList.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement;
+    const rejoinPid = target.dataset.rejoinMascot;
+    if (!rejoinPid) return;
+    showMascotError(null);
+    try {
+      const updated = await invoke<Participant>("refresh_mascot_profile", {
+        participantId: rejoinPid,
+      });
+      await syncAvatarCacheForParticipant(updated);
+      showNotice(`マスコット「${updated.display_name}」を再び舞台へ戻しました（単体非表示・二重発話抑止）`);
+    } catch (err) {
+      showNotice(`舞台への再参加に失敗しました: ${String(err)}`);
     }
   });
 
@@ -1606,7 +1650,27 @@ async function subscribeTauriEvents(): Promise<void> {
   await listen<MascotAdapterPublicInfo[]>("stage:mascot_adapters_updated", (ev) => {
     state.mascotAdapters = ev.payload;
     renderMascotAdapterList();
+    renderParticipantsSidebar();
+    renderStage();
   });
+
+  await listen<{ participant_id: string; active: boolean; reason?: string | null }>(
+    "stage:mascot_lease_changed",
+    (ev) => {
+      const { participant_id, active } = ev.payload;
+      state.mascotLeaseActive[participant_id] = active;
+      renderMascotAdapterList();
+      renderParticipantsSidebar();
+      renderStage();
+      if (!active) {
+        const adapter = state.mascotAdapters.find((a) => a.participant_id === participant_id);
+        const name = adapter?.display_name ?? participant_id;
+        showNotice(
+          `マスコット「${name}」はマスコット側（トレイ手動復帰・別セッション・連携OFF等）で単体表示へ戻りました。舞台へ戻すには「🔄 舞台へ戻す」を押してください`,
+        );
+      }
+    },
+  );
 
   await listen<PostApprovalRequestEvent>("stage:post_approval_requested", (ev) => {
     const req = ev.payload;
@@ -1708,6 +1772,13 @@ async function bootstrap(): Promise<void> {
   state.relayStatus = init.relay_status;
   state.mcpStatus = init.mcp_status ?? null;
   state.mascotAdapters = init.mascot_adapters;
+  const activeLeaseSet = new Set(init.active_mascot_leases ?? []);
+  state.mascotLeaseActive = {};
+  for (const a of state.mascotAdapters) {
+    if (a.supports_stage_participation) {
+      state.mascotLeaseActive[a.participant_id] = activeLeaseSet.has(a.participant_id);
+    }
+  }
   state.demoRunning = init.demo_running;
 
   els.dataDirNote.textContent = `JSONL正本保存先: ${state.dataDir}`;

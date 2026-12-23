@@ -71,7 +71,7 @@ pub fn build_relay_prompt(
             .collect::<Vec<_>>()
             .join(" / ");
         let mut s = format!(
-            "【AI on Stage 会話リレー開始（最大{}往復）】\n\
+            "【AI on Stage 会話リレー開始（各参加者 最大{}回）】\n\
 あなた（{}）は舞台の参加者としてお題について会話します。以下のルールを厳守してください。\n\
 - 他の参加者へ続けて返してほしい時だけ、返信の1行目に相手の合図（{}）を完全一致で1行だけ書いてください。\n\
 - 1行目は完全一致のみ有効です（前後の空白・句読点・装飾・引用符は付けないでください）。\n\
@@ -83,12 +83,12 @@ pub fn build_relay_prompt(
         );
         if let Some(body) = incoming_body {
             s.push_str(&format!(
-                "\n\n【{}（{}）からの発言（{}/{}往復）】\n{}",
+                "\n\n【{}（{}）からの発言（{}/{}巡目）】\n{}",
                 partner_name, partner_id, round, max_rounds, body
             ));
         } else {
             s.push_str(&format!(
-                "\n\nあなたは先攻です（1/{}往復）。まずはお題について話し始めてください。",
+                "\n\nあなたは先攻です（1/{}巡目）。まずはお題について話し始めてください。",
                 max_rounds
             ));
         }
@@ -96,7 +96,7 @@ pub fn build_relay_prompt(
     } else {
         let body = incoming_body.unwrap_or(topic);
         format!(
-            "【{}（{}）からの返信（{}/{}往復）】\n{}",
+            "【{}（{}）からの返信（{}/{}巡目）】\n{}",
             partner_name, partner_id, round, max_rounds, body
         )
     }
