@@ -144,13 +144,15 @@ pub struct ThreadSummary {
     pub created_at: String,
 }
 
-pub const SCENE_SCHEMA_VERSION: u32 = 1;
+pub const SCENE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_SCENE_BACKGROUND_KIND: &str = "preset";
 pub const DEFAULT_SCENE_BACKGROUND_ID: &str = "preset_stage_dark";
 pub const DEFAULT_SCENE_DIM_OVERRIDE: &str = "auto";
+pub const DEFAULT_SCENE_BLUR_OVERRIDE: &str = "off";
 pub const DEFAULT_SCENE_SPEECH_MODE: &str = "subtitle";
+pub const DEFAULT_SCENE_LAYOUT_PRESET: &str = "auto_even";
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SceneChangedRecord {
     pub seq: u64,
     pub thread_id: String,
@@ -160,7 +162,15 @@ pub struct SceneChangedRecord {
     pub background_id: String,
     #[serde(default = "default_dim_override_string")]
     pub dim_override: String,
+    #[serde(default = "default_blur_override_string")]
+    pub blur_override: String,
     pub speech_display_mode: String,
+    #[serde(default = "default_layout_preset_string")]
+    pub layout_preset: String,
+    #[serde(default)]
+    pub cast_placements: Vec<crate::scene_layouts::CastPlacement>,
+    #[serde(default)]
+    pub log_layout: crate::scene_layouts::LogPanelLayout,
     #[serde(default)]
     pub actor: String,
     pub created_at: String,
@@ -174,13 +184,25 @@ fn default_dim_override_string() -> String {
     DEFAULT_SCENE_DIM_OVERRIDE.to_string()
 }
 
+fn default_blur_override_string() -> String {
+    DEFAULT_SCENE_BLUR_OVERRIDE.to_string()
+}
+
+fn default_layout_preset_string() -> String {
+    DEFAULT_SCENE_LAYOUT_PRESET.to_string()
+}
+
 #[derive(Clone, Debug)]
 pub struct NewSceneChangeInput {
     pub thread_id: String,
     pub background_kind: String,
     pub background_id: String,
     pub dim_override: String,
+    pub blur_override: String,
     pub speech_display_mode: String,
+    pub layout_preset: String,
+    pub cast_placements: Vec<crate::scene_layouts::CastPlacement>,
+    pub log_layout: crate::scene_layouts::LogPanelLayout,
     pub actor: String,
 }
 
@@ -631,9 +653,10 @@ impl ConversationStore {
         let kind = match input.background_kind.trim().to_ascii_lowercase().as_str() {
             "preset" => "preset".to_string(),
             "user" => "user".to_string(),
+            "user_video" => "user_video".to_string(),
             other => {
                 return Err(format!(
-                    "不正な background_kind です（preset / user のみ許可）: '{}'",
+                    "不正な background_kind です（preset / user / user_video のみ許可）: '{}'",
                     other
                 ))
             }
@@ -654,6 +677,7 @@ impl ConversationStore {
                 ))
             }
         };
+        let blur = crate::scene_layouts::normalize_blur_override(&input.blur_override)?;
         let speech_mode = match input.speech_display_mode.trim().to_ascii_lowercase().as_str() {
             "bubble" => "bubble".to_string(),
             "subtitle" => "subtitle".to_string(),
@@ -664,6 +688,9 @@ impl ConversationStore {
                 ))
             }
         };
+        let layout_preset = crate::scene_layouts::normalize_layout_preset(&input.layout_preset)?;
+        let cast_placements = crate::scene_layouts::sanitize_cast_placements(input.cast_placements);
+        let log_layout = input.log_layout.sanitized();
         let actor: String = input
             .actor
             .trim()
@@ -715,7 +742,11 @@ impl ConversationStore {
             if prev.background_kind == kind
                 && prev.background_id == bg_id
                 && prev.dim_override == dim
+                && prev.blur_override == blur
                 && prev.speech_display_mode == speech_mode
+                && prev.layout_preset == layout_preset
+                && prev.cast_placements == cast_placements
+                && prev.log_layout == log_layout
             {
                 return Ok((prev, false));
             }
@@ -730,7 +761,11 @@ impl ConversationStore {
             background_kind: kind,
             background_id: bg_id,
             dim_override: dim,
+            blur_override: blur,
             speech_display_mode: speech_mode,
+            layout_preset,
+            cast_placements,
+            log_layout,
             actor,
             created_at: created_at.clone(),
         };
@@ -743,7 +778,11 @@ impl ConversationStore {
             "background_kind": rec.background_kind,
             "background_id": rec.background_id,
             "dim_override": rec.dim_override,
+            "blur_override": rec.blur_override,
             "speech_display_mode": rec.speech_display_mode,
+            "layout_preset": rec.layout_preset,
+            "cast_placements": rec.cast_placements,
+            "log_layout": rec.log_layout,
             "actor": rec.actor,
             "created_at": created_at,
         });
@@ -1535,12 +1574,31 @@ mod tests {
                 background_kind: "preset".to_string(),
                 background_id: "preset_daylight_sky".to_string(),
                 dim_override: "auto".to_string(),
+                blur_override: "off".to_string(),
                 speech_display_mode: "bubble".to_string(),
+                layout_preset: "custom".to_string(),
+                cast_placements: vec![crate::scene_layouts::CastPlacement {
+                    participant_id: "p_mio".to_string(),
+                    display_name_hint: Some("ミオ".to_string()),
+                    x_pct: 0.32,
+                    y_pct: 0.90,
+                    scale: 1.15,
+                    z_index: 3,
+                }],
+                log_layout: crate::scene_layouts::LogPanelLayout {
+                    mode: "dock_left".to_string(),
+                    open: true,
+                    dock_size: 360,
+                    ..Default::default()
+                },
                 actor: "human".to_string(),
             })
             .unwrap();
         assert!(written1);
         assert_eq!(s1.seq, 2);
+        assert_eq!(s1.blur_override, "off");
+        assert_eq!(s1.layout_preset, "custom");
+        assert_eq!(s1.log_layout.mode, "dock_left");
 
         // 同一内容の連打は追記スキップされ JSONL が増えない
         let (s1_dup, written_dup) = store
@@ -1549,7 +1607,23 @@ mod tests {
                 background_kind: "preset".to_string(),
                 background_id: "preset_daylight_sky".to_string(),
                 dim_override: "auto".to_string(),
+                blur_override: "off".to_string(),
                 speech_display_mode: "bubble".to_string(),
+                layout_preset: "custom".to_string(),
+                cast_placements: vec![crate::scene_layouts::CastPlacement {
+                    participant_id: "p_mio".to_string(),
+                    display_name_hint: Some("ミオ".to_string()),
+                    x_pct: 0.32,
+                    y_pct: 0.90,
+                    scale: 1.15,
+                    z_index: 3,
+                }],
+                log_layout: crate::scene_layouts::LogPanelLayout {
+                    mode: "dock_left".to_string(),
+                    open: true,
+                    dock_size: 360,
+                    ..Default::default()
+                },
                 actor: "human".to_string(),
             })
             .unwrap();
@@ -1563,7 +1637,11 @@ mod tests {
                 background_kind: "user".to_string(),
                 background_id: "../etc/passwd".to_string(),
                 dim_override: "auto".to_string(),
+                blur_override: "off".to_string(),
                 speech_display_mode: "bubble".to_string(),
+                layout_preset: "auto_even".to_string(),
+                cast_placements: vec![],
+                log_layout: crate::scene_layouts::LogPanelLayout::default(),
                 actor: "human".to_string(),
             })
             .is_err());

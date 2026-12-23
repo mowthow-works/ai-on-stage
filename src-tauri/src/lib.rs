@@ -6,16 +6,18 @@ use stage_audio::{
 };
 use stage_core::export_html::{export_thread_to_html_file, ExportHtmlSummary};
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
+use stage_core::scene_layouts::{CastPlacement, LogPanelLayout};
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{
     ConversationStore, NewPostInput, NewSceneChangeInput, PostRecord, ThreadDetail, ThreadSummary,
-    DEFAULT_SCENE_BACKGROUND_ID, DEFAULT_SCENE_BACKGROUND_KIND, DEFAULT_SCENE_DIM_OVERRIDE,
-    DEFAULT_SCENE_SPEECH_MODE,
+    DEFAULT_SCENE_BACKGROUND_ID, DEFAULT_SCENE_BACKGROUND_KIND, DEFAULT_SCENE_BLUR_OVERRIDE,
+    DEFAULT_SCENE_DIM_OVERRIDE, DEFAULT_SCENE_LAYOUT_PRESET, DEFAULT_SCENE_SPEECH_MODE,
 };
 use stage_core::timeline::{build_replay_timeline, ParticipantVisualMeta, ReplayTimeline};
 use stage_core::{
     default_adapters_path, default_avatar_cache_dir, default_background_cache_dir,
-    default_exports_dir, default_mcp_info_path, default_threads_dir, DEFAULT_MAX_ROUNDS,
+    default_exports_dir, default_mcp_info_path, default_scene_layouts_path, default_threads_dir,
+    DEFAULT_MAX_ROUNDS,
 };
 use stage_mcp::server::{
     start_mcp_http_server, McpPublicStatus, McpServerConfig, McpServerEvent, McpServerHandle,
@@ -1035,7 +1037,13 @@ pub struct InitialScenePayload {
     pub background_kind: Option<String>,
     pub background_id: Option<String>,
     pub dim_override: Option<String>,
+    pub blur_override: Option<String>,
     pub speech_display_mode: Option<String>,
+    pub layout_preset: Option<String>,
+    #[serde(default)]
+    pub cast_placements: Vec<CastPlacement>,
+    #[serde(default)]
+    pub log_layout: LogPanelLayout,
 }
 
 #[tauri::command]
@@ -1098,16 +1106,36 @@ fn create_thread(
         .as_ref()
         .and_then(|s| s.dim_override.clone())
         .unwrap_or_else(|| DEFAULT_SCENE_DIM_OVERRIDE.to_string());
+    let init_blur = initial_scene
+        .as_ref()
+        .and_then(|s| s.blur_override.clone())
+        .unwrap_or_else(|| DEFAULT_SCENE_BLUR_OVERRIDE.to_string());
     let init_speech = initial_scene
         .as_ref()
         .and_then(|s| s.speech_display_mode.clone())
         .unwrap_or_else(|| DEFAULT_SCENE_SPEECH_MODE.to_string());
+    let init_layout_preset = initial_scene
+        .as_ref()
+        .and_then(|s| s.layout_preset.clone())
+        .unwrap_or_else(|| DEFAULT_SCENE_LAYOUT_PRESET.to_string());
+    let init_cast_placements = initial_scene
+        .as_ref()
+        .map(|s| s.cast_placements.clone())
+        .unwrap_or_default();
+    let init_log_layout = initial_scene
+        .as_ref()
+        .map(|s| s.log_layout.clone())
+        .unwrap_or_default();
     let _ = state.store.append_scene_changed(NewSceneChangeInput {
         thread_id: meta.thread_id.clone(),
         background_kind: init_bg_kind,
         background_id: init_bg_id,
         dim_override: init_dim,
+        blur_override: init_blur,
         speech_display_mode: init_speech,
+        layout_preset: init_layout_preset,
+        cast_placements: init_cast_placements,
+        log_layout: init_log_layout,
         actor: "system".to_string(),
     });
 
@@ -1536,6 +1564,7 @@ pub fn run() {
                     preferred_port: DEFAULT_MCP_PORT,
                     info_file_path: Some(default_mcp_info_path()),
                     background_cache_dir: Some(default_background_cache_dir()),
+                    scene_layouts_path: Some(default_scene_layouts_path()),
                     presence_ttl_secs: 30,
                     pacer_config: RatePacerConfig::production(),
                 },

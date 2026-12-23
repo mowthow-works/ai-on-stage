@@ -8,8 +8,14 @@ use crate::{
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use stage_core::background_cache::BackgroundCacheStore;
+use stage_core::background_cache::{
+    BackgroundCacheStore, MAX_BACKGROUND_BYTES, MAX_BACKGROUND_VIDEO_BYTES,
+    MAX_BACKGROUND_VIDEO_DURATION_SECS, MAX_BACKGROUND_VIDEO_HEIGHT, MAX_BACKGROUND_VIDEO_WIDTH,
+};
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
+use stage_core::scene_layouts::{
+    CastPlacement, LogPanelLayout, SavedSceneLayout, SceneLayoutStore,
+};
 use stage_core::store::{
     ConversationStore, NewPostInput, NewSceneChangeInput, PostRecord, SceneChangedRecord,
 };
@@ -30,6 +36,7 @@ use uuid::Uuid;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_UI_UPLOAD_BODY_BYTES: usize = 8 * 1024 * 1024; // 5MB 画像の Base64 + JSON ラッパ上限
+const MAX_UI_VIDEO_UPLOAD_BODY_BYTES: usize = 26 * 1024 * 1024; // 25MB 動画 raw binary 上限
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerInfo {
@@ -80,6 +87,7 @@ pub struct McpServerConfig {
     pub preferred_port: u16,
     pub info_file_path: Option<PathBuf>,
     pub background_cache_dir: Option<PathBuf>,
+    pub scene_layouts_path: Option<PathBuf>,
     pub presence_ttl_secs: i64,
     pub pacer_config: RatePacerConfig,
 }
@@ -90,6 +98,7 @@ impl Default for McpServerConfig {
             preferred_port: DEFAULT_MCP_PORT,
             info_file_path: None,
             background_cache_dir: None,
+            scene_layouts_path: None,
             presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
             pacer_config: RatePacerConfig::production(),
         }
@@ -165,6 +174,7 @@ struct ServerContext {
     ui_auth_token: String,
     store: ConversationStore,
     background_cache: BackgroundCacheStore,
+    scene_layouts: SceneLayoutStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
@@ -244,6 +254,11 @@ pub async fn start_mcp_http_server(
             .background_cache_dir
             .unwrap_or_else(stage_core::default_background_cache_dir),
     );
+    let scene_layouts = SceneLayoutStore::new(
+        config
+            .scene_layouts_path
+            .unwrap_or_else(stage_core::default_scene_layouts_path),
+    );
     let info = McpServerInfo {
         pid: std::process::id(),
         port,
@@ -264,6 +279,7 @@ pub async fn start_mcp_http_server(
         ui_auth_token: ui_auth_token.clone(),
         store: store.clone(),
         background_cache,
+        scene_layouts,
         registry: Arc::clone(&registry),
         pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
         pacer_config: config.pacer_config,
@@ -475,10 +491,12 @@ async fn read_http_request(
     }
 
     let path_only = target.split('?').next().unwrap_or("/");
-    let max_body = if method == "POST" && path_only == "/api/v1/backgrounds" {
-        MAX_UI_UPLOAD_BODY_BYTES
+    let (max_body, body_timeout_secs) = if method == "POST" && path_only == "/api/v1/backgrounds/video" {
+        (MAX_UI_VIDEO_UPLOAD_BODY_BYTES, 30)
+    } else if method == "POST" && path_only == "/api/v1/backgrounds" {
+        (MAX_UI_UPLOAD_BODY_BYTES, 15)
     } else {
-        MAX_HTTP_BODY_BYTES
+        (MAX_HTTP_BODY_BYTES, 10)
     };
 
     let mut body = Vec::new();
@@ -492,10 +510,13 @@ async fn read_http_request(
         }
         if cl > 0 {
             body.resize(cl, 0);
-            tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut body))
-                .await
-                .map_err(|_| (408, "Body Timeout"))?
-                .map_err(|_| (400, "Body Read Error"))?;
+            tokio::time::timeout(
+                Duration::from_secs(body_timeout_secs),
+                reader.read_exact(&mut body),
+            )
+            .await
+            .map_err(|_| (408, "Body Timeout"))?
+            .map_err(|_| (400, "Body Read Error"))?;
         }
     }
 
@@ -508,7 +529,7 @@ fn format_cors_headers(cors_origin: Option<&str>, is_preflight: bool) -> String 
     };
     if is_preflight {
         format!(
-            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\n",
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Range, X-Background-Label, X-Video-Width, X-Video-Height, X-Video-Duration-Ms\r\nAccess-Control-Max-Age: 600\r\n",
             orig
         )
     } else {
@@ -548,18 +569,77 @@ async fn write_binary_response_with_cors(
     stream: &mut TcpStream,
     mime: &str,
     bytes: &[u8],
+    range_header: Option<&str>,
     cors_origin: Option<&str>,
 ) {
     let cors = format_cors_headers(cors_origin, false);
+    let total = bytes.len();
+    if let Some(rh) = range_header {
+        if let Some(spec) = rh.trim().strip_prefix("bytes=") {
+            if !spec.contains(',') {
+                if let Some((start_s, end_s)) = spec.split_once('-') {
+                    if let Ok(start) = start_s.trim().parse::<usize>() {
+                        if start < total {
+                            let end = if end_s.trim().is_empty() {
+                                total - 1
+                            } else {
+                                end_s
+                                    .trim()
+                                    .parse::<usize>()
+                                    .unwrap_or(total - 1)
+                                    .min(total - 1)
+                            };
+                            if end >= start {
+                                let slice = &bytes[start..=end];
+                                let head = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\n{}Cache-Control: private, max-age=3600\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                                    mime,
+                                    slice.len(),
+                                    start,
+                                    end,
+                                    total,
+                                    cors
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                                let _ = stream.flush().await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: private, max-age=3600\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{}Cache-Control: private, max-age=3600\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         mime,
-        bytes.len(),
+        total,
         cors
     );
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(bytes).await;
     let _ = stream.flush().await;
+}
+
+fn percent_decode_basic(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
 async fn handle_ui_api(
@@ -616,14 +696,23 @@ async fn handle_ui_api(
             200,
             "OK",
             &json!({
-                "schema_version": 1,
+                "schema_version": 2,
                 "runtime_mode": "local_tauri",
                 "capabilities": {
                     "scene_http_api": true,
                     "user_background_upload": true,
+                    "video_background_upload": true,
+                    "scene_layout_persistence": true,
                     "local_mascot_lease": true,
                     "native_download_dir": true,
                     "window_exit_auto_leave": true
+                },
+                "limits": {
+                    "max_image_bytes": MAX_BACKGROUND_BYTES,
+                    "max_video_bytes": MAX_BACKGROUND_VIDEO_BYTES,
+                    "max_video_width": MAX_BACKGROUND_VIDEO_WIDTH,
+                    "max_video_height": MAX_BACKGROUND_VIDEO_HEIGHT,
+                    "max_video_duration_secs": MAX_BACKGROUND_VIDEO_DURATION_SECS
                 }
             }),
             cors_origin.as_deref(),
@@ -642,6 +731,49 @@ async fn handle_ui_api(
             cors_origin.as_deref(),
         )
         .await;
+        return;
+    }
+
+    if method == "POST" && path == "/api/v1/backgrounds/video" {
+        let label = headers
+            .get("x-background-label")
+            .map(|s| percent_decode_basic(s))
+            .unwrap_or_else(|| "背景動画".to_string());
+        let width = headers
+            .get("x-video-width")
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let height = headers
+            .get("x-video-height")
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let duration_ms = headers
+            .get("x-video-duration-ms")
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        match ctx
+            .background_cache
+            .store_user_video(body, &label, width, height, duration_ms)
+        {
+            Ok(item) => {
+                write_json_response_with_cors(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({ "item": item }),
+                    cors_origin.as_deref(),
+                )
+                .await;
+            }
+            Err(err) => {
+                write_json_response_with_cors(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": err }),
+                    cors_origin.as_deref(),
+                )
+                .await;
+            }
+        }
         return;
     }
 
@@ -696,12 +828,14 @@ async fn handle_ui_api(
     if method == "GET" {
         if let Some(bg_id) = path.strip_prefix("/api/v1/backgrounds/") {
             if !bg_id.is_empty() && !bg_id.contains('/') {
-                match ctx.background_cache.load_user_image(bg_id) {
+                match ctx.background_cache.load_user_media(bg_id) {
                     Ok((bytes, mime)) => {
+                        let range_hdr = headers.get("range").map(|s| s.as_str());
                         write_binary_response_with_cors(
                             stream,
                             &mime,
                             &bytes,
+                            range_hdr,
                             cors_origin.as_deref(),
                         )
                         .await;
@@ -711,6 +845,126 @@ async fn handle_ui_api(
                             stream,
                             404,
                             "Not Found",
+                            &json!({ "error": err }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    if method == "GET" && path == "/api/v1/scene-layouts" {
+        let layouts = ctx.scene_layouts.list();
+        write_json_response_with_cors(
+            stream,
+            200,
+            "OK",
+            &json!({ "layouts": layouts }),
+            cors_origin.as_deref(),
+        )
+        .await;
+        return;
+    }
+
+    if let Some(raw_key) = path.strip_prefix("/api/v1/scene-layouts/") {
+        if !raw_key.is_empty() && !raw_key.contains('/') {
+            let scene_key = percent_decode_basic(raw_key);
+            if method == "PUT" {
+                let parsed: Value = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_json_response_with_cors(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": format!("JSON parse error: {}", e) }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let dim_override = parsed
+                    .get("dim_override")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto")
+                    .to_string();
+                let blur_override = parsed
+                    .get("blur_override")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("off")
+                    .to_string();
+                let speech_display_mode = parsed
+                    .get("speech_display_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("subtitle")
+                    .to_string();
+                let layout_preset = parsed
+                    .get("layout_preset")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto_even")
+                    .to_string();
+                let cast_placements: Vec<CastPlacement> = parsed
+                    .get("cast_placements")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let log_layout: LogPanelLayout = parsed
+                    .get("log_layout")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                match ctx.scene_layouts.upsert(SavedSceneLayout {
+                    scene_key,
+                    dim_override,
+                    blur_override,
+                    speech_display_mode,
+                    layout_preset,
+                    cast_placements,
+                    log_layout,
+                    updated_at: String::new(),
+                }) {
+                    Ok(layout) => {
+                        write_json_response_with_cors(
+                            stream,
+                            200,
+                            "OK",
+                            &json!({ "layout": layout }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        write_json_response_with_cors(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": err }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+            if method == "DELETE" {
+                match ctx.scene_layouts.delete(&scene_key) {
+                    Ok(removed) => {
+                        write_json_response_with_cors(
+                            stream,
+                            200,
+                            "OK",
+                            &json!({ "removed": removed }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        write_json_response_with_cors(
+                            stream,
+                            400,
+                            "Bad Request",
                             &json!({ "error": err }),
                             cors_origin.as_deref(),
                         )
@@ -755,11 +1009,29 @@ async fn handle_ui_api(
                         .and_then(|v| v.as_str())
                         .unwrap_or("auto")
                         .to_string();
+                    let blur_override = parsed
+                        .get("blur_override")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("off")
+                        .to_string();
                     let speech_display_mode = parsed
                         .get("speech_display_mode")
                         .and_then(|v| v.as_str())
                         .unwrap_or("subtitle")
                         .to_string();
+                    let layout_preset = parsed
+                        .get("layout_preset")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("auto_even")
+                        .to_string();
+                    let cast_placements: Vec<CastPlacement> = parsed
+                        .get("cast_placements")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let log_layout: LogPanelLayout = parsed
+                        .get("log_layout")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
                     let actor = parsed
                         .get("actor")
                         .and_then(|v| v.as_str())
@@ -771,7 +1043,11 @@ async fn handle_ui_api(
                         background_kind,
                         background_id,
                         dim_override,
+                        blur_override,
                         speech_display_mode,
+                        layout_preset,
+                        cast_placements,
+                        log_layout,
                         actor,
                     }) {
                         Ok((rec, written)) => {
@@ -1491,6 +1767,7 @@ mod tests {
                 preferred_port: 0,
                 info_file_path: Some(info_path.clone()),
                 background_cache_dir: Some(dir.join("backgrounds")),
+                scene_layouts_path: Some(dir.join("scene_layouts.json")),
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig {
                     min_interval: Duration::from_secs(10),
@@ -1943,6 +2220,79 @@ mod tests {
         .await;
         assert_eq!(code_sc2, 200);
         assert_eq!(sc2_json["written"], false);
+
+        // 9g. 場面別レイアウト保存・取得・削除（MCP トークンは 401 拒否）
+        let (code_sl_mcp, _) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/scene-layouts",
+            &host,
+            None,
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_sl_mcp, 401);
+
+        let (code_sl_put, sl_put_json) = raw_http_call(
+            port,
+            "PUT",
+            "/api/v1/scene-layouts/preset%3Apreset_warm_lounge",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            Some(&json!({
+                "dim_override": "auto",
+                "blur_override": "light",
+                "speech_display_mode": "bubble",
+                "layout_preset": "custom",
+                "cast_placements": [{
+                    "participant_id": "p_mio",
+                    "display_name_hint": "ミオ",
+                    "x_pct": 0.30,
+                    "y_pct": 0.90,
+                    "scale": 1.1,
+                    "z_index": 3
+                }],
+                "log_layout": {
+                    "mode": "dock_left",
+                    "open": true,
+                    "dock_size": 340
+                }
+            })),
+        )
+        .await;
+        assert_eq!(code_sl_put, 200);
+        assert_eq!(sl_put_json["layout"]["log_layout"]["mode"], "dock_left");
+
+        let (code_sl_get, sl_get_json) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/scene-layouts",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_sl_get, 200);
+        assert_eq!(
+            sl_get_json["layouts"]["preset:preset_warm_lounge"]["blur_override"],
+            "light"
+        );
+
+        let (code_sl_del, sl_del_json) = raw_http_call(
+            port,
+            "DELETE",
+            "/api/v1/scene-layouts/preset%3Apreset_warm_lounge",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_sl_del, 200);
+        assert_eq!(sl_del_json["removed"], true);
 
         // 10. シャットダウンで mcp_server.json が削除される
         handle.shutdown();

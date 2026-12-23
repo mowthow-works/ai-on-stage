@@ -10,6 +10,15 @@ import {
   sampleLipSyncLevel,
 } from "../../ui/src/replay/helpers";
 import {
+  alignCastPlacements,
+  clampLogPanelLayout,
+  computeAutoCastPlacements,
+  DEFAULT_LOG_PANEL_LAYOUT,
+  detectLogDockZone,
+  resolveCastPlacements,
+  snapPctToGrid,
+} from "../../ui/src/scene/layout";
+import {
   computeLuminanceMetrics,
   evaluateBackdropTreatment,
 } from "../../ui/src/scene/luminance";
@@ -153,7 +162,13 @@ describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scen
     const brightAuto = evaluateBackdropTreatment(brightMetrics, "auto");
     expect(brightAuto.autoLevel).toBe("bright");
     expect(brightAuto.overlayOpacity).toBeGreaterThanOrEqual(0.5);
-    expect(brightAuto.blurPx).toBeGreaterThanOrEqual(4);
+    // Issue #6 磨き込み: 暗転のみ自動既定（ぼかしは手動 off=0px）
+    expect(brightAuto.blurPx).toBe(0);
+    expect(evaluateBackdropTreatment(brightMetrics, "auto", "light").blurPx).toBeCloseTo(2.5);
+    expect(evaluateBackdropTreatment(brightMetrics, "auto", "strong").blurPx).toBe(6);
+    // 動画は動き抑制のため +0.08 下駄履き（dim=off 時は 0 のまま）
+    expect(evaluateBackdropTreatment(brightMetrics, "auto", "off", true).overlayOpacity).toBeCloseTo(0.64);
+    expect(evaluateBackdropTreatment(brightMetrics, "off", "off", true).overlayOpacity).toBe(0);
 
     // 全体は暗い夜景（90% が暗部）だが上位 10% が真っ白 → top10L が効いて強暗転
     const mixedRgba = new Uint8ClampedArray(100 * 4);
@@ -178,7 +193,7 @@ describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scen
 
     // 手動上書き
     expect(evaluateBackdropTreatment(brightMetrics, "off").overlayOpacity).toBe(0);
-    expect(evaluateBackdropTreatment(brightMetrics, "light").overlayOpacity).toBeCloseTo(0.22);
+    expect(evaluateBackdropTreatment(brightMetrics, "light").overlayOpacity).toBeCloseTo(0.24);
     expect(evaluateBackdropTreatment(brightMetrics, "strong").overlayOpacity).toBeCloseTo(0.62);
   });
 
@@ -209,18 +224,28 @@ describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scen
 
   it("resolves scene state deterministically across forward play and rewind seek", () => {
     const initial: SceneState = {
-      schema_version: 1,
+      schema_version: 2,
       background_kind: "preset",
       background_id: "preset_warm_lounge",
       dim_override: "auto",
+      blur_override: "off",
       speech_display_mode: "bubble",
+      layout_preset: "auto_even",
+      cast_placements: [],
+      log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT },
     };
     const mid: SceneState = {
-      schema_version: 1,
+      schema_version: 2,
       background_kind: "preset",
       background_id: "preset_daylight_sky",
       dim_override: "strong",
+      blur_override: "light",
       speech_display_mode: "subtitle",
+      layout_preset: "custom",
+      cast_placements: [
+        { participant_id: "p_mio", display_name_hint: "ミオ", x_pct: 0.25, y_pct: 0.9, scale: 1.2, z_index: 3 },
+      ],
+      log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT, mode: "floating" },
     };
     const events: TimelineSceneEvent[] = [
       { seq: 2, at_ms: 0, state: initial },
@@ -282,5 +307,66 @@ describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scen
       nextDismissedForSession: false,
       changed: false,
     });
+  });
+
+  it("resolves cast free placement with name fallback, clamps off-screen coords, snaps, aligns, and detects log dock zones", () => {
+    const trio = [
+      { participant_id: "p_mio", display_name: "ミオ" },
+      { participant_id: "p_yamato", display_name: "ヤマト" },
+      { participant_id: "p_lucky_new", display_name: "ラッキー" },
+    ];
+
+    const autoEven = computeAutoCastPlacements(trio, "auto_even");
+    expect(autoEven).toHaveLength(3);
+    expect(autoEven[0].x_pct).toBeLessThan(autoEven[1].x_pct);
+    expect(autoEven[1].x_pct).toBeLessThan(autoEven[2].x_pct);
+
+    const autoSpot = computeAutoCastPlacements(trio, "auto_spotlight");
+    expect(autoSpot[1].scale).toBeGreaterThan(autoSpot[0].scale);
+
+    // participant_id が変わっても display_name_hint で照合でき、新規参加者は自動補完されて誰も消えない
+    const resolved = resolveCastPlacements(trio, {
+      layout_preset: "custom",
+      cast_placements: [
+        { participant_id: "p_mio", display_name_hint: "ミオ", x_pct: -2, y_pct: 2, scale: 9, z_index: 99 },
+        { participant_id: "old_lucky_id", display_name_hint: "ラッキー", x_pct: 0.75, y_pct: 0.85, scale: 1.25, z_index: 5 },
+      ],
+    });
+    expect(resolved).toHaveLength(3);
+    expect(resolved[0].x_pct).toBe(0.08);
+    expect(resolved[0].y_pct).toBe(0.96);
+    expect(resolved[0].scale).toBe(1.8);
+    expect(resolved[0].z_index).toBe(20);
+    // ヤマトは未登録でも自動スロットへ補完
+    expect(resolved[1].participant_id).toBe("p_yamato");
+    // ラッキーは名前フォールバックで配置を引き継ぐ
+    expect(resolved[2].x_pct).toBe(0.75);
+    expect(resolved[2].scale).toBe(1.25);
+
+    // 5% スナップ & 整列
+    expect(snapPctToGrid(0.334, 0.05)).toBe(0.35);
+    const alignedH = alignCastPlacements(resolved, "horizontal");
+    expect(alignedH[0].y_pct).toBeCloseTo(alignedH[2].y_pct);
+    const alignedScale = alignCastPlacements(resolved, "uniform_scale");
+    expect(alignedScale[0].scale).toBeCloseTo(alignedScale[2].scale);
+
+    // ログドッキング端スナップ検出と画面内クランプ
+    const wsRect = { left: 0, top: 0, right: 1000, bottom: 700 };
+    expect(detectLogDockZone(30, 300, wsRect, 64)).toBe("dock_left");
+    expect(detectLogDockZone(960, 300, wsRect, 64)).toBe("dock_right");
+    expect(detectLogDockZone(500, 660, wsRect, 64)).toBe("dock_bottom");
+    expect(detectLogDockZone(500, 300, wsRect, 64)).toBeNull();
+
+    const clampedLog = clampLogPanelLayout({
+      mode: "floating",
+      open: true,
+      dock_size: 50,
+      float_x_pct: 0.99,
+      float_y_pct: 0.99,
+      float_w_pct: 0.4,
+      float_h_pct: 0.4,
+    });
+    expect(clampedLog.float_x_pct + clampedLog.float_w_pct).toBeLessThanOrEqual(0.981);
+    expect(clampedLog.float_y_pct + clampedLog.float_h_pct).toBeLessThanOrEqual(0.981);
   });
 });

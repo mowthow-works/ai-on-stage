@@ -1,31 +1,157 @@
+import { DEFAULT_LOG_PANEL_LAYOUT } from "../scene/layout";
 import type {
   BackgroundItem,
+  BackgroundKind,
+  SavedSceneLayout,
   SceneChangedRecord,
   SceneState,
   StageCapabilitiesResponse,
   UiBridgeInfo,
 } from "../types/stage";
 
-const MAX_BLOB_LRU_ENTRIES = 12;
+const MAX_IMAGE_BLOB_LRU_ENTRIES = 12;
+const MAX_VIDEO_BLOB_LRU_ENTRIES = 3;
+export const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+export const MAX_VIDEO_WIDTH = 1920;
+export const MAX_VIDEO_HEIGHT = 1080;
+export const MAX_VIDEO_DURATION_SECS = 60;
 
 export const DEFAULT_SCENE_STATE: SceneState = {
-  schema_version: 1,
+  schema_version: 2,
   background_kind: "preset",
   background_id: "preset_stage_dark",
   dim_override: "auto",
+  blur_override: "off",
   speech_display_mode: "subtitle",
+  layout_preset: "auto_even",
+  cast_placements: [],
+  log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT },
 };
 
+export interface ProbedVideoMeta {
+  width: number;
+  height: number;
+  durationMs: number;
+}
+
 /**
- * UI ↔ コア境界クライアント（Issue #4）。
+ * 選択された動画ファイルをアップロード前に一時 `<video>` で検証する（Issue #6 / Muse 指摘対応）。
+ * - WebView2 で再生できないコーデック（HEVC 等）や上限（25MB / Full HD 1920x1080 / 60秒）超過を事前拒否する。
+ * - 一時 ObjectURL は検証終了時に必ず `URL.revokeObjectURL` で解放する。
+ */
+export async function probeVideoPlayability(file: File): Promise<ProbedVideoMeta> {
+  if (file.size <= 0) {
+    throw new Error("動画ファイルが空です");
+  }
+  if (file.size > MAX_VIDEO_BYTES) {
+    throw new Error("背景動画サイズが上限（25 MB）を超過しています");
+  }
+  const lowerName = file.name.toLowerCase();
+  const isMp4 = file.type === "video/mp4" || lowerName.endsWith(".mp4");
+  const isWebm = file.type === "video/webm" || lowerName.endsWith(".webm");
+  if (!isMp4 && !isWebm) {
+    throw new Error("背景動画は MP4 または WebM 形式のみ対応しています");
+  }
+
+  const probeUrl = URL.createObjectURL(file);
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "metadata";
+
+  try {
+    const meta = await new Promise<ProbedVideoMeta>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(
+          new Error(
+            "背景動画のメタデータ読み込みがタイムアウトしました（非対応コーデックまたは破損ファイル）",
+          ),
+        );
+      }, 8000);
+
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        video.onloadeddata = null;
+        video.onloadedmetadata = null;
+        video.onerror = null;
+      };
+
+      const verifyAndResolve = () => {
+        const w = video.videoWidth || 0;
+        const h = video.videoHeight || 0;
+        const durSec = Number.isFinite(video.duration) ? video.duration : 0;
+        if (w <= 0 || h <= 0) {
+          cleanup();
+          reject(
+            new Error(
+              "このブラウザ（WebView2）では再生できない動画コーデックです（H.264 MP4 または VP8/VP9 WebM を使用してください）",
+            ),
+          );
+          return;
+        }
+        if (w > MAX_VIDEO_WIDTH || h > MAX_VIDEO_HEIGHT) {
+          cleanup();
+          reject(
+            new Error(
+              `背景動画の解像度（${w}x${h}）が上限（1920x1080 / Full HD）を超過しています`,
+            ),
+          );
+          return;
+        }
+        if (durSec > MAX_VIDEO_DURATION_SECS + 0.5) {
+          cleanup();
+          reject(
+            new Error(
+              `背景動画の長さ（${Math.ceil(durSec)}秒）が上限（${MAX_VIDEO_DURATION_SECS}秒）を超過しています`,
+            ),
+          );
+          return;
+        }
+        cleanup();
+        resolve({
+          width: w,
+          height: h,
+          durationMs: Math.max(0, Math.round(durSec * 1000)),
+        });
+      };
+
+      video.onloadeddata = verifyAndResolve;
+      video.onloadedmetadata = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          verifyAndResolve();
+        }
+      };
+      video.onerror = () => {
+        cleanup();
+        reject(
+          new Error(
+            "この環境では再生できない動画形式・コーデックです（H.264 MP4 または VP8/VP9 WebM を選択してください）",
+          ),
+        );
+      };
+      video.src = probeUrl;
+      video.load();
+    });
+    return meta;
+  } finally {
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(probeUrl);
+  }
+}
+
+/**
+ * UI ↔ コア境界クライアント（Issue #4 / #6）。
  * - `@tauri-apps/*` へ直接依存しない純粋 HTTP クライアント。
  * - UI 専用トークンは JS メモリのみに保持し、`localStorage` や URL クエリへは絶対に出さない。
- * - ユーザー背景画像は Bearer ヘッダ付き fetch → Blob URL 化し、軽量 LRU キャッシュで再利用・解放する。
+ * - ユーザー画像・動画は Bearer ヘッダ付き fetch → Blob URL 化し、種別別 LRU キャッシュで再利用・確実解放する。
  */
 export class StageClient {
   private readonly apiBaseUrl: string;
   private readonly uiAuthToken: string;
-  private readonly blobCache = new Map<string, string>();
+  private readonly imageBlobCache = new Map<string, string>();
+  private readonly videoBlobCache = new Map<string, string>();
   private readonly pendingBlobFetches = new Map<string, Promise<string | null>>();
 
   constructor(info: UiBridgeInfo) {
@@ -83,6 +209,33 @@ export class StageClient {
     return data.item;
   }
 
+  async uploadVideoBackground(file: File, meta: ProbedVideoMeta): Promise<BackgroundItem> {
+    const contentType =
+      file.type === "video/webm" || file.name.toLowerCase().endsWith(".webm")
+        ? "video/webm"
+        : "video/mp4";
+    const buf = await file.arrayBuffer();
+    const res = await fetch(`${this.apiBaseUrl}/api/v1/backgrounds/video`, {
+      method: "POST",
+      headers: this.authHeaders({
+        "Content-Type": contentType,
+        "X-Background-Label": encodeURIComponent(file.name || "背景動画"),
+        "X-Video-Width": String(meta.width),
+        "X-Video-Height": String(meta.height),
+        "X-Video-Duration-Ms": String(meta.durationMs),
+      }),
+      body: buf,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      item?: BackgroundItem;
+      error?: string;
+    };
+    if (!res.ok || !data.item) {
+      throw new Error(data.error ?? `背景動画アップロード失敗 (HTTP ${res.status})`);
+    }
+    return data.item;
+  }
+
   async setThreadScene(
     threadId: string,
     scene: SceneState,
@@ -97,7 +250,11 @@ export class StageClient {
           background_kind: scene.background_kind,
           background_id: scene.background_id,
           dim_override: scene.dim_override,
+          blur_override: scene.blur_override,
           speech_display_mode: scene.speech_display_mode,
+          layout_preset: scene.layout_preset,
+          cast_placements: scene.cast_placements,
+          log_layout: scene.log_layout,
           actor,
         }),
       },
@@ -113,16 +270,77 @@ export class StageClient {
     return { record: data.record, written: Boolean(data.written) };
   }
 
+  async listSceneLayouts(): Promise<Record<string, SavedSceneLayout>> {
+    const res = await fetch(`${this.apiBaseUrl}/api/v1/scene-layouts`, {
+      method: "GET",
+      headers: this.authHeaders(),
+    });
+    if (!res.ok) {
+      throw new Error(`場面別レイアウト取得失敗 (HTTP ${res.status})`);
+    }
+    const data = (await res.json()) as { layouts?: Record<string, SavedSceneLayout> };
+    return data.layouts ?? {};
+  }
+
+  async saveSceneLayout(sceneKey: string, scene: SceneState): Promise<SavedSceneLayout> {
+    const res = await fetch(
+      `${this.apiBaseUrl}/api/v1/scene-layouts/${encodeURIComponent(sceneKey)}`,
+      {
+        method: "PUT",
+        headers: this.authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          dim_override: scene.dim_override,
+          blur_override: scene.blur_override,
+          speech_display_mode: scene.speech_display_mode,
+          layout_preset: scene.layout_preset,
+          cast_placements: scene.cast_placements,
+          log_layout: scene.log_layout,
+        }),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      layout?: SavedSceneLayout;
+      error?: string;
+    };
+    if (!res.ok || !data.layout) {
+      throw new Error(data.error ?? `場面別レイアウト保存失敗 (HTTP ${res.status})`);
+    }
+    return data.layout;
+  }
+
+  async deleteSceneLayout(sceneKey: string): Promise<boolean> {
+    const res = await fetch(
+      `${this.apiBaseUrl}/api/v1/scene-layouts/${encodeURIComponent(sceneKey)}`,
+      {
+        method: "DELETE",
+        headers: this.authHeaders(),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      removed?: boolean;
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(data.error ?? `場面別レイアウト削除失敗 (HTTP ${res.status})`);
+    }
+    return Boolean(data.removed);
+  }
+
   /**
-   * ユーザー背景を Authorization: Bearer ヘッダ付きで取得し、LRU キャッシュ済みの Blob URL を返す。
-   * キャッシュ不在（404 等）時は null を返す。
+   * ユーザー背景（画像 `usr_*` または動画 `vid_*`）を Authorization: Bearer 付きで取得し、LRU キャッシュ済み Blob URL を返す。
    */
-  async resolveUserBackgroundUrl(backgroundId: string): Promise<string | null> {
-    const cached = this.blobCache.get(backgroundId);
+  async resolveUserMediaUrl(
+    backgroundId: string,
+    kind: BackgroundKind = "user",
+  ): Promise<string | null> {
+    const isVideo = kind === "user_video" || backgroundId.startsWith("vid_");
+    const cache = isVideo ? this.videoBlobCache : this.imageBlobCache;
+    const maxEntries = isVideo ? MAX_VIDEO_BLOB_LRU_ENTRIES : MAX_IMAGE_BLOB_LRU_ENTRIES;
+
+    const cached = cache.get(backgroundId);
     if (cached) {
-      // LRU 更新（末尾へ移動）
-      this.blobCache.delete(backgroundId);
-      this.blobCache.set(backgroundId, cached);
+      cache.delete(backgroundId);
+      cache.set(backgroundId, cached);
       return cached;
     }
 
@@ -145,7 +363,7 @@ export class StageClient {
         }
         const blob = await res.blob();
         const objectUrl = URL.createObjectURL(blob);
-        this.putBlobLru(backgroundId, objectUrl);
+        this.putBlobLru(cache, maxEntries, backgroundId, objectUrl);
         return objectUrl;
       } catch {
         return null;
@@ -158,37 +376,65 @@ export class StageClient {
     return task;
   }
 
-  /** 振り返り再生開始前にスレッド内のユーザー背景 ID を先読みしてシーク時のチラつきを防ぐ。 */
-  async preloadUserBackgrounds(backgroundIds: string[]): Promise<void> {
-    const unique = Array.from(
-      new Set(backgroundIds.filter((id) => id.startsWith("usr_"))),
-    ).slice(0, MAX_BLOB_LRU_ENTRIES);
-    await Promise.all(unique.map((id) => this.resolveUserBackgroundUrl(id)));
+  /** 後方互換エイリアス */
+  async resolveUserBackgroundUrl(backgroundId: string): Promise<string | null> {
+    return this.resolveUserMediaUrl(backgroundId, "user");
   }
 
-  private putBlobLru(bgId: string, objectUrl: string): void {
-    const prev = this.blobCache.get(bgId);
+  /** 振り返り再生開始前にスレッド内のユーザー背景（画像／動画）を先読みしてシーク時のチラつきを防ぐ。 */
+  async preloadUserBackgrounds(
+    entries: Array<{ kind: BackgroundKind; id: string }>,
+  ): Promise<void> {
+    const seen = new Set<string>();
+    const imgTargets: string[] = [];
+    const vidTargets: string[] = [];
+    for (const e of entries) {
+      if (seen.has(e.id)) continue;
+      seen.add(e.id);
+      if (e.kind === "user_video" || e.id.startsWith("vid_")) {
+        if (vidTargets.length < MAX_VIDEO_BLOB_LRU_ENTRIES) vidTargets.push(e.id);
+      } else if (e.kind === "user" || e.id.startsWith("usr_")) {
+        if (imgTargets.length < MAX_IMAGE_BLOB_LRU_ENTRIES) imgTargets.push(e.id);
+      }
+    }
+    await Promise.all([
+      ...imgTargets.map((id) => this.resolveUserMediaUrl(id, "user")),
+      ...vidTargets.map((id) => this.resolveUserMediaUrl(id, "user_video")),
+    ]);
+  }
+
+  private putBlobLru(
+    cache: Map<string, string>,
+    maxEntries: number,
+    bgId: string,
+    objectUrl: string,
+  ): void {
+    const prev = cache.get(bgId);
     if (prev && prev !== objectUrl) {
       URL.revokeObjectURL(prev);
-      this.blobCache.delete(bgId);
+      cache.delete(bgId);
     }
-    this.blobCache.set(bgId, objectUrl);
-    while (this.blobCache.size > MAX_BLOB_LRU_ENTRIES) {
-      const oldestKey = this.blobCache.keys().next().value;
+    cache.set(bgId, objectUrl);
+    while (cache.size > maxEntries) {
+      const oldestKey = cache.keys().next().value;
       if (!oldestKey) break;
-      const oldestUrl = this.blobCache.get(oldestKey);
+      const oldestUrl = cache.get(oldestKey);
       if (oldestUrl) {
         URL.revokeObjectURL(oldestUrl);
       }
-      this.blobCache.delete(oldestKey);
+      cache.delete(oldestKey);
     }
   }
 
   dispose(): void {
-    for (const url of this.blobCache.values()) {
+    for (const url of this.imageBlobCache.values()) {
       URL.revokeObjectURL(url);
     }
-    this.blobCache.clear();
+    for (const url of this.videoBlobCache.values()) {
+      URL.revokeObjectURL(url);
+    }
+    this.imageBlobCache.clear();
+    this.videoBlobCache.clear();
   }
 }
 

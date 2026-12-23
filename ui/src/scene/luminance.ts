@@ -1,4 +1,4 @@
-import type { DimOverride } from "../types/stage";
+import type { BlurOverride, DimOverride } from "../types/stage";
 
 export interface LuminanceMetrics {
   /** 全ピクセルの相対輝度平均 (0..1) */
@@ -42,52 +42,78 @@ export function computeLuminanceMetrics(rgba: Uint8ClampedArray): LuminanceMetri
   };
 }
 
-/**
- * 輝度メトリクスと手動上書き指定から暗転オーバーレイ濃度とぼかし量を決定する。
- * `metrics === null`（Canvas 解析失敗時）は落とさず安全側の軽暗転へフォールバックする。
- */
-export function evaluateBackdropTreatment(
-  metrics: LuminanceMetrics | null,
-  override: DimOverride,
-): BackdropTreatment {
-  let autoLevel: BackdropTreatment["autoLevel"];
-  let autoOpacity: number;
-  let autoBlur: number;
-
-  if (!metrics) {
-    autoLevel = "fallback";
-    autoOpacity = 0.34;
-    autoBlur = 2;
-  } else if (metrics.meanL >= 0.52 || metrics.top10L >= 0.72) {
-    autoLevel = "bright";
-    autoOpacity = 0.56;
-    autoBlur = 5;
-  } else if (metrics.meanL >= 0.36 || metrics.top10L >= 0.56) {
-    autoLevel = "medium";
-    autoOpacity = 0.30;
-    autoBlur = 2;
-  } else {
-    autoLevel = "dark";
-    autoOpacity = 0.12;
-    autoBlur = 0;
-  }
-
-  switch (override) {
-    case "off":
-      return { overlayOpacity: 0, blurPx: 0, autoLevel };
+export function resolveBlurPx(blurOverride: BlurOverride): number {
+  switch (blurOverride) {
     case "light":
-      return { overlayOpacity: 0.22, blurPx: 1.5, autoLevel };
+      return 2.5;
     case "strong":
-      return { overlayOpacity: 0.62, blurPx: 6, autoLevel };
-    case "auto":
+      return 6;
+    case "off":
     default:
-      return { overlayOpacity: autoOpacity, blurPx: autoBlur, autoLevel };
+      return 0;
   }
 }
 
 /**
+ * 輝度メトリクスと手動上書き指定から暗転オーバーレイ濃度とぼかし量を決定する（Issue #6 磨き込み準拠）。
+ * - 既定（`dimOverride="auto"`, `blurOverride="off"`）は **暗転のみ自動計算・ぼかし 0px（手動）**。
+ * - 背景動画（`isVideo=true`）で暗転が `off` でない場合は、動きが発話より目立たないよう +0.08 下駄履きする。
+ * - `metrics === null`（Canvas 解析失敗時）は落とさず安全側の軽暗転（0.34）へフォールバックする。
+ */
+export function evaluateBackdropTreatment(
+  metrics: LuminanceMetrics | null,
+  dimOverride: DimOverride,
+  blurOverride: BlurOverride = "off",
+  isVideo = false,
+): BackdropTreatment {
+  let autoLevel: BackdropTreatment["autoLevel"];
+  let autoOpacity: number;
+
+  if (!metrics) {
+    autoLevel = "fallback";
+    autoOpacity = 0.34;
+  } else if (metrics.meanL >= 0.52 || metrics.top10L >= 0.72) {
+    autoLevel = "bright";
+    autoOpacity = 0.56;
+  } else if (metrics.meanL >= 0.36 || metrics.top10L >= 0.56) {
+    autoLevel = "medium";
+    autoOpacity = 0.30;
+  } else {
+    autoLevel = "dark";
+    autoOpacity = 0.12;
+  }
+
+  let baseOpacity: number;
+  switch (dimOverride) {
+    case "off":
+      baseOpacity = 0;
+      break;
+    case "light":
+      baseOpacity = 0.24;
+      break;
+    case "strong":
+      baseOpacity = 0.62;
+      break;
+    case "auto":
+    default:
+      baseOpacity = autoOpacity;
+      break;
+  }
+
+  const overlayOpacity =
+    isVideo && dimOverride !== "off"
+      ? Math.min(0.72, Math.round((baseOpacity + 0.08) * 100) / 100)
+      : baseOpacity;
+
+  return {
+    overlayOpacity,
+    blurPx: resolveBlurPx(blurOverride),
+    autoLevel,
+  };
+}
+
+/**
  * 描画済み `<img>` 要素を小さなオフスクリーン Canvas（最大 96x54）へ縮小サンプリングして輝度解析する。
- * 将来の別オリジン配信等で `SecurityError` 等が発生しても例外で落とさず `null` を返す。
  */
 export function analyzeImageElementLuminance(img: HTMLImageElement): LuminanceMetrics | null {
   try {
@@ -99,6 +125,29 @@ export function analyzeImageElementLuminance(img: HTMLImageElement): LuminanceMe
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return null;
     ctx.drawImage(img, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    return computeLuminanceMetrics(data);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 描画準備が整った `<video>` 要素の初回フレームを 1 回だけオフスクリーン Canvas（最大 96x54）へサンプリングする。
+ */
+export function analyzeVideoElementLuminance(video: HTMLVideoElement): LuminanceMetrics | null {
+  try {
+    if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return null;
+    }
+    const w = Math.max(1, Math.min(96, video.videoWidth));
+    const h = Math.max(1, Math.min(54, video.videoHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, w, h);
     const data = ctx.getImageData(0, 0, w, h).data;
     return computeLuminanceMetrics(data);
   } catch {
