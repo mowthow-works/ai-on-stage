@@ -13,8 +13,8 @@ crates/
 ├── stage-audio/          # 読み上げキュー指揮 / 5分割タイムアウト / 参加者別ON-OFF / 即時キャンセル
 └── stage-mcp/            # 127.0.0.1限定 掲示板HTTP MCPサーバー（6ツール・承認ゲート）
 src-tauri/                # Tauri v2 アプリ本体・IPC配線
-ui/                       # 舞台UI（Vite + TypeScript、案B' 3ペイン＋右ステージ、chibi-tts Web Worker）
-docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md / jsonl-schema-v1.md）
+ui/                       # 舞台UI（Vite + TypeScript、背景主役ステージ＋開閉ログドロワー＋編集バー、chibi-tts Web Worker）
+docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md / jsonl-schema-v1.md / scene-light-slice-v0.1.md）
 ```
 
 ## Milestone 1（最小縦切り）の機能
@@ -61,6 +61,14 @@ docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md
 - **舞台参加リース（`{prefix}_stage_participation`・二重発話抑止＆単体自動非表示）**: 対応マスコットの接続時に `enter`（TTL 45 秒）→ 5 秒ごとの `renew` → 解除／アプリ終了時に `leave` を通知。参加中はマスコット側が自律的に単体表示を隠して吹き出し・読み上げを抑止し、AI on Stage 終了・クラッシュ時も TTL 切れで自動的に単体表示へ復帰する
 - **静的 HTML の安全境界維持**: キャッシュ済み立ち絵画像は静的 HTML へ自動混入せず、M4 の軽量・共有安全ポリシーを維持
 
+## Issue #4（場面の軽い縦切り：背景・言葉表示選択・ログ開閉・小さな編集モード）の機能
+
+- **背景画像の差し替えと自動暗転・ぼかし**: 同梱プリセット 4 種（夜のステージ／夕暮れの広場／明るい青空テラス／明るいスタジオ、WebP 同梱）およびユーザー画像選択（PNG/WebP/JPEG、上限 5MB・4096px・8MP・SHA-256 重複排除、EXIF 回転補正 `image-orientation: from-image`）に対応。オフスクリーン Canvas で平均輝度と上位 10% 高輝度の両方を判定して自動暗転・ぼかしを適用し、手動上書き（自動／弱／強／なし）も選択可能。切替は JSONL の `scene_changed` イベントへ記録し、振り返り再生のシーク・巻き戻しでも決定論的に再現（ユーザー背景画像は静的 HTML へ自動混入しない）
+- **言葉表示の選択式（吹き出し／下部字幕）**: 参加者を舞台下部へ横並びでちょうど 1 回ずつ配置し、参加者固定色と発話中スポットライト発光を表示。頭上吹き出しと下部字幕を切り替えられ、3 行を超える長文は 1 レス単位で自動的に下部字幕へ退避（単体マスコット側の吹き出し抑止は維持）
+- **ログ開閉ドロワーと追随制御**: 既定は右ペイン表示、狭い窓（幅 960px 以下）や縦長窓では舞台下へ自動切替（字幕と重ならない非オーバーレイ配置）。手動で過去ログへスクロールすると自動追随を停止して「↓ 最新へ戻る」を表示
+- **小さな編集モードと会話中没入表示**: 「✏️ 場面編集」バーはリレー・デモ・読み上げを一切止めずに背景と言葉表示のみ編集可能。会話開始時は Topbar・左サイドバー・下部投稿欄を自動収納して舞台主役の没入表示へ切り替え（入力フォーカス・下書きがある場合は保護）、常時押せる赤い「■ 停止」ボタンと `Esc` 復帰を提供
+- **HTTP/MCP 境界とトークン分離**: 新規の場面・背景 API（`/api/v1/capabilities`, `/api/v1/backgrounds`, `/api/v1/threads/{id}/scene`）は Tauri 固有 API に直接依存しない純粋 HTTP クライアント（`ui/src/client/stageClient.ts`）経由で通信し、MCP 参加者トークン（`/mcp`）とは完全に分離した UI 専用トークンを JS メモリのみで保持（詳細は [docs/scene-light-slice-v0.1.md](docs/scene-light-slice-v0.1.md)）
+
 ## 音声エンジン（`chibi-tts` 初回取得と失敗時挙動）
 
 - **取得元と容量**: 初回起動時に `chibi-runtime` が Hugging Face から `chibi-tts`（int4・約 3.1MB）および `chibi-yomi`（int4・約 6.8MB＋辞書）の計 **約 10MB** を自動取得します（ライセンス: Apache-2.0）。
@@ -88,4 +96,5 @@ npm run build:ui
 - [プロトコル仕様 v0.1](docs/protocol-v0.1.md)
 - [マスコット公開連携仕様 v0.1](docs/mascot-bridge-v0.1.md)
 - [JSONL イベント正本スキーマ v1](docs/jsonl-schema-v1.md)
+- [場面の軽い縦切り設計書 v0.1（Issue #4）](docs/scene-light-slice-v0.1.md)
 - ライセンス: [MIT License](LICENSE)（`chibi-runtime` およびモデルは Apache-2.0）

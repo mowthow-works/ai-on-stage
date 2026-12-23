@@ -124,10 +124,65 @@ export interface ThreadDetail {
   posts: PostRecord[];
   presence_events: PresenceRecord[];
   permission_events: unknown[];
+  scene_events?: SceneChangedRecord[];
   speech_results: SpeechResultRecord[];
   stopped?: StoppedRecord | null;
   last_seq: number;
   corrupt_lines: number;
+}
+
+export type BackgroundKind = "preset" | "user";
+export type DimOverride = "auto" | "light" | "strong" | "off";
+export type SpeechDisplayMode = "bubble" | "subtitle";
+export type LogDrawerPlacement = "right" | "bottom";
+
+export interface SceneState {
+  schema_version: number;
+  background_kind: BackgroundKind;
+  background_id: string;
+  dim_override: DimOverride;
+  speech_display_mode: SpeechDisplayMode;
+}
+
+export interface SceneChangedRecord extends SceneState {
+  seq: number;
+  thread_id: string;
+  actor: string;
+  created_at: string;
+}
+
+export interface TimelineSceneEvent {
+  seq: number;
+  at_ms: number;
+  state: SceneState;
+}
+
+export interface BackgroundItem {
+  background_id: string;
+  background_kind: BackgroundKind;
+  label: string;
+  mime: string;
+  width?: number | null;
+  height?: number | null;
+  size_bytes?: number | null;
+  preset_url?: string | null;
+}
+
+export interface StageCapabilitiesResponse {
+  schema_version: number;
+  runtime_mode: string;
+  capabilities: {
+    scene_http_api: boolean;
+    user_background_upload: boolean;
+    local_mascot_lease: boolean;
+    native_download_dir: boolean;
+    window_exit_auto_leave: boolean;
+  };
+}
+
+export interface UiBridgeInfo {
+  api_base_url: string;
+  ui_auth_token: string;
 }
 
 export interface SpeechConfig {
@@ -303,6 +358,8 @@ export interface ReplayTimeline {
   total_post_count: number;
   participants: TimelineParticipant[];
   cues: TimelineCue[];
+  initial_scene?: SceneState;
+  scene_events?: TimelineSceneEvent[];
   stopped?: TimelineStopped | null;
 }
 

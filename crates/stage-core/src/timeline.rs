@@ -1,5 +1,9 @@
 use crate::emotion::strip_emotion_tags_for_speech;
-use crate::store::{PostRecord, SpeechResultRecord, ThreadDetail};
+use crate::store::{
+    PostRecord, SpeechResultRecord, ThreadDetail, DEFAULT_SCENE_BACKGROUND_ID,
+    DEFAULT_SCENE_BACKGROUND_KIND, DEFAULT_SCENE_DIM_OVERRIDE, DEFAULT_SCENE_SPEECH_MODE,
+    SCENE_SCHEMA_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -61,6 +65,34 @@ pub struct TimelineStopped {
     pub created_at: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TimelineSceneState {
+    pub schema_version: u32,
+    pub background_kind: String,
+    pub background_id: String,
+    pub dim_override: String,
+    pub speech_display_mode: String,
+}
+
+impl Default for TimelineSceneState {
+    fn default() -> Self {
+        Self {
+            schema_version: SCENE_SCHEMA_VERSION,
+            background_kind: DEFAULT_SCENE_BACKGROUND_KIND.to_string(),
+            background_id: DEFAULT_SCENE_BACKGROUND_ID.to_string(),
+            dim_override: DEFAULT_SCENE_DIM_OVERRIDE.to_string(),
+            speech_display_mode: DEFAULT_SCENE_SPEECH_MODE.to_string(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TimelineSceneEvent {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub state: TimelineSceneState,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ReplayTimeline {
     pub schema_version: u32,
@@ -73,6 +105,10 @@ pub struct ReplayTimeline {
     pub total_post_count: usize,
     pub participants: Vec<TimelineParticipant>,
     pub cues: Vec<TimelineCue>,
+    #[serde(default)]
+    pub initial_scene: TimelineSceneState,
+    #[serde(default)]
+    pub scene_events: Vec<TimelineSceneEvent>,
     pub stopped: Option<TimelineStopped>,
 }
 
@@ -360,6 +396,54 @@ pub fn build_replay_timeline(
         created_at: s.created_at.clone(),
     });
 
+    // scene_changed イベントを壁時計ではなく seq 順と再生キュークロックへ決定論的に対応付ける
+    let mut initial_scene = TimelineSceneState::default();
+    let mut scene_events: Vec<TimelineSceneEvent> = Vec::with_capacity(detail.scene_events.len());
+    let first_post_seq = detail.posts.first().map(|p| p.seq);
+
+    for sc in &detail.scene_events {
+        let state = TimelineSceneState {
+            schema_version: sc.schema_version,
+            background_kind: sc.background_kind.clone(),
+            background_id: sc.background_id.clone(),
+            dim_override: sc.dim_override.clone(),
+            speech_display_mode: sc.speech_display_mode.clone(),
+        };
+        let at_ms = match first_post_seq {
+            None => {
+                initial_scene = state.clone();
+                0
+            }
+            Some(first_seq) if sc.seq < first_seq => {
+                initial_scene = state.clone();
+                0
+            }
+            Some(_) => {
+                // sc.seq より前に位置する最後の post を探し、そのキュー終了直後を切替時刻とする
+                let mut prev_cue_idx: Option<usize> = None;
+                for (i, post) in detail.posts.iter().enumerate() {
+                    if post.seq < sc.seq {
+                        prev_cue_idx = Some(i);
+                    } else {
+                        break;
+                    }
+                }
+                match prev_cue_idx {
+                    Some(i) => cues
+                        .get(i)
+                        .map(|c| c.start_ms.saturating_add(c.duration_ms))
+                        .unwrap_or(total_duration_ms),
+                    None => 0,
+                }
+            }
+        };
+        scene_events.push(TimelineSceneEvent {
+            seq: sc.seq,
+            at_ms,
+            state,
+        });
+    }
+
     ReplayTimeline {
         schema_version: TIMELINE_SCHEMA_VERSION,
         thread_id: detail.meta.thread_id.clone(),
@@ -371,6 +455,8 @@ pub fn build_replay_timeline(
         total_post_count: detail.posts.len(),
         participants,
         cues,
+        initial_scene,
+        scene_events,
         stopped,
     }
 }
@@ -501,5 +587,109 @@ mod tests {
         let safe = sanitize_hex_color("red; background:url(javascript:alert(1))", "p_1");
         assert!(safe.starts_with('#'));
         assert_eq!(safe.len(), 7);
+    }
+
+    #[test]
+    fn maps_scene_changed_events_deterministically_to_replay_clock() {
+        let (store, dir) = temp_store();
+        let meta = store
+            .create_thread("場面タイムライン検証", "stage_relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+
+        // 1. 最初の投稿より前の初期場面変更 → initial_scene および at_ms = 0
+        store
+            .append_scene_changed(crate::store::NewSceneChangeInput {
+                thread_id: meta.thread_id.clone(),
+                background_kind: "preset".to_string(),
+                background_id: "preset_warm_lounge".to_string(),
+                dim_override: "auto".to_string(),
+                speech_display_mode: "bubble".to_string(),
+                actor: "human".to_string(),
+            })
+            .unwrap();
+
+        // 2. 1レス目（duration_ms = 2000）
+        let p1 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "1レス目".to_string(),
+                raw_text: "1レス目".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: true,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: true,
+                source_kind: "local_demo".to_string(),
+            })
+            .unwrap();
+        store
+            .append_speech_result(NewSpeechResultInput {
+                thread_id: meta.thread_id.clone(),
+                post_id: p1.post_id.clone(),
+                res_no: p1.res_no,
+                speaker: "p_mio".to_string(),
+                engine: "chibi-tts".to_string(),
+                voice_id: "mio".to_string(),
+                speech_started_at: None,
+                speech_ended_at: None,
+                duration_ms: Some(2000),
+                status: "completed".to_string(),
+                reason: None,
+            })
+            .unwrap();
+
+        // 3. 1レス目と2レス目の間に場面切替 → at_ms = 2000（cue[0] 終了直後）
+        store
+            .append_scene_changed(crate::store::NewSceneChangeInput {
+                thread_id: meta.thread_id.clone(),
+                background_kind: "preset".to_string(),
+                background_id: "preset_daylight_sky".to_string(),
+                dim_override: "strong".to_string(),
+                speech_display_mode: "subtitle".to_string(),
+                actor: "human".to_string(),
+            })
+            .unwrap();
+
+        // 4. 2レス目
+        store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_yamato".to_string(),
+                speaker_name: "ヤマト".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "2レス目".to_string(),
+                raw_text: "2レス目".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: true,
+                source_kind: "local_demo".to_string(),
+            })
+            .unwrap();
+
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        let tl = build_replay_timeline(&detail, &HashMap::new());
+        assert_eq!(tl.initial_scene.background_id, "preset_warm_lounge");
+        assert_eq!(tl.initial_scene.speech_display_mode, "bubble");
+        assert_eq!(tl.scene_events.len(), 2);
+        assert_eq!(tl.scene_events[0].at_ms, 0);
+        assert_eq!(tl.scene_events[1].at_ms, 2000);
+        assert_eq!(tl.scene_events[1].state.background_id, "preset_daylight_sky");
+        assert_eq!(tl.scene_events[1].state.dim_override, "strong");
+        assert_eq!(tl.scene_events[1].state.speech_display_mode, "subtitle");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

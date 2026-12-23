@@ -24,6 +24,7 @@ AI on Stage のすべてのスレッド記録は、`%LOCALAPPDATA%\AIonStage\thr
    - `status`: `completed` | `skipped` | `cancelled` | `timeout_synth_start` | `timeout_first_audio` | `timeout_playback_stall` | `timeout_queue_wait` | `timeout_overall` | `error`
 7. **`stopped`**: 会話停止記録（`reason` [8分類], `sub_reason`, `possible_sent`, `detail`, `round`）。
 8. **`thread_ended`**: スレッド終了サマリ（`final_reason`, `sub_reason`, `possible_sent`, `total_posts`, `completed_rounds`）。
+9. **`scene_changed`**（Issue #4）: 場面（背景・暗転上書き・言葉表示形式）の変更履歴（`schema_version: 1`, `background_kind` [`"preset"` | `"user"`], `background_id`, `dim_override` [`"auto"` | `"light"` | `"strong"` | `"off"`], `speech_display_mode` [`"bubble"` | `"subtitle"`], `actor`）。`res_no` は消費しない。直前の場面状態と完全一致する連打は追記を省略して肥大化を防ぐ。ユーザー背景画像ファイル本体やローカル絶対パスは一切 JSONL に書かず、ID（`usr_<24hex>`）のみ記録する。
 
 ## 終了理由 8 分類（`reason`）と主な `sub_reason` 対応
 
@@ -45,6 +46,7 @@ AI on Stage のすべてのスレッド記録は、`%LOCALAPPDATA%\AIonStage\thr
 JSONL 正本から読み取り専用で構築されるタイムライン（`schema_version: 1`）を、アプリ内振り返り再生と静的 HTML 書き出しの共通基盤とします。
 
 - **発話時間決定**: `speech_result.duration_ms` が記録されている場合は実測値（600ms〜120,000ms に丸め）を採用し、未記録・省略時は字幕文字数から決定論的に推定します（キュー間ギャップ 450ms）。
-- **静的 HTML 書き出し DTO の最小化**: OS のダウンロードフォルダ（取得不可時は `%LOCALAPPDATA%\AIonStage\exports\`）へ `aionstage_<thread_id>.html` として原子書き出しします（同一スレッドの再書き出し時は同名ファイルを上書き更新）。埋め込む JSON（`ExportTimeline`）は共有安全な許可リスト項目のみとし、認証トークン・内部 `participant_id`・`session_id`・`idempotency_key`・ローカルファイルパス・`voice_snapshot` 内部構造・`media_ref` は一切出力しません。参加者は公開連番キー（`sp_1`, `sp_2`, ...）へ写像します。
+- **場面イベントの決定論的写像（Issue #4）**: `ReplayTimeline` には `initial_scene` と `scene_events: [{ seq, at_ms, state }]` を含みます。`scene_changed` はその直前の `post` キュー終了時刻へ `seq` 順で決定論的に写像し、先頭レス以前のイベントは `at_ms = 0`（`initial_scene`）へ集約します。発話途中でライブ切替された場面は振り返り再生ではそのレス終了後から反映されます。
+- **静的 HTML 書き出し DTO の最小化**: OS のダウンロードフォルダ（取得不可時は `%LOCALAPPDATA%\AIonStage\exports\`）へ `aionstage_<thread_id>.html` として原子書き出しします（同一スレッドの再書き出し時は同名ファイルを上書き更新）。埋め込む JSON（`ExportTimeline`）は共有安全な許可リスト項目のみとし、認証トークン・内部 `participant_id`・`session_id`・`idempotency_key`・ローカルファイルパス・`voice_snapshot` 内部構造・`media_ref`・**ユーザー背景画像本体**は一切出力しません。参加者は公開連番キー（`sp_1`, `sp_2`, ...）へ写像します。
 - **静的 HTML の音声方針**: 外部通信ゼロ・音声モデル非同梱の**無音自己完結プレイヤー**（字幕・決定論的口パク・感情背景テーマ・シーク・速度変更・字幕シアター切替）として書き出します。`chibi-tts` による音声付き振り返り再生はアプリ本体で実行します。
 - **件数・容量上限**: 静的 HTML 書き出しは最大 `500` レス・最大 `4MB` を上限とし、500 レス超過時は先頭 500 レスを書き出したうえで HTML ヘッダーおよび UI 通知に「全 N レス中 500 レスを表示」を明示します。4MB 超過時は fail-closed でエラーを返します。
