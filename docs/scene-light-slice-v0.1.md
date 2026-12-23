@@ -135,7 +135,7 @@ Issue #4 の方針補足（ローカル版は Tauri＋ローカルサーバー�
 ### 3.1 背景画像の差し替えと自動暗転・ぼかし
 
 #### 同梱プリセット（4 点・外部通信ゼロ・スクリプト非含有の自作素材）
-`ui/public/backgrounds/` にスクリプトや外部参照を一切含まない自作の軽量 SVG として同梱します。
+`ui/public/backgrounds/` に外部参照を含まない軽量 WebP イラスト（4 点・計約 615KB）として同梱します。
 1. `preset_stage_dark`: 深い夜ステージ（既定・ダークトーン）
 2. `preset_warm_lounge`: 暖色ラウンジ／カフェ風（中明度）
 3. `preset_daylight_sky`: 明るい青空と雲のテラス（高明度 — **自動暗転・ぼかしの動作検証にも最適**）
@@ -287,7 +287,7 @@ Issue #4 の方針補足（ローカル版は Tauri＋ローカルサーバー�
 | `crates/stage-core/src/lib.rs` | `background_cache` モジュール公開 |
 | `crates/stage-mcp/src/server.rs` | UI 向け `/api/v1/capabilities`, `/api/v1/backgrounds`, `/api/v1/backgrounds/{id}`, `/api/v1/threads/{id}/scene` ルート追加（Bearer 認証・Origin/Host 検証） |
 | `src-tauri/src/lib.rs` | `BackgroundCache` 初期化、スレッド作成時の初期 `scene_changed` 記録、`stage:scene_changed` イベント転送、UI 用ローカル HTTP ブリッジ情報提供 |
-| `ui/public/backgrounds/*.svg` | **新規**: 同梱プリセット背景 4 点（外部通信ゼロ） |
+| `ui/public/backgrounds/*.webp` | **新規**: 同梱プリセット背景 4 点（外部通信ゼロ・WebP） |
 | `ui/src/client/stageClient.ts` | **新規**: UI ↔ コア境界クライアント（HTTP 場面 API・Bearer 経由 Blob 取得・能力宣言取得） |
 | `ui/src/scene/luminance.ts` | **新規**: 平均＋上位 10% 輝度解析・自動暗転/ぼかし判定（純粋関数） |
 | `ui/src/scene/speechDisplay.ts` | **新規**: 吹き出し／下部字幕切替・3 行超長文の自動字幕フォールバック判定 |

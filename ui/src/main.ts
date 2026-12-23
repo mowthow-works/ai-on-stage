@@ -141,30 +141,30 @@ const FALLBACK_PRESET_BACKGROUNDS: BackgroundItem[] = [
   {
     background_kind: "preset",
     background_id: "preset_stage_dark",
-    label: "夜のステージ",
-    mime: "image/svg+xml",
-    preset_url: "/backgrounds/preset_stage_dark.svg",
+    label: "夜のステージ（既定）",
+    mime: "image/webp",
+    preset_url: "/backgrounds/preset_stage_dark.webp",
   },
   {
     background_kind: "preset",
     background_id: "preset_warm_lounge",
-    label: "あたたかいラウンジ",
-    mime: "image/svg+xml",
-    preset_url: "/backgrounds/preset_warm_lounge.svg",
+    label: "夕暮れの広場",
+    mime: "image/webp",
+    preset_url: "/backgrounds/preset_warm_lounge.webp",
   },
   {
     background_kind: "preset",
     background_id: "preset_daylight_sky",
-    label: "青空テラス",
-    mime: "image/svg+xml",
-    preset_url: "/backgrounds/preset_daylight_sky.svg",
+    label: "明るい青空テラス",
+    mime: "image/webp",
+    preset_url: "/backgrounds/preset_daylight_sky.webp",
   },
   {
     background_kind: "preset",
     background_id: "preset_board_minimal",
-    label: "シンプル掲示板",
-    mime: "image/svg+xml",
-    preset_url: "/backgrounds/preset_board_minimal.svg",
+    label: "明るいスタジオ",
+    mime: "image/webp",
+    preset_url: "/backgrounds/preset_board_minimal.webp",
   },
 ];
 
@@ -521,7 +521,7 @@ async function applySceneVisual(scene: SceneState): Promise<void> {
   renderSceneEditControlsState();
 
   const nonce = ++state.sceneApplyNonce;
-  let targetUrl = "/backgrounds/preset_stage_dark.svg";
+  let targetUrl = "/backgrounds/preset_stage_dark.webp";
   let missingUserBg = false;
 
   if (scene.background_kind === "preset") {
@@ -530,7 +530,7 @@ async function applySceneVisual(scene: SceneState): Promise<void> {
     );
     targetUrl =
       matched?.preset_url ??
-      `/backgrounds/${encodeURIComponent(scene.background_id)}.svg`;
+      `/backgrounds/${encodeURIComponent(scene.background_id)}.webp`;
   } else if (state.stageClient) {
     const resolved = await state.stageClient.resolveUserBackgroundUrl(scene.background_id);
     if (nonce !== state.sceneApplyNonce) return;
@@ -575,14 +575,14 @@ async function applySceneVisual(scene: SceneState): Promise<void> {
   els.stageBgImg.onerror = () => {
     if (nonce !== state.sceneApplyNonce) return;
     els.stageBgImg.classList.remove("is-fading");
-    if (targetUrl !== "/backgrounds/preset_stage_dark.svg") {
-      state.appliedBgUrl = "/backgrounds/preset_stage_dark.svg";
+    if (targetUrl !== "/backgrounds/preset_stage_dark.webp") {
+      state.appliedBgUrl = "/backgrounds/preset_stage_dark.webp";
       els.stageBgMissing.textContent =
         "⚠ 背景画像の読み込みに失敗したため既定背景を表示しています";
       els.stageBgMissing.classList.remove("hidden");
       els.stageBgImg.onload = finalizeLoad;
       els.stageBgImg.onerror = null;
-      els.stageBgImg.src = "/backgrounds/preset_stage_dark.svg";
+      els.stageBgImg.src = "/backgrounds/preset_stage_dark.webp";
     } else {
       applyBackdropLuminance(els.stageBgImg, state.activeScene.dim_override);
     }

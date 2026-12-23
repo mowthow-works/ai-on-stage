@@ -57,48 +57,48 @@ pub fn is_safe_background_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// 同梱プリセット背景の定義一覧（外部通信ゼロ・スクリプト非含有の自作 SVG）。
+/// 同梱プリセット背景の定義一覧（外部通信ゼロの同梱 WebP イラスト）。
 pub fn builtin_preset_backgrounds() -> Vec<CachedBackgroundItem> {
     vec![
         CachedBackgroundItem {
             background_id: "preset_stage_dark".to_string(),
             background_kind: "preset".to_string(),
             label: "夜のステージ（既定）".to_string(),
-            mime: "image/svg+xml".to_string(),
+            mime: "image/webp".to_string(),
             width: Some(1280),
             height: Some(720),
             size_bytes: None,
-            preset_url: Some("/backgrounds/preset_stage_dark.svg".to_string()),
+            preset_url: Some("/backgrounds/preset_stage_dark.webp".to_string()),
         },
         CachedBackgroundItem {
             background_id: "preset_warm_lounge".to_string(),
             background_kind: "preset".to_string(),
             label: "夕暮れの広場".to_string(),
-            mime: "image/svg+xml".to_string(),
+            mime: "image/webp".to_string(),
             width: Some(1280),
             height: Some(720),
             size_bytes: None,
-            preset_url: Some("/backgrounds/preset_warm_lounge.svg".to_string()),
+            preset_url: Some("/backgrounds/preset_warm_lounge.webp".to_string()),
         },
         CachedBackgroundItem {
             background_id: "preset_daylight_sky".to_string(),
             background_kind: "preset".to_string(),
             label: "明るい青空テラス".to_string(),
-            mime: "image/svg+xml".to_string(),
+            mime: "image/webp".to_string(),
             width: Some(1280),
             height: Some(720),
             size_bytes: None,
-            preset_url: Some("/backgrounds/preset_daylight_sky.svg".to_string()),
+            preset_url: Some("/backgrounds/preset_daylight_sky.webp".to_string()),
         },
         CachedBackgroundItem {
             background_id: "preset_board_minimal".to_string(),
             background_kind: "preset".to_string(),
             label: "明るいスタジオ".to_string(),
-            mime: "image/svg+xml".to_string(),
+            mime: "image/webp".to_string(),
             width: Some(1280),
             height: Some(720),
             size_bytes: None,
-            preset_url: Some("/backgrounds/preset_board_minimal.svg".to_string()),
+            preset_url: Some("/backgrounds/preset_board_minimal.webp".to_string()),
         },
     ]
 }
