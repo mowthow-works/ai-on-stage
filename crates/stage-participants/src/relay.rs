@@ -7,7 +7,10 @@
 //! - 送信結果不明時は `possible_sent = true` とし絶対自動再送しない。
 //! - 終了理由 8 分類を画面と JSONL へ確実に残す。
 
-use crate::adapter::{AdapterSendFailure, AdapterStore, ParticipantAdapter};
+use crate::adapter::{
+    AdapterSendFailure, AdapterStore, ParticipantAdapter, MCP_REPLY_TOTAL_TIMEOUT_SECS,
+};
+use crate::turn_hub::{PullTurnHub, PullTurnPrompt, PullTurnRecentPost, PullTurnTarget};
 use crate::{Participant, ParticipantRegistry, PresenceState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -78,6 +81,7 @@ pub struct RelayCoordinator {
     store: ConversationStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
     adapters: Arc<Mutex<AdapterStore>>,
+    turn_hub: PullTurnHub,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
     runtime: Arc<Mutex<RelayRuntimeStatus>>,
@@ -94,10 +98,29 @@ impl RelayCoordinator {
         pacer_config: RatePacerConfig,
         sink: RelayEventSink,
     ) -> Arc<Self> {
+        Self::new_with_turn_hub(
+            store,
+            registry,
+            adapters,
+            PullTurnHub::new(),
+            pacer_config,
+            sink,
+        )
+    }
+
+    pub fn new_with_turn_hub(
+        store: ConversationStore,
+        registry: Arc<Mutex<ParticipantRegistry>>,
+        adapters: Arc<Mutex<AdapterStore>>,
+        turn_hub: PullTurnHub,
+        pacer_config: RatePacerConfig,
+        sink: RelayEventSink,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             registry,
             adapters,
+            turn_hub,
             pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
             pacer_config,
             runtime: Arc::new(Mutex::new(RelayRuntimeStatus::default())),
@@ -105,6 +128,10 @@ impl RelayCoordinator {
             pre_turn_guard: Arc::new(Mutex::new(None)),
             sink,
         })
+    }
+
+    pub fn turn_hub(&self) -> PullTurnHub {
+        self.turn_hub.clone()
     }
 
     pub fn set_pre_turn_guard(&self, guard: PreTurnLeaseGuard) {
@@ -125,6 +152,8 @@ impl RelayCoordinator {
     }
 
     pub fn request_stop(&self) -> bool {
+        self.turn_hub
+            .notify_all_stopped("human_stop", "停止ボタンによりリレー会話が停止されました");
         if let Ok(guard) = self.stop_tx.lock() {
             if let Some(ref tx) = *guard {
                 let _ = tx.send(true);
@@ -367,7 +396,10 @@ impl RelayCoordinator {
             };
 
             // 舞台参加リース対応マスコットは送信直前にも厳密生存確認（リレー途中のトレイ手動復帰による二重発話を防止）
-            if matches!(&adapter, ParticipantAdapter::MascotMcp(m) if m.config.supports_stage_participation)
+            if adapter
+                .mascot_adapter()
+                .map(|m| m.config.supports_stage_participation)
+                .unwrap_or(false)
             {
                 let guard_opt = self.pre_turn_guard.lock().ok().and_then(|g| g.clone());
                 if let Some(guard) = guard_opt {
@@ -489,9 +521,70 @@ impl RelayCoordinator {
                 }
             });
 
+            let mut pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<PostRecord, String>>> =
+                None;
+
             let reply_res = match &adapter {
                 ParticipantAdapter::MascotMcp(m) => {
                     m.send_and_get_reply(&prompt, stop_rx.clone()).await
+                }
+                ParticipantAdapter::PullTurn(p) => {
+                    let available_targets: Vec<PullTurnTarget> = other_targets
+                        .iter()
+                        .map(|(pid, name)| PullTurnTarget {
+                            participant_id: pid.clone(),
+                            display_name: name.clone(),
+                            reply_prefix: format!("{}に返信して", name),
+                        })
+                        .collect();
+                    let recent_posts: Vec<PullTurnRecentPost> = self
+                        .store
+                        .load_thread(&thread_id)
+                        .map(|d| {
+                            let active: Vec<_> =
+                                d.posts.into_iter().filter(|post| !post.retracted).collect();
+                            let start = active.len().saturating_sub(10);
+                            active[start..]
+                                .iter()
+                                .map(|post| PullTurnRecentPost {
+                                    res_no: post.res_no,
+                                    post_id: post.post_id.clone(),
+                                    speaker: post.speaker.clone(),
+                                    speaker_name: post.speaker_name.clone(),
+                                    body: post.body.clone(),
+                                    created_at: post.created_at.clone(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let turn_prompt = PullTurnPrompt {
+                        turn_id: PullTurnHub::new_turn_id(),
+                        thread_id: thread_id.clone(),
+                        topic: topic.clone(),
+                        round,
+                        max_rounds,
+                        prompt: prompt.clone(),
+                        available_targets,
+                        recent_posts,
+                    };
+                    match self
+                        .turn_hub
+                        .dispatch_and_await_reply(
+                            &p.participant_id,
+                            &p.display_name,
+                            turn_prompt,
+                            Duration::from_secs(MCP_REPLY_TOTAL_TIMEOUT_SECS),
+                            stop_rx.clone(),
+                        )
+                        .await
+                    {
+                        Ok((raw, tx)) => {
+                            pull_result_tx = Some(tx);
+                            Ok(raw)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 ParticipantAdapter::LocalDemo(d) => {
                     // 3人以上でも全員に順番が回るようラウンドロビンで次の参加者を指名する
@@ -603,6 +696,9 @@ impl RelayCoordinator {
                     }) {
                         Ok(p) => p,
                         Err(e) => {
+                            if let Some(tx) = pull_result_tx.take() {
+                                let _ = tx.send(Err(e.clone()));
+                            }
                             final_reason = StopReason::HostError;
                             final_sub = Some("storage_write_failed".to_string());
                             final_possible_sent = false;
@@ -610,6 +706,10 @@ impl RelayCoordinator {
                             break;
                         }
                     };
+
+                    if let Some(tx) = pull_result_tx.take() {
+                        let _ = tx.send(Ok(post.clone()));
+                    }
 
                     if let Err(e) = self.store.append_relay_decision(
                         &thread_id,
@@ -687,6 +787,9 @@ impl RelayCoordinator {
                     }) {
                         Ok(p) => p,
                         Err(e) => {
+                            if let Some(tx) = pull_result_tx.take() {
+                                let _ = tx.send(Err(e.clone()));
+                            }
                             final_reason = StopReason::HostError;
                             final_sub = Some("storage_write_failed".to_string());
                             final_possible_sent = false;
@@ -694,6 +797,9 @@ impl RelayCoordinator {
                             break;
                         }
                     };
+                    if let Some(tx) = pull_result_tx.take() {
+                        let _ = tx.send(Ok(post.clone()));
+                    }
                     let _ = self.store.append_relay_decision(
                         &thread_id,
                         &post.post_id,
@@ -718,6 +824,9 @@ impl RelayCoordinator {
                 }
             }
         }
+
+        self.turn_hub
+            .notify_all_stopped(final_reason.as_str(), &final_detail);
 
         if let Ok(rec) = self.store.append_stopped(
             &thread_id,
@@ -912,6 +1021,7 @@ mod tests {
                 supports_render_voice: false,
                 supports_stage_participation: false,
                 avatar_revision: None,
+                approved_tools: vec![],
             };
             adp.insert(
                 pid.to_string(),
@@ -973,6 +1083,7 @@ mod tests {
             supports_render_voice: false,
             supports_stage_participation: false,
             avatar_revision: None,
+            approved_tools: vec![],
         };
         adp_arc.lock().unwrap().insert(
             "p_muse".to_string(),
@@ -1095,6 +1206,7 @@ mod tests {
             supports_render_voice: false,
             supports_stage_participation: false,
             avatar_revision: None,
+            approved_tools: vec![],
         };
         adp4.insert(
             lucky_p.participant_id.clone(),
@@ -1164,6 +1276,7 @@ mod tests {
             supports_render_voice: false,
             supports_stage_participation: false,
             avatar_revision: None,
+            approved_tools: vec![],
         };
         adp5.insert(
             lucky5.participant_id.clone(),
@@ -1232,6 +1345,7 @@ mod tests {
             supports_render_voice: false,
             supports_stage_participation: true,
             avatar_revision: None,
+            approved_tools: vec![],
         };
         adp6.insert(
             lucky6.participant_id.clone(),
@@ -1273,6 +1387,106 @@ mod tests {
         assert_eq!(
             d6.stopped.as_ref().unwrap().sub_reason.as_deref(),
             Some("mascot_manual_restore")
+        );
+
+        // 7つ目のテスト：マスコットMCP無しの PullTurn 参加者が wait_for_turn + submit_turn_reply でリレー完走する
+        let mut reg7 = ParticipantRegistry::new();
+        reg7.register_local_participant("p_mio", "ミオ", ParticipantManifest::default());
+        let alice = reg7
+            .register_external_join(
+                "0.2",
+                "アリス",
+                crate::ClientKind::Agent,
+                Some("テストオーナー"),
+                Some("alice-key-1"),
+                ParticipantManifest::default(),
+            )
+            .unwrap();
+        reg7.update_permissions(
+            &alice.participant_id,
+            ParticipantPermissions {
+                can_read: true,
+                can_post: true,
+                can_relay: true,
+                tts_enabled: true,
+            },
+        )
+        .unwrap();
+        let mut adp7 = AdapterStore::new();
+        adp7.insert(
+            "p_mio".to_string(),
+            ParticipantAdapter::LocalDemo(crate::adapter::LocalDemoRelayAdapter {
+                participant_id: "p_mio".to_string(),
+                display_name: "ミオ".to_string(),
+                delay: Duration::from_millis(10),
+            }),
+        );
+        adp7.insert(
+            alice.participant_id.clone(),
+            ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                participant_id: alice.participant_id.clone(),
+                display_name: alice.display_name.clone(),
+                mascot_enhancement: None,
+            }),
+        );
+
+        let hub7 = PullTurnHub::new();
+        let meta7 = store
+            .create_thread("PullTurn一本化リレーテスト", "relay", vec![], HashMap::new(), 1, json!({}))
+            .unwrap();
+        let coord7 = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::new(Mutex::new(reg7)),
+            Arc::new(Mutex::new(adp7)),
+            hub7.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        let alice_pid = alice.participant_id.clone();
+        let hub7_client = hub7.clone();
+        let client_task = tokio::spawn(async move {
+            let outcome = hub7_client.wait_for_turn(&alice_pid, 5).await.unwrap();
+            let crate::turn_hub::WaitTurnOutcome::Turn(prompt) = outcome else {
+                panic!("expected Turn outcome");
+            };
+            let rx = hub7_client
+                .submit_turn_reply(
+                    &alice_pid,
+                    &prompt.turn_id,
+                    "ミオに返信して\n[happy] 掲示板MCP一本だけで参加できたよ！".to_string(),
+                )
+                .unwrap();
+            let post = rx.await.unwrap().unwrap();
+            assert_eq!(post.res_no, 2);
+            assert_eq!(post.source_kind, "mcp_pull");
+            assert!(!post.is_demo);
+        });
+
+        coord7
+            .start_relay(
+                meta7.thread_id.clone(),
+                "一本化テスト".to_string(),
+                "p_mio".to_string(),
+                1,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+        client_task.await.unwrap();
+        for _ in 0..80 {
+            if !coord7.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d7 = store.load_thread(&meta7.thread_id).unwrap();
+        assert_eq!(d7.posts.len(), 2);
+        assert_eq!(d7.posts[1].speaker_name, "アリス");
+        assert_eq!(d7.posts[1].source_kind, "mcp_pull");
+        assert_eq!(
+            d7.stopped.as_ref().unwrap().sub_reason.as_deref(),
+            Some("max_rounds_reached")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

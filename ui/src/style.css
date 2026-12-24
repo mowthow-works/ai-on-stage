@@ -133,7 +133,8 @@ body {
 .participant-row-main {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -152,6 +153,7 @@ body {
   padding: 1px 5px;
   border-radius: 4px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .perm-badge.observer {
@@ -178,6 +180,8 @@ body {
   background: #dcfce7;
   color: #15803d;
   border: 1px solid #86efac;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .mcp-url-line {
@@ -203,6 +207,154 @@ body {
 .mcp-hint {
   font-size: 10.5px;
   color: var(--text-sub);
+}
+
+.join-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.join-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 7px;
+}
+
+.join-step-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.join-step-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.join-step-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.join-guide-btn {
+  width: 100%;
+  font-size: 11px;
+  padding: 5px 8px;
+  text-align: center;
+}
+
+.join-step-status {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.advanced-mcp-box {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.owner-chip {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #eef2ff;
+  color: #3730a3;
+  border: 1px solid #c7d2fe;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cap-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: #475569;
+  padding-top: 2px;
+}
+
+.stage-card-owner {
+  font-size: 10px;
+  color: #cbd5e1;
+  background: rgba(51, 65, 85, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+  padding: 0 6px;
+  margin-top: 2px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cap-approval-banner {
+  margin: 0;
+  padding: 10px 14px;
+  background: #eef2ff;
+  border-bottom: 1px solid #6366f1;
+  border-left: 4px solid #4f46e5;
+  color: #1e1b4b;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cap-approval-text {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.cap-approval-controls {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.cap-token-input {
+  flex: 1;
+  min-width: 220px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid #a5b4fc;
+  background: #ffffff;
+  font-size: 12px;
+}
+
+.res-item.retracted {
+  opacity: 0.72;
+  background: #f1f5f9;
+  border-style: dashed;
+}
+
+.res-item.retracted .res-body {
+  color: #64748b;
+  font-style: italic;
 }
 
 .approval-banner {

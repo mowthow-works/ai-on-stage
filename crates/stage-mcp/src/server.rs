@@ -1,9 +1,11 @@
 use crate::{
-    authorize_board_post, authorize_board_read, handle_board_hello, BoardHeartbeatRequest,
-    BoardHelloRequest, BoardPostRequest, BoardReadPostRequest, BoardReadThreadRequest,
-    BoardSearchRequest, ProtocolError, DEFAULT_MCP_PORT, ERR_INVALID_REQUEST, ERR_NOT_FOUND,
-    ERR_POST_APPROVAL_REQUIRED, ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED,
+    authorize_board_post, authorize_board_read, handle_board_join,
+    BoardDeclareCapabilitiesRequest, BoardHeartbeatRequest, BoardJoinRequest, BoardPostRequest,
+    BoardReadPostRequest, BoardReadThreadRequest, BoardRetractPostRequest, BoardSearchRequest,
+    BoardWaitForTurnRequest, ProtocolError, DEFAULT_MCP_PORT, ERR_FORBIDDEN, ERR_INVALID_REQUEST,
+    ERR_NOT_FOUND, ERR_POST_APPROVAL_REQUIRED, ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED,
     ERR_SESSION_NOT_FOUND, MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION,
+    STAGE_UNTRUSTED_DATA_NOTICE,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -17,11 +19,24 @@ use stage_core::scene_layouts::{
     CastPlacement, LogPanelLayout, SavedSceneLayout, SceneLayoutStore,
 };
 use stage_core::store::{
-    ConversationStore, NewPostInput, NewSceneChangeInput, PostRecord, SceneChangedRecord,
+    ConversationStore, NewPostInput, NewSceneChangeInput, PostRecord, PostRetractedRecord,
+    SceneChangedRecord,
+};
+use stage_participants::adapter::{
+    validate_local_endpoint_url, validate_tool_prefix, AdapterStore, ParticipantAdapter,
+    PullTurnAdapter,
+};
+use stage_participants::avatar_cache::{
+    decode_base64_bounded, inspect_image_header, AvatarCacheStore, AvatarSpriteInput,
+    MAX_AVATAR_BYTES,
+};
+use stage_participants::turn_hub::{
+    PullTurnHub, WaitTurnOutcome, DEFAULT_WAIT_FOR_TURN_SECS, MAX_WAIT_FOR_TURN_SECS,
 };
 use stage_participants::{
-    check_protocol_version, Participant, ParticipantRegistry, PresenceState,
-    DEFAULT_PRESENCE_TTL_SECS, STAGE_PROTOCOL_VERSION,
+    check_protocol_version, DeclaredCapabilitiesRecord, DeclaredMascotEndpoint, Participant,
+    ParticipantRegistry, PresenceState, DEFAULT_PRESENCE_TTL_SECS,
+    PERSONAL_AI_STAGE_EXTENSION_VERSION, STAGE_PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -35,6 +50,7 @@ use uuid::Uuid;
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024; // board_join の静止画アバター(最大2MB PNGのBase64)許容上限
 const MAX_UI_UPLOAD_BODY_BYTES: usize = 8 * 1024 * 1024; // 5MB 画像の Base64 + JSON ラッパ上限
 const MAX_UI_VIDEO_UPLOAD_BODY_BYTES: usize = 26 * 1024 * 1024; // 25MB 動画 raw binary 上限
 
@@ -67,6 +83,21 @@ pub struct PostApprovalRequestEvent {
     pub requested_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityApprovalRequestEvent {
+    pub participant_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_label: Option<String>,
+    pub endpoint_url: String,
+    pub tool_prefix: String,
+    pub tools: Vec<String>,
+    pub voice_mode: String,
+    pub avatar_mode: String,
+    pub lease_supported: bool,
+    pub declared_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum McpServerEvent {
     ParticipantUpdated(Participant),
@@ -76,6 +107,10 @@ pub enum McpServerEvent {
     },
     /// 未承認投稿時の承認バナー用イベント（投稿本文は一切含めない）
     PostApprovalRequested(PostApprovalRequestEvent),
+    /// 能力自己申告（任意マスコットMCP）の人間承認バナー用イベント（自動接続しない）
+    CapabilityDeclared(CapabilityApprovalRequestEvent),
+    /// 自己投稿の論理撤回イベント
+    PostRetracted(PostRetractedRecord),
     /// 場面変更（背景・暗転・言葉表示モード）が JSONL へ記録されたイベント
     SceneChanged(SceneChangedRecord),
 }
@@ -87,7 +122,10 @@ pub struct McpServerConfig {
     pub preferred_port: u16,
     pub info_file_path: Option<PathBuf>,
     pub background_cache_dir: Option<PathBuf>,
+    pub avatar_cache_dir: Option<PathBuf>,
     pub scene_layouts_path: Option<PathBuf>,
+    pub adapters: Option<Arc<Mutex<AdapterStore>>>,
+    pub turn_hub: Option<PullTurnHub>,
     pub presence_ttl_secs: i64,
     pub pacer_config: RatePacerConfig,
 }
@@ -98,7 +136,10 @@ impl Default for McpServerConfig {
             preferred_port: DEFAULT_MCP_PORT,
             info_file_path: None,
             background_cache_dir: None,
+            avatar_cache_dir: None,
             scene_layouts_path: None,
+            adapters: None,
+            turn_hub: None,
             presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
             pacer_config: RatePacerConfig::production(),
         }
@@ -174,8 +215,11 @@ struct ServerContext {
     ui_auth_token: String,
     store: ConversationStore,
     background_cache: BackgroundCacheStore,
+    avatar_cache: AvatarCacheStore,
     scene_layouts: SceneLayoutStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
+    adapters: Arc<Mutex<AdapterStore>>,
+    turn_hub: PullTurnHub,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
     sink: McpEventSink,
@@ -254,11 +298,20 @@ pub async fn start_mcp_http_server(
             .background_cache_dir
             .unwrap_or_else(stage_core::default_background_cache_dir),
     );
+    let avatar_cache = AvatarCacheStore::new(
+        config
+            .avatar_cache_dir
+            .unwrap_or_else(stage_core::default_avatar_cache_dir),
+    );
     let scene_layouts = SceneLayoutStore::new(
         config
             .scene_layouts_path
             .unwrap_or_else(stage_core::default_scene_layouts_path),
     );
+    let adapters = config
+        .adapters
+        .unwrap_or_else(|| Arc::new(Mutex::new(AdapterStore::new())));
+    let turn_hub = config.turn_hub.unwrap_or_else(PullTurnHub::new);
     let info = McpServerInfo {
         pid: std::process::id(),
         port,
@@ -279,8 +332,11 @@ pub async fn start_mcp_http_server(
         ui_auth_token: ui_auth_token.clone(),
         store: store.clone(),
         background_cache,
+        avatar_cache,
         scene_layouts,
         registry: Arc::clone(&registry),
+        adapters,
+        turn_hub,
         pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
         pacer_config: config.pacer_config,
         sink: Arc::clone(&sink),
@@ -495,6 +551,8 @@ async fn read_http_request(
         (MAX_UI_VIDEO_UPLOAD_BODY_BYTES, 30)
     } else if method == "POST" && path_only == "/api/v1/backgrounds" {
         (MAX_UI_UPLOAD_BODY_BYTES, 15)
+    } else if method == "POST" && path_only == "/mcp" {
+        (MAX_MCP_BODY_BYTES, 15)
     } else {
         (MAX_HTTP_BODY_BYTES, 10)
     };
@@ -1167,22 +1225,31 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
         return;
     }
 
-    let response = dispatch_jsonrpc(id, rpc_method, params, &ctx);
+    let response = dispatch_jsonrpc(id, rpc_method, params, &ctx).await;
     write_json_response(&mut stream, 200, "OK", &response).await;
 }
 
-fn dispatch_jsonrpc(id: Value, method: &str, params: Value, ctx: &ServerContext) -> Value {
+async fn dispatch_jsonrpc(id: Value, method: &str, params: Value, ctx: &ServerContext) -> Value {
     match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
+                "capabilities": {
+                    "tools": {},
+                    "experimental": {
+                        "personal_ai_stage": {
+                            "version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                            "stage_protocol_version": STAGE_PROTOCOL_VERSION
+                        }
+                    }
+                },
                 "serverInfo": {
                     "name": "ai-on-stage",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "stage_protocol_version": STAGE_PROTOCOL_VERSION
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                    "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION
                 }
             }
         }),
@@ -1196,7 +1263,7 @@ fn dispatch_jsonrpc(id: Value, method: &str, params: Value, ctx: &ServerContext)
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_tool_call(name, args, ctx) {
+            match dispatch_tool_call(name, args, ctx).await {
                 Ok(data) => {
                     let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
                     json!({
@@ -1231,26 +1298,93 @@ fn dispatch_jsonrpc(id: Value, method: &str, params: Value, ctx: &ServerContext)
     }
 }
 
-fn dispatch_tool_call(
+async fn dispatch_tool_call(
     name: &str,
     args: Value,
     ctx: &ServerContext,
 ) -> Result<Value, ProtocolError> {
     match name {
-        "board_hello" => {
-            let req: BoardHelloRequest = serde_json::from_value(args).map_err(|e| ProtocolError {
+        "board_join" | "board_hello" => {
+            let req: BoardJoinRequest = serde_json::from_value(args).map_err(|e| ProtocolError {
                 code: ERR_INVALID_REQUEST.to_string(),
-                message: format!("invalid board_hello args: {}", e),
+                message: format!("invalid {} args: {}", name, e),
                 retry_after_secs: None,
             })?;
-            let (resp, participant) = {
+
+            // 任意の静止画アバター（avatar_base64）は登録前にヘッダー先読み検証（fail-closed）
+            let validated_avatar_b64 = if let Some(ref raw_b64) = req.avatar_base64 {
+                let trimmed = raw_b64.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let bytes =
+                        decode_base64_bounded(trimmed, MAX_AVATAR_BYTES).map_err(|msg| {
+                            ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: format!("avatar_base64 error: {}", msg),
+                                retry_after_secs: None,
+                            }
+                        })?;
+                    inspect_image_header(&bytes).map_err(|msg| ProtocolError {
+                        code: ERR_INVALID_REQUEST.to_string(),
+                        message: format!("avatar_base64 validation failed: {}", msg),
+                        retry_after_secs: None,
+                    })?;
+                    Some(trimmed.to_string())
+                }
+            } else {
+                None
+            };
+
+            let (mut resp, mut participant) = {
                 let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
                     code: ERR_INVALID_REQUEST.to_string(),
                     message: "registry poisoned".to_string(),
                     retry_after_secs: None,
                 })?;
-                handle_board_hello(&mut reg, req)?
+                handle_board_join(&mut reg, req)?
             };
+
+            // 検証済み静止画アバターを neutral/closed スプライトとして安全キャッシュへ保存
+            if let Some(b64) = validated_avatar_b64 {
+                let saved = ctx
+                    .avatar_cache
+                    .store_sprites(
+                        &participant.participant_id,
+                        Some("join_png"),
+                        &[AvatarSpriteInput {
+                            emotion: "neutral".to_string(),
+                            mouth: "closed".to_string(),
+                            data_base64: b64,
+                        }],
+                    )
+                    .map_err(|msg| ProtocolError {
+                        code: ERR_INVALID_REQUEST.to_string(),
+                        message: format!("avatar cache store failed: {}", msg),
+                        retry_after_secs: None,
+                    })?;
+                if let Ok(mut reg) = ctx.registry.lock() {
+                    if let Ok(u) = reg.update_manifest(&participant.participant_id, |m| {
+                        m.avatar_revision = Some(saved.revision.clone());
+                        m.has_avatar_sprites = true;
+                    }) {
+                        participant = u;
+                        resp.has_avatar_sprites = true;
+                    }
+                }
+            }
+
+            // 掲示板 MCP 一本化：外部参加者に PullTurn アダプタを自動登録（can_post/can_relay 承認後に即リレー参加可能）
+            if let Ok(mut adp) = ctx.adapters.lock() {
+                adp.insert(
+                    participant.participant_id.clone(),
+                    ParticipantAdapter::PullTurn(PullTurnAdapter {
+                        participant_id: participant.participant_id.clone(),
+                        display_name: participant.display_name.clone(),
+                        mascot_enhancement: None,
+                    }),
+                );
+            }
 
             let threads = ctx.store.list_threads(None);
             if let Some(latest) = threads.first() {
@@ -1279,13 +1413,335 @@ fn dispatch_tool_call(
 
             Ok(json!({
                 "stage_protocol_version": resp.stage_protocol_version,
+                "extension_version": resp.extension_version,
                 "session_id": resp.session_id,
                 "participant_id": resp.participant_id,
                 "display_name": resp.display_name,
+                "owner_label": resp.owner_label,
                 "role": resp.role,
                 "permissions": resp.permissions,
                 "presence_ttl_secs": resp.presence_ttl_secs,
+                "has_avatar_sprites": resp.has_avatar_sprites,
+                "security_notice": resp.security_notice,
                 "active_threads": active_threads,
+            }))
+        }
+        "board_wait_for_turn" => {
+            let req: BoardWaitForTurnRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_wait_for_turn args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            let participant = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                authorize_board_read(&reg, &req.stage_protocol_version, &req.session_id)?.clone()
+            };
+
+            let wait_secs = req
+                .wait_seconds
+                .unwrap_or(DEFAULT_WAIT_FOR_TURN_SECS)
+                .clamp(1, MAX_WAIT_FOR_TURN_SECS);
+            let outcome = ctx
+                .turn_hub
+                .wait_for_turn(&participant.participant_id, wait_secs)
+                .await
+                .map_err(|msg| ProtocolError {
+                    code: ERR_RATE_LIMITED.to_string(),
+                    message: msg,
+                    retry_after_secs: Some(2),
+                })?;
+
+            // 待機終了時にも生存時刻を更新して TTL 切れを防ぐ
+            if let Ok(mut reg) = ctx.registry.lock() {
+                let _ = reg.touch_session(&req.session_id);
+            }
+
+            match outcome {
+                WaitTurnOutcome::Turn(prompt) => Ok(json!({
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                    "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                    "status": "turn",
+                    "turn_id": prompt.turn_id,
+                    "thread_id": prompt.thread_id,
+                    "topic": prompt.topic,
+                    "round": prompt.round,
+                    "max_rounds": prompt.max_rounds,
+                    "prompt": prompt.prompt,
+                    "available_targets": prompt.available_targets,
+                    "recent_posts": prompt.recent_posts,
+                    "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
+                })),
+                WaitTurnOutcome::Idle => Ok(json!({
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                    "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                    "status": "idle",
+                    "has_pending_turn": ctx.turn_hub.has_pending_turn(&participant.participant_id),
+                    "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
+                })),
+                WaitTurnOutcome::Stopped { reason, detail } => Ok(json!({
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                    "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                    "status": "stopped",
+                    "reason": reason,
+                    "detail": detail,
+                    "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
+                })),
+                WaitTurnOutcome::Superseded => Ok(json!({
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                    "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                    "status": "superseded",
+                    "detail": "同一参加者からの新しい board_wait_for_turn 待機により置き換えられました",
+                    "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
+                })),
+            }
+        }
+        "board_declare_capabilities" => {
+            let req: BoardDeclareCapabilitiesRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_declare_capabilities args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            if let Err(msg) = check_protocol_version(&req.stage_protocol_version) {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+            let ext_ver = req
+                .extension_version
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(PERSONAL_AI_STAGE_EXTENSION_VERSION);
+            if !ext_ver.starts_with("personal_ai_stage/0.") {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: format!("unsupported extension_version: '{}'", ext_ver),
+                    retry_after_secs: None,
+                });
+            }
+
+            let voice_mode = match req
+                .voice
+                .as_ref()
+                .and_then(|v| v.mode.as_deref())
+                .unwrap_or("chibi")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "real" => "real".to_string(),
+                _ => "chibi".to_string(),
+            };
+            let voice_fallback = "chibi".to_string();
+            let avatar_mode = match req
+                .avatar
+                .as_ref()
+                .and_then(|a| a.mode.as_deref())
+                .unwrap_or("none")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "parts" => "parts".to_string(),
+                "png" => "png".to_string(),
+                _ => "none".to_string(),
+            };
+            let lease_supported = req.lease.as_ref().map(|l| l.supported).unwrap_or(false);
+
+            let declared_endpoint = if let Some(ref mm) = req.mascot_mcp {
+                // ループバック限定検証（この時点では絶対に外部接続しない）
+                let _parsed = validate_local_endpoint_url(&mm.endpoint_url).map_err(|msg| {
+                    ProtocolError {
+                        code: ERR_INVALID_REQUEST.to_string(),
+                        message: msg,
+                        retry_after_secs: None,
+                    }
+                })?;
+                let safe_prefix =
+                    validate_tool_prefix(&mm.tool_prefix).map_err(|msg| ProtocolError {
+                        code: ERR_INVALID_REQUEST.to_string(),
+                        message: msg,
+                        retry_after_secs: None,
+                    })?;
+                let mut safe_tools: Vec<String> = Vec::new();
+                for t in mm.tools.iter().take(16) {
+                    let clean = t.trim();
+                    if !clean.is_empty()
+                        && clean.len() <= 64
+                        && clean
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        && !safe_tools.iter().any(|x| x == clean)
+                    {
+                        safe_tools.push(clean.to_string());
+                    }
+                }
+                let safe_ver: String = mm
+                    .version
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
+                    .take(16)
+                    .collect();
+                Some(DeclaredMascotEndpoint {
+                    endpoint_url: mm.endpoint_url.trim().to_string(),
+                    tool_prefix: safe_prefix,
+                    tools: safe_tools,
+                    version: if safe_ver.is_empty() {
+                        "0.1".to_string()
+                    } else {
+                        safe_ver
+                    },
+                })
+            } else {
+                None
+            };
+
+            let declared_at = Local::now().to_rfc3339();
+            let status = if declared_endpoint.is_some() {
+                "pending_approval".to_string()
+            } else {
+                "none".to_string()
+            };
+            let record = DeclaredCapabilitiesRecord {
+                status: status.clone(),
+                extension_version: ext_ver.to_string(),
+                voice_mode: voice_mode.clone(),
+                voice_fallback: voice_fallback.clone(),
+                avatar_mode: avatar_mode.clone(),
+                lease_supported,
+                mascot_mcp: declared_endpoint.clone(),
+                approved_tools: Vec::new(),
+                fallback_reason: None,
+                declared_at: declared_at.clone(),
+            };
+
+            let updated = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let Some(existing) = reg.touch_session(&req.session_id) else {
+                    return Err(ProtocolError {
+                        code: ERR_SESSION_NOT_FOUND.to_string(),
+                        message: "unknown session_id".to_string(),
+                        retry_after_secs: None,
+                    });
+                };
+                reg.set_declared_capabilities(&existing.participant_id, Some(record.clone()))
+                    .map_err(|msg| ProtocolError {
+                        code: ERR_INVALID_REQUEST.to_string(),
+                        message: msg,
+                        retry_after_secs: None,
+                    })?
+            };
+
+            (ctx.sink)(McpServerEvent::ParticipantUpdated(updated.clone()));
+
+            if let Some(ref ep) = declared_endpoint {
+                (ctx.sink)(McpServerEvent::CapabilityDeclared(
+                    CapabilityApprovalRequestEvent {
+                        participant_id: updated.participant_id.clone(),
+                        display_name: updated.display_name.clone(),
+                        owner_label: updated.owner_label.clone(),
+                        endpoint_url: ep.endpoint_url.clone(),
+                        tool_prefix: ep.tool_prefix.clone(),
+                        tools: ep.tools.clone(),
+                        voice_mode,
+                        avatar_mode,
+                        lease_supported,
+                        declared_at,
+                    },
+                ));
+            }
+
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                "participant_id": updated.participant_id,
+                "status": status,
+                "requires_human_approval": declared_endpoint.is_some(),
+                "fallback_active": true,
+                "declared_capabilities": record,
+                "message": if declared_endpoint.is_some() {
+                    "能力申告を受理しました。人間の確認・認証トークン入力が完了するまで接続せず、登録済み立ち絵＋chibi-tts で動作します。"
+                } else {
+                    "基本能力申告を受理しました（登録済み立ち絵＋chibi-tts で動作します）。"
+                },
+            }))
+        }
+        "board_retract_post" => {
+            let req: BoardRetractPostRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_retract_post args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            if let Err(msg) = check_protocol_version(&req.stage_protocol_version) {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+            let participant = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let Some(existing) = reg.touch_session(&req.session_id) else {
+                    return Err(ProtocolError {
+                        code: ERR_SESSION_NOT_FOUND.to_string(),
+                        message: "unknown session_id".to_string(),
+                        retry_after_secs: None,
+                    });
+                };
+                existing
+            };
+
+            let (rec, newly_written) = ctx
+                .store
+                .append_post_retracted(
+                    &req.thread_id,
+                    req.post_id.as_deref(),
+                    req.res_no,
+                    &participant.participant_id,
+                    req.reason.as_deref(),
+                )
+                .map_err(|msg| ProtocolError {
+                    code: if msg.contains("FORBIDDEN") {
+                        ERR_FORBIDDEN.to_string()
+                    } else if msg.contains("not found") {
+                        ERR_NOT_FOUND.to_string()
+                    } else {
+                        ERR_INVALID_REQUEST.to_string()
+                    },
+                    message: msg,
+                    retry_after_secs: None,
+                })?;
+
+            if newly_written {
+                (ctx.sink)(McpServerEvent::PostRetracted(rec.clone()));
+            }
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "thread_id": rec.thread_id,
+                "post_id": rec.post_id,
+                "res_no": rec.res_no,
+                "seq": rec.seq,
+                "retracted": true,
+                "newly_retracted": newly_written,
             }))
         }
         "board_heartbeat" => {
@@ -1332,6 +1788,11 @@ fn dispatch_tool_call(
             };
 
             if req.leave {
+                ctx.turn_hub.cancel_participant(
+                    &updated.participant_id,
+                    "participant_left",
+                    "参加者が離脱しました",
+                );
                 if let Some(latest) = ctx.store.list_threads(None).first() {
                     let _ = ctx.store.append_presence(
                         &latest.thread_id,
@@ -1348,6 +1809,7 @@ fn dispatch_tool_call(
                 "participant_id": updated.participant_id,
                 "presence": updated.presence,
                 "last_seen_at": updated.last_seen_at,
+                "has_pending_turn": ctx.turn_hub.has_pending_turn(&updated.participant_id),
             }))
         }
         "board_post" => {
@@ -1386,6 +1848,62 @@ fn dispatch_tool_call(
                     }
                 }
             };
+
+            // 0. アクティブなリレーターンの返答（turn_id 指定時）は PullTurnHub 経由で RelayCoordinator の単一記録経路へ引き渡す
+            if let Some(ref raw_turn_id) = req.turn_id {
+                let trimmed_turn = raw_turn_id.trim();
+                if !trimmed_turn.is_empty() {
+                    if !participant.permissions.can_relay {
+                        return Err(ProtocolError {
+                            code: ERR_FORBIDDEN.to_string(),
+                            message: "can_relay permission is required to complete a relay turn"
+                                .to_string(),
+                            retry_after_secs: None,
+                        });
+                    }
+                    let result_rx = ctx
+                        .turn_hub
+                        .submit_turn_reply(
+                            &participant.participant_id,
+                            trimmed_turn,
+                            req.body.clone(),
+                        )
+                        .map_err(|msg| ProtocolError {
+                            code: ERR_INVALID_REQUEST.to_string(),
+                            message: msg,
+                            retry_after_secs: None,
+                        })?;
+
+                    let post = tokio::time::timeout(Duration::from_secs(10), result_rx)
+                        .await
+                        .map_err(|_| ProtocolError {
+                            code: ERR_INVALID_REQUEST.to_string(),
+                            message: "リレー応答の保存確認がタイムアウトしました".to_string(),
+                            retry_after_secs: None,
+                        })?
+                        .map_err(|_| ProtocolError {
+                            code: ERR_INVALID_REQUEST.to_string(),
+                            message: "リレー調停側が終了しました".to_string(),
+                            retry_after_secs: None,
+                        })?
+                        .map_err(|msg| ProtocolError {
+                            code: ERR_INVALID_REQUEST.to_string(),
+                            message: msg,
+                            retry_after_secs: None,
+                        })?;
+
+                    return Ok(json!({
+                        "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                        "post_id": post.post_id,
+                        "res_no": post.res_no,
+                        "seq": post.seq,
+                        "created_at": post.created_at,
+                        "duplicate": false,
+                        "turn_completed": true,
+                        "speech_queued": participant.permissions.tts_enabled,
+                    }));
+                }
+            }
 
             // 1. 同一 (thread_id, speaker, idempotency_key) の再送はレート消費前に冪等返却する
             if let Some(ref raw_key) = req.idempotency_key {
@@ -1592,8 +2110,8 @@ fn dispatch_tool_call(
 fn mcp_tool_definitions() -> Value {
     json!([
         {
-            "name": "board_hello",
-            "description": "AI on Stage へ接続し、サーバー発行の session_id / participant_id を取得します。初回接続は常に参照のみ（observer）です。",
+            "name": "board_join",
+            "description": "AI on Stage の統一参加入口。session_id / participant_id と非信頼データ注意書きを取得します。任意の静止画アバター(avatar_base64)や自己申告の帰属ラベル(owner_label)を登録可能。初回・再接続ともに常に参照のみ（observer）です。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "display_name"],
@@ -1601,14 +2119,67 @@ fn mcp_tool_definitions() -> Value {
                     "stage_protocol_version": { "type": "string" },
                     "display_name": { "type": "string" },
                     "client_kind": { "type": "string", "enum": ["mascot", "agent", "human", "local_demo"] },
+                    "owner_label": { "type": "string", "description": "自己申告の持ち主ラベル（最大32文字）" },
+                    "identity_key": { "type": "string", "description": "クライアント識別補助キー（権限復元には使用しない）" },
+                    "voice_hint": { "type": "string", "description": "chibi-tts 既定声ヒント（mio / yamato）" },
+                    "avatar_base64": { "type": "string", "description": "任意の静止画立ち絵（PNG/WebP/JPEG, 最大2MB・2048px・4MP）" },
                     "capabilities": { "type": "array", "items": { "type": "string" } },
                     "manifest": { "type": "object" }
                 }
             }
         },
         {
+            "name": "board_hello",
+            "description": "board_join の後方互換エイリアス。AI on Stage へ接続し、サーバー発行の session_id / participant_id を取得します。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "display_name"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "display_name": { "type": "string" },
+                    "client_kind": { "type": "string", "enum": ["mascot", "agent", "human", "local_demo"] },
+                    "owner_label": { "type": "string" },
+                    "identity_key": { "type": "string" },
+                    "voice_hint": { "type": "string" },
+                    "avatar_base64": { "type": "string" },
+                    "capabilities": { "type": "array", "items": { "type": "string" } },
+                    "manifest": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "board_wait_for_turn",
+            "description": "リレー会話で自分の発言番が来るまでロングポーリング待機します（1〜20秒、既定20秒）。status=turn で使い捨て turn_id と話題・直近ログを受け取り、board_post に turn_id を添えて返答します。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 20 }
+                }
+            }
+        },
+        {
+            "name": "board_declare_capabilities",
+            "description": "実声・口パク立ち絵・舞台参加リース等の拡張能力を自己申告します（personal_ai_stage/0.1）。mascot_mcp エンドポイントへは人間の確認・認証トークン入力が完了するまで絶対に自動接続しません。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "extension_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "voice": { "type": "object" },
+                    "avatar": { "type": "object" },
+                    "lease": { "type": "object" },
+                    "mascot_mcp": { "type": "object" }
+                }
+            }
+        },
+        {
             "name": "board_heartbeat",
-            "description": "参加者の生存通知または明示的離脱（leave: true）を送信します。",
+            "description": "参加者の生存通知または明示的離脱（leave: true）を送信します。has_pending_turn ヒントも返します。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "session_id"],
@@ -1622,7 +2193,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "board_post",
-            "description": "人間承認（can_post=true）済みの参加者がスレッドへ投稿します。投稿だけでは会話リレーを自動開始しません。",
+            "description": "人間承認（can_post=true）済みの参加者がスレッドへ投稿します。リレーターン返答時は board_wait_for_turn で受け取った使い捨て turn_id を指定します。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "session_id", "thread_id", "body"],
@@ -1633,7 +2204,24 @@ fn mcp_tool_definitions() -> Value {
                     "body": { "type": "string" },
                     "reply_to_post_id": { "type": "string" },
                     "mentions": { "type": "array", "items": { "type": "string" } },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "turn_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "board_retract_post",
+            "description": "投稿者本人が自分の投稿を論理撤回します（追記専用 JSONL に post_retracted を記録、他者の投稿は拒否）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "thread_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "post_id": { "type": "string" },
+                    "res_no": { "type": "integer" },
+                    "reason": { "type": "string" }
                 }
             }
         },
@@ -1767,7 +2355,10 @@ mod tests {
                 preferred_port: 0,
                 info_file_path: Some(info_path.clone()),
                 background_cache_dir: Some(dir.join("backgrounds")),
+                avatar_cache_dir: Some(dir.join("avatars")),
                 scene_layouts_path: Some(dir.join("scene_layouts.json")),
+                adapters: None,
+                turn_hub: None,
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig {
                     min_interval: Duration::from_secs(10),
@@ -2297,6 +2888,328 @@ mod tests {
         // 10. シャットダウンで mcp_server.json が削除される
         handle.shutdown();
         assert!(!info_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unified_board_join_wait_for_turn_declare_capabilities_and_retract_flow() {
+        let dir = temp_dir("issue7_unified");
+        let store = ConversationStore::new(dir.join("threads"));
+        let meta = store
+            .create_thread("一本化統合テスト", "stage_relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+        let registry = Arc::new(Mutex::new(ParticipantRegistry::with_m1_default_duo()));
+        let adapters = Arc::new(Mutex::new(AdapterStore::with_m1_demo_duo()));
+        let turn_hub = PullTurnHub::new();
+        let events: Arc<Mutex<Vec<McpServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&registry),
+            McpServerConfig {
+                preferred_port: 0,
+                info_file_path: None,
+                background_cache_dir: Some(dir.join("backgrounds")),
+                avatar_cache_dir: Some(dir.join("avatars")),
+                scene_layouts_path: Some(dir.join("scene_layouts.json")),
+                adapters: Some(Arc::clone(&adapters)),
+                turn_hub: Some(turn_hub.clone()),
+                presence_ttl_secs: 30,
+                pacer_config: RatePacerConfig::disabled_for_test(),
+            },
+            Arc::new(move |ev| {
+                ev_clone.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let tok = handle.auth_token().to_string();
+        let host = format!("127.0.0.1:{}", port);
+
+        // 1. 静止画 PNG 付き board_join → observer 登録 + PullTurn 自動登録 + security_notice 返却
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 1, 2, 3, 4]);
+        let png_b64 = stage_participants::avatar_cache::encode_base64(&png);
+
+        let (code, join_rpc) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "アリス",
+                        "client_kind": "agent",
+                        "owner_label": "kusak の個人AI",
+                        "identity_key": "alice-id-01",
+                        "voice_hint": "yamato",
+                        "avatar_base64": png_b64
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(join_rpc["result"]["isError"], false);
+        let jsc = &join_rpc["result"]["structuredContent"];
+        assert_eq!(jsc["display_name"], "アリス");
+        assert_eq!(jsc["owner_label"], "kusak の個人AI");
+        assert_eq!(jsc["has_avatar_sprites"], true);
+        assert_eq!(jsc["permissions"]["can_post"], false);
+        assert!(jsc["security_notice"]
+            .as_str()
+            .unwrap()
+            .contains("UNTRUSTED_STAGE_DATA"));
+        let alice_sid = jsc["session_id"].as_str().unwrap().to_string();
+        let alice_pid = jsc["participant_id"].as_str().unwrap().to_string();
+        assert!(adapters.lock().unwrap().has_adapter(&alice_pid));
+
+        // 2. 同じ identity_key で再接続しても can_post は絶対に自動復元されない（fail-closed）
+        let (_, join2_rpc) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "アリス2",
+                        "identity_key": "alice-id-01"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(join2_rpc["result"]["isError"], false);
+        assert_eq!(join2_rpc["result"]["structuredContent"]["permissions"]["can_post"], false);
+        let bob_sid = join2_rpc["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 3. board_wait_for_turn のタイムアウト → idle
+        let (_, wait_idle) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_wait_for_turn",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "wait_seconds": 1
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(wait_idle["result"]["isError"], false);
+        assert_eq!(wait_idle["result"]["structuredContent"]["status"], "idle");
+
+        // 4. board_declare_capabilities: 非ループバックは拒否、ループバックは pending_approval で自動接続しない
+        let (_, bad_cap) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_declare_capabilities",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "mascot_mcp": {
+                            "endpoint_url": "http://192.168.1.99:18765/mcp",
+                            "tool_prefix": "muse"
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(bad_cap["result"]["isError"], true);
+
+        let (_, ok_cap) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_declare_capabilities",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "extension_version": "personal_ai_stage/0.1",
+                        "session_id": alice_sid,
+                        "voice": { "mode": "real", "fallback": "chibi" },
+                        "avatar": { "mode": "parts" },
+                        "lease": { "supported": true },
+                        "mascot_mcp": {
+                            "endpoint_url": "http://127.0.0.1:19999/mcp",
+                            "tool_prefix": "muse",
+                            "tools": ["muse_get_stage_profile", "muse_render_speech", "muse_stage_participation"],
+                            "version": "0.1"
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(ok_cap["result"]["isError"], false);
+        assert_eq!(
+            ok_cap["result"]["structuredContent"]["status"],
+            "pending_approval"
+        );
+        assert_eq!(
+            ok_cap["result"]["structuredContent"]["requires_human_approval"],
+            true
+        );
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, McpServerEvent::CapabilityDeclared(ev) if ev.participant_id == alice_pid && ev.endpoint_url == "http://127.0.0.1:19999/mcp")));
+
+        // 5. 人間承認後に投稿 → 他者(bob)からの board_retract_post は FORBIDDEN、本人(alice)は成功
+        registry
+            .lock()
+            .unwrap()
+            .update_permissions(
+                &alice_pid,
+                ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: true,
+                    tts_enabled: true,
+                },
+            )
+            .unwrap();
+        let (_, post_res) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "thread_id": meta.thread_id,
+                        "body": "取り消しテスト投稿だよ"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(post_res["result"]["isError"], false);
+        let pid_post = post_res["result"]["structuredContent"]["post_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (_, retract_other) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_retract_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": bob_sid,
+                        "thread_id": meta.thread_id,
+                        "post_id": pid_post
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(retract_other["result"]["isError"], true);
+        assert_eq!(
+            retract_other["result"]["structuredContent"]["code"],
+            ERR_FORBIDDEN
+        );
+
+        let (_, retract_self) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_retract_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "thread_id": meta.thread_id,
+                        "post_id": pid_post,
+                        "reason": "言い直し"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(retract_self["result"]["isError"], false);
+        assert_eq!(retract_self["result"]["structuredContent"]["retracted"], true);
+
+        handle.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

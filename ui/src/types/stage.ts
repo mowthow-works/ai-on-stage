@@ -20,14 +20,37 @@ export interface ParticipantManifest {
 
 export type PresenceState = "online" | "thinking" | "speaking" | "away" | "offline";
 
+export interface DeclaredMascotEndpoint {
+  endpoint_url: string;
+  tool_prefix: string;
+  tools: string[];
+  version: string;
+}
+
+export interface DeclaredCapabilitiesRecord {
+  status: "none" | "pending_approval" | "approved" | "rejected" | "fallback" | string;
+  extension_version: string;
+  voice_mode: string;
+  voice_fallback: string;
+  avatar_mode: string;
+  lease_supported: boolean;
+  mascot_mcp?: DeclaredMascotEndpoint | null;
+  approved_tools: string[];
+  fallback_reason?: string | null;
+  declared_at: string;
+}
+
 export interface Participant {
   participant_id: string;
   session_id?: string;
   display_name: string;
+  owner_label?: string | null;
+  identity_key?: string | null;
   client_kind: "local_demo" | "mascot" | "agent" | "human";
   permissions: ParticipantPermissions;
   presence: PresenceState;
   manifest: ParticipantManifest;
+  declared_capabilities?: DeclaredCapabilitiesRecord | null;
   last_seen_at: string;
 }
 
@@ -66,6 +89,19 @@ export interface PostRecord {
   round: number;
   is_demo?: boolean;
   source_kind?: string;
+  retracted?: boolean;
+  retracted_at?: string | null;
+  retracted_reason?: string | null;
+  created_at: string;
+}
+
+export interface PostRetractedRecord {
+  seq: number;
+  thread_id: string;
+  post_id: string;
+  res_no: number;
+  retracted_by: string;
+  reason?: string | null;
   created_at: string;
 }
 
@@ -103,6 +139,19 @@ export interface StoppedRecord {
   round: number;
   is_demo?: boolean;
   source_kind?: string;
+  retracted?: boolean;
+  retracted_at?: string | null;
+  retracted_reason?: string | null;
+  created_at: string;
+}
+
+export interface PostRetractedRecord {
+  seq: number;
+  thread_id: string;
+  post_id: string;
+  res_no: number;
+  retracted_by: string;
+  reason?: string | null;
   created_at: string;
 }
 
@@ -284,6 +333,19 @@ export interface PostApprovalRequestEvent {
   thread_id: string;
   requested_permission: string;
   requested_at: string;
+}
+
+export interface CapabilityApprovalRequestEvent {
+  participant_id: string;
+  display_name: string;
+  owner_label?: string | null;
+  endpoint_url: string;
+  tool_prefix: string;
+  tools: string[];
+  voice_mode: string;
+  avatar_mode: string;
+  lease_supported: boolean;
+  declared_at: string;
 }
 
 export interface RelayRuntimeStatus {
