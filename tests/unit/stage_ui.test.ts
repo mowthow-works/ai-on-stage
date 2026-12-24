@@ -23,6 +23,12 @@ import {
   evaluateBackdropTreatment,
 } from "../../ui/src/scene/luminance";
 import {
+  computeExternalJoinSummary,
+  formatCapabilityApprovalSummary,
+  formatOwnerLabelChip,
+  summarizeDeclaredCapabilities,
+} from "../../ui/src/mcp/joinHelpers";
+import {
   computeAutoImmersiveTransition,
   estimateBubbleDisplayLines,
   resolveEffectiveSpeechMode,
@@ -368,5 +374,93 @@ describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scen
     });
     expect(clampedLog.float_x_pct + clampedLog.float_w_pct).toBeLessThanOrEqual(0.981);
     expect(clampedLog.float_y_pct + clampedLog.float_h_pct).toBeLessThanOrEqual(0.981);
+  });
+});
+
+describe("Issue #7 unified MCP join & capability helpers", () => {
+  it("labels owner_label explicitly as self-declared and formats capability approval banner with exact endpoint", () => {
+    expect(formatOwnerLabelChip("kusak の個人AI")).toBe("自己申告: kusak の個人AI");
+    expect(formatOwnerLabelChip("   ")).toBeNull();
+    expect(formatOwnerLabelChip(null)).toBeNull();
+
+    const summary = formatCapabilityApprovalSummary({
+      participant_id: "p_abc123",
+      display_name: "ラッキー",
+      owner_label: "kusak",
+      endpoint_url: "http://127.0.0.1:18765/mcp",
+      tool_prefix: "muse",
+      tools: ["muse_get_stage_profile", "muse_render_speech", "muse_stage_participation"],
+      voice_mode: "real",
+      avatar_mode: "parts",
+      lease_supported: true,
+      declared_at: "2026-12-24T00:00:00Z",
+    });
+    expect(summary).toContain("自己申告");
+    expect(summary).toContain("http://127.0.0.1:18765/mcp");
+    expect(summary).toContain("実声(render_speech)");
+    expect(summary).toContain("自動接続していません");
+
+    expect(
+      summarizeDeclaredCapabilities({
+        status: "pending_approval",
+        extension_version: "personal_ai_stage/0.1",
+        voice_mode: "real",
+        voice_fallback: "chibi",
+        avatar_mode: "parts",
+        lease_supported: true,
+        approved_tools: [],
+        declared_at: "2026-12-24T00:00:00Z",
+      }),
+    ).toContain("能力承認待ち");
+
+    const joinSummary = computeExternalJoinSummary([
+      {
+        participant_id: "p_mio",
+        display_name: "ミオ",
+        client_kind: "local_demo",
+        permissions: { can_read: true, can_post: true, can_relay: true, tts_enabled: true },
+        presence: "online",
+        manifest: {
+          avatar_label: "M",
+          accent_color: "#15803d",
+          voice_id: "mio",
+          voice_engine: "chibi-tts",
+          role_tagline: "",
+          emotions: [],
+        },
+        last_seen_at: "",
+      },
+      {
+        participant_id: "p_alice",
+        display_name: "アリス",
+        client_kind: "agent",
+        permissions: { can_read: true, can_post: false, can_relay: false, tts_enabled: false },
+        presence: "online",
+        manifest: {
+          avatar_label: "A",
+          accent_color: "#2563eb",
+          voice_id: "mio",
+          voice_engine: "chibi-tts",
+          role_tagline: "",
+          emotions: [],
+        },
+        declared_capabilities: {
+          status: "pending_approval",
+          extension_version: "personal_ai_stage/0.1",
+          voice_mode: "real",
+          voice_fallback: "chibi",
+          avatar_mode: "parts",
+          lease_supported: true,
+          approved_tools: [],
+          declared_at: "",
+        },
+        last_seen_at: "",
+      },
+    ]);
+    expect(joinSummary).toEqual({
+      connectedCount: 1,
+      pendingPostCount: 1,
+      pendingCapCount: 1,
+    });
   });
 });

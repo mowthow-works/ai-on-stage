@@ -2,16 +2,20 @@ pub mod adapter;
 pub mod avatar_cache;
 pub mod manifest_import;
 pub mod relay;
+pub mod turn_hub;
 
 use chrono::{DateTime, Duration as ChronoDuration, Local};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub const STAGE_PROTOCOL_VERSION: &str = "0.1";
+pub const STAGE_PROTOCOL_VERSION: &str = "0.2";
+pub const PERSONAL_AI_STAGE_EXTENSION_VERSION: &str = "personal_ai_stage/0.1";
 pub const STAGE_PROTOCOL_MAJOR: u32 = 0;
 pub const DEFAULT_PRESENCE_TTL_SECS: i64 = 30;
 pub const MAX_DISPLAY_NAME_CHARS: usize = 32;
+pub const MAX_OWNER_LABEL_CHARS: usize = 32;
+pub const MAX_IDENTITY_KEY_CHARS: usize = 64;
 
 /// プロトコルバージョン互換性検査（メジャー不一致は fail-closed 拒否）。
 pub fn check_protocol_version(client_version: &str) -> Result<(), String> {
@@ -144,16 +148,82 @@ impl Default for ParticipantManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredMascotEndpoint {
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub tool_prefix: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredCapabilitiesRecord {
+    /// `"none"` | `"pending_approval"` | `"approved"` | `"rejected"` | `"fallback"`
+    pub status: String,
+    #[serde(default)]
+    pub extension_version: String,
+    #[serde(default)]
+    pub voice_mode: String,
+    #[serde(default)]
+    pub voice_fallback: String,
+    #[serde(default)]
+    pub avatar_mode: String,
+    #[serde(default)]
+    pub lease_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mascot_mcp: Option<DeclaredMascotEndpoint>,
+    #[serde(default)]
+    pub approved_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub declared_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Participant {
     pub participant_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub display_name: String,
+    /// 自己申告の帰属ラベル（UI上では必ず「自己申告」と明示する）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_label: Option<String>,
+    /// 任意のクライアント識別子（権限の自動復元・自動承認には絶対に使用しない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_key: Option<String>,
     pub client_kind: ClientKind,
     pub permissions: ParticipantPermissions,
     pub presence: PresenceState,
     pub manifest: ParticipantManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_capabilities: Option<DeclaredCapabilitiesRecord>,
     pub last_seen_at: String,
+}
+
+/// 任意の短いラベル文字列から制御文字・ゼロ幅・方向制御文字を除去し、文字数上限を適用する。
+pub fn sanitize_optional_label(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(max_chars).collect())
+    }
 }
 
 /// 表示名の制御文字・ゼロ幅文字・方向制御文字を除去し、文字数上限を適用する。
@@ -245,10 +315,13 @@ impl ParticipantRegistry {
             participant_id: participant_id.to_string(),
             session_id: None,
             display_name: resolved_name,
+            owner_label: None,
+            identity_key: None,
             client_kind: ClientKind::LocalDemo,
             permissions: ParticipantPermissions::local_stage_default(),
             presence: PresenceState::Online,
             manifest,
+            declared_capabilities: None,
             last_seen_at: now.to_rfc3339(),
         };
         if !self.participants.contains_key(participant_id) {
@@ -278,10 +351,13 @@ impl ParticipantRegistry {
             participant_id: pid.clone(),
             session_id: None,
             display_name: resolved_name,
+            owner_label: None,
+            identity_key: None,
             client_kind: ClientKind::Mascot,
             permissions: ParticipantPermissions::local_stage_default(),
             presence: PresenceState::Online,
             manifest,
+            declared_capabilities: None,
             last_seen_at: now.to_rfc3339(),
         };
         if !self.participants.contains_key(&pid) {
@@ -304,8 +380,7 @@ impl ParticipantRegistry {
         None
     }
 
-    /// 外部参加者の `board_hello` を受理する。
-    /// `participant_id` / `session_id` / 権限はすべてサーバー側で決定し、初回は必ず observer（参照のみ）。
+    /// 外部参加者の `board_hello`（後方互換）を受理する。
     pub fn register_external_hello(
         &mut self,
         protocol_version: &str,
@@ -313,20 +388,46 @@ impl ParticipantRegistry {
         client_kind: ClientKind,
         manifest: ParticipantManifest,
     ) -> Result<Participant, String> {
+        self.register_external_join(
+            protocol_version,
+            raw_display_name,
+            client_kind,
+            None,
+            None,
+            manifest,
+        )
+    }
+
+    /// 外部参加者の統一入口 `board_join` を受理する。
+    /// `participant_id` / `session_id` / 権限はすべてサーバー側で決定し、`identity_key` の有無にかかわらず初回・再接続ともに必ず observer（参照のみ）。
+    pub fn register_external_join(
+        &mut self,
+        protocol_version: &str,
+        raw_display_name: &str,
+        client_kind: ClientKind,
+        raw_owner_label: Option<&str>,
+        raw_identity_key: Option<&str>,
+        manifest: ParticipantManifest,
+    ) -> Result<Participant, String> {
         check_protocol_version(protocol_version)?;
         let now = Local::now();
         let participant_id = format!("p_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let session_id = format!("sess_{}", Uuid::new_v4().simple());
         let resolved_name = self.deduplicate_display_name(&sanitize_display_name(raw_display_name));
+        let owner_label = sanitize_optional_label(raw_owner_label, MAX_OWNER_LABEL_CHARS);
+        let identity_key = sanitize_optional_label(raw_identity_key, MAX_IDENTITY_KEY_CHARS);
 
         let p = Participant {
             participant_id: participant_id.clone(),
             session_id: Some(session_id.clone()),
             display_name: resolved_name,
+            owner_label,
+            identity_key,
             client_kind,
             permissions: ParticipantPermissions::observer_default(),
             presence: PresenceState::Online,
             manifest,
+            declared_capabilities: None,
             last_seen_at: now.to_rfc3339(),
         };
 
@@ -335,6 +436,18 @@ impl ParticipantRegistry {
         self.session_to_participant.insert(session_id, participant_id.clone());
         self.last_seen_times.insert(participant_id, now);
         Ok(p)
+    }
+
+    pub fn set_declared_capabilities(
+        &mut self,
+        participant_id: &str,
+        record: Option<DeclaredCapabilitiesRecord>,
+    ) -> Result<Participant, String> {
+        let Some(p) = self.participants.get_mut(participant_id) else {
+            return Err("participant not found".to_string());
+        };
+        p.declared_capabilities = record;
+        Ok(p.clone())
     }
 
     fn deduplicate_display_name(&self, base: &str) -> String {

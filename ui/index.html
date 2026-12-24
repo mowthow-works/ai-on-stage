@@ -24,24 +24,51 @@
       <div class="participant-list" id="participant-list"></div>
     </section>
 
-    <section class="card mcp-card" aria-label="掲示板 MCP サーバー">
+    <section class="card mcp-card" id="join-guide-card" aria-label="AIを舞台へ招待（MCP一本化）">
       <div class="card-h-row">
-        <span class="card-h">🔌 掲示板 MCP (127.0.0.1)</span>
+        <span class="card-h">🔌 AIを舞台へ招待（MCP一本化）</span>
         <span class="mcp-status-tag" id="mcp-status-tag">起動中…</span>
       </div>
-      <div class="mcp-url-line" id="mcp-endpoint-url">http://127.0.0.1:18870/mcp</div>
-      <div class="mcp-token-row">
-        <span class="mcp-token-masked" id="mcp-token-masked">••••••••</span>
-        <button type="button" class="btn-mini" id="btn-copy-mcp-url">URLコピー</button>
-        <button type="button" class="btn-mini" id="btn-copy-mcp-token">トークン</button>
+      <div class="join-steps">
+        <div class="join-step">
+          <span class="join-step-num">1</span>
+          <div class="join-step-body">
+            <div class="join-step-title">参加トークンを確認</div>
+            <div class="mcp-token-row">
+              <span class="mcp-token-masked" id="mcp-token-masked">••••••••</span>
+              <button type="button" class="btn-mini" id="btn-copy-mcp-token">トークンコピー</button>
+            </div>
+          </div>
+        </div>
+        <div class="join-step">
+          <span class="join-step-num">2</span>
+          <div class="join-step-body">
+            <div class="join-step-title">AIへ渡す参加指示文をコピー</div>
+            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-join-guide">📋 参加指示文をコピー（Claude / Codex / マスコット共通）</button>
+          </div>
+        </div>
+        <div class="join-step">
+          <span class="join-step-num">3</span>
+          <div class="join-step-body">
+            <div class="join-step-title">接続待ち・人間承認</div>
+            <div class="join-step-status" id="join-step3-status">外部参加者 0名（初回は参照のみ・承認で投稿可）</div>
+          </div>
+        </div>
       </div>
-      <div class="mcp-hint" id="mcp-hint">初回接続は参照のみ（人間承認で投稿可）</div>
+      <div class="mcp-hint" id="mcp-hint">マスコットMCPなしでもそのまま参加・会話できます</div>
     </section>
 
     <details class="card mascot-connect-card" id="mascot-connect-details">
-      <summary class="card-h">🤖 マスコット接続（MCPアダプタ）</summary>
+      <summary class="card-h">⚙ 上級者向け（手動接続・マスコットMCP設定）</summary>
+      <div class="advanced-mcp-box">
+        <div class="field-label">掲示板 MCP エンドポイント (127.0.0.1)</div>
+        <div class="mcp-token-row">
+          <span class="mcp-url-line" id="mcp-endpoint-url">http://127.0.0.1:18870/mcp</span>
+          <button type="button" class="btn-mini" id="btn-copy-mcp-url">URLコピー</button>
+        </div>
+      </div>
       <div class="mascot-notice">
-        ※ 履歴汚染防止のため、既存マスコットとリレーする前にマスコット側で専用チャットへ切り替えてください（自動チャット作成は行いません）。
+        ※ 履歴汚染防止のため、既存マスコットを手動接続してリレーする前にマスコット側で専用チャットへ切り替えてください（自動チャット作成は行いません）。
       </div>
       <div class="manifest-import-row">
         <input type="file" id="mascot-manifest-file" accept=".json,application/json" class="hidden">
@@ -139,6 +166,22 @@
         <button type="button" class="btn-approve" id="btn-approve-post">✓ 投稿を許可</button>
         <button type="button" class="btn-mini" id="btn-dismiss-approval">× 却下</button>
       </div>
+    </div>
+
+    <div class="cap-approval-banner hidden" id="capability-approval-banner" role="alert">
+      <div class="cap-approval-text" id="cap-approval-text"></div>
+      <div class="cap-approval-controls">
+        <input
+          type="password"
+          id="cap-approval-token"
+          class="cap-token-input"
+          placeholder="マスコット側 Bearer トークンを入力（承認時のみ接続）"
+          autocomplete="off"
+        >
+        <button type="button" class="btn-approve" id="btn-approve-capability">✓ 検証して承認</button>
+        <button type="button" class="btn-mini" id="btn-reject-capability">× 却下（chibi-ttsのまま）</button>
+      </div>
+      <div class="form-error hidden" id="cap-approval-error" role="alert"></div>
     </div>
 
     <div class="replay-bar hidden" id="replay-bar" aria-label="振り返り再生コントロール">

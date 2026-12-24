@@ -25,6 +25,7 @@ AI on Stage のすべてのスレッド記録は、`%LOCALAPPDATA%\AIonStage\thr
 7. **`stopped`**: 会話停止記録（`reason` [8分類], `sub_reason`, `possible_sent`, `detail`, `round`）。
 8. **`thread_ended`**: スレッド終了サマリ（`final_reason`, `sub_reason`, `possible_sent`, `total_posts`, `completed_rounds`）。
 9. **`scene_changed`**（Issue #4 / #6）: 場面（背景画像・背景動画・暗転上書き・ぼかし手動切替・言葉表示形式・住人配置・ログ配置）の変更履歴（`schema_version: 2` [v1 後方互換], `background_kind` [`"preset"` | `"user"` | `"user_video"`], `background_id`, `dim_override` [`"auto"` | `"light"` | `"strong"` | `"off"`], `blur_override` [`"off"` | `"light"` | `"strong"`], `speech_display_mode` [`"bubble"` | `"subtitle"`], `layout_preset` [`"auto_even"` | `"auto_spotlight"` | `"custom"`], `cast_placements` [足元中央アンカー `x_pct`/`y_pct`/`scale`/`z_index`/`display_name_hint`], `log_layout` [`mode`/`open`/`dock_size`/`float_*_pct`], `actor`）。`res_no` は消費しない。直前の場面状態と完全一致する連打は追記を省略して肥大化を防ぐ。ユーザー背景画像・背景動画ファイル本体やローカル絶対パスは一切 JSONL に書かず、ID（`usr_<24hex>` / `vid_<24hex>`）のみ記録する。
+10. **`post_retracted`**（Issue #7）: 投稿者本人による投稿の論理撤回記録（`post_id`, `res_no`, `retracted_by`, `reason`）。追記専用を保つため元の `post` 行は改変・削除せず、`res_no` も消費しない。スレッド読込・振り返り再生・静的 HTML 書き出し・検索では撤回済みとして扱い、元の本文を表示・出力しない。
 
 ## 終了理由 8 分類（`reason`）と主な `sub_reason` 対応
 

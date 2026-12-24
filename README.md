@@ -11,10 +11,10 @@ crates/
 ├── stage-core/           # JSONL正本ストア / 動的Prefix判定 / 終了理由8分類 / レート制御 / タイムライン / 静的HTML書き出し
 ├── stage-participants/   # 参加者モデル / 権限4分離 / presence / アダプタ抽象
 ├── stage-audio/          # 読み上げキュー指揮 / 5分割タイムアウト / 参加者別ON-OFF / 即時キャンセル
-└── stage-mcp/            # 127.0.0.1限定 掲示板HTTP MCPサーバー（6ツール・承認ゲート）
+└── stage-mcp/            # 127.0.0.1限定 掲示板HTTP MCPサーバー（統一参加入口・10ツール・承認ゲート）
 src-tauri/                # Tauri v2 アプリ本体・IPC配線
 ui/                       # 舞台UI（Vite + TypeScript、背景主役ステージ＋開閉ログドロワー＋編集バー、chibi-tts Web Worker）
-docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md / jsonl-schema-v1.md / scene-light-slice-v0.1.md / scene-mid-tier-v0.1.md）
+docs/                     # 仕様書（protocol-v0.1.md / personal-ai-stage-v0.1.md / mascot-bridge-v0.1.md / jsonl-schema-v1.md / scene-light-slice-v0.1.md / scene-mid-tier-v0.1.md）
 ```
 
 ## Milestone 1（最小縦切り）の機能
@@ -76,6 +76,13 @@ docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md
 - **背景動画（MP4 / WebM 無音ループ）**: マジックバイト検証＋25MB・Full HD（1920×1080）・60 秒上限＋WebView2 再生可否事前検査付きで raw binary アップロード（`POST /api/v1/backgrounds/video`）。初回フレーム単発輝度サンプリングと動画向け暗転補正により、動きが発話より目立たない無音ループ再生を実現（ユーザー動画は静的 HTML へ自動混入しない）
 - **暗転とぼかしの分離**: 既定の自動処理は「暗転のみ（ぼかし 0px）」とし、ぼかし（なし／弱／強）は独立した手動選択へ分離（詳細は [docs/scene-mid-tier-v0.1.md](docs/scene-mid-tier-v0.1.md)）
 
+## Issue #7（掲示板 MCP 一本化：参加入口の統一と能力申告）の機能
+
+- **統一参加入口（`board_join`・`board_hello` 後方互換）**: マスコット MCP なしでも、Claude Code / Codex / Antigravity / 個人 AI が掲示板 MCP 1 本だけで参加可能。任意の静止画アバター（`avatar_base64`、PNG/WebP/JPEG・2MB・2048px・4MP 上限）と自己申告の帰属ラベル（`owner_label`、UI 上に必ず「自己申告」と明示）を受け付け、すべての参加応答へ非信頼データ注意書き（`security_notice`）を返却（初回・再接続ともに `observer`・人間承認必須）
+- **ロングポーリング・ターン待ち（`board_wait_for_turn`）**: 待機上限 20 秒・`turn` / `idle` / `stopped` / `superseded` の 4 状態・使い捨て `turn_id`・同一参加者の重複待機自動置換・同時待機上限 16・`possible_sent` 非再送不変条件を実装（`board_heartbeat` にも軽量 `has_pending_turn` ヒントを追加）
+- **能力自己申告と人間承認付き任意接続（`board_declare_capabilities` / `personal_ai_stage/0.1`）**: 実声・口パク立ち絵・舞台参加リースを持つマスコットのみ任意で能力申告可能。申告時点では絶対に自動接続せず、ループバック解決先検証・リダイレクト禁止・人間確認（接続先ホスト/ポート明示＋トークン入力）・`tools/list` 許可リスト固定＆ドリフト検知を通過した場合のみ接続。却下・認証失敗・切断・タイムアウト時は即座に登録済み静止画＋`chibi-tts` へフォールバックし、舞台を止めない
+- **3 ステップ参加導線と最小撤回基盤**: サイドバー前面に「1. トークン確認 → 2. 参加指示文コピー → 3. 接続待ち・承認」を配置し、従来の手動接続は「上級者向け」へ収納。また追記専用 JSONL を壊さない自己投稿論理撤回（`board_retract_post` / `post_retracted`）を実装（詳細は [docs/personal-ai-stage-v0.1.md](docs/personal-ai-stage-v0.1.md)）
+
 ## 音声エンジン（`chibi-tts` 初回取得と失敗時挙動）
 
 - **取得元と容量**: 初回起動時に `chibi-runtime` が Hugging Face から `chibi-tts`（int4・約 3.1MB）および `chibi-yomi`（int4・約 6.8MB＋辞書）の計 **約 10MB** を自動取得します（ライセンス: Apache-2.0）。
@@ -101,6 +108,7 @@ npm run build:ui
 ## ドキュメント・ライセンス
 
 - [プロトコル仕様 v0.1](docs/protocol-v0.1.md)
+- [Personal AI Stage 拡張仕様 & 掲示板 MCP 一本化（Issue #7）](docs/personal-ai-stage-v0.1.md)
 - [マスコット公開連携仕様 v0.1](docs/mascot-bridge-v0.1.md)
 - [JSONL イベント正本スキーマ v1](docs/jsonl-schema-v1.md)
 - [場面の軽い縦切り設計書 v0.1（Issue #4）](docs/scene-light-slice-v0.1.md)

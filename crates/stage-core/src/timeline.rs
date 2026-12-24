@@ -296,10 +296,11 @@ pub fn build_replay_timeline(
         participant_order.push(pid.clone());
     }
 
-    let mut cues: Vec<TimelineCue> = Vec::with_capacity(detail.posts.len());
+    let active_posts: Vec<&PostRecord> = detail.posts.iter().filter(|p| !p.retracted).collect();
+    let mut cues: Vec<TimelineCue> = Vec::with_capacity(active_posts.len());
     let mut cursor_ms: u64 = 0;
 
-    for (idx, post) in detail.posts.iter().enumerate() {
+    for (idx, post) in active_posts.iter().enumerate() {
         let vm = visual_meta.get(&post.speaker);
         let snapshot_voice = post
             .voice_snapshot
@@ -419,7 +420,7 @@ pub fn build_replay_timeline(
     // scene_changed イベントを壁時計ではなく seq 順と再生キュークロックへ決定論的に対応付ける
     let mut initial_scene = TimelineSceneState::default();
     let mut scene_events: Vec<TimelineSceneEvent> = Vec::with_capacity(detail.scene_events.len());
-    let first_post_seq = detail.posts.first().map(|p| p.seq);
+    let first_post_seq = active_posts.first().map(|p| p.seq);
 
     for sc in &detail.scene_events {
         let state = TimelineSceneState {
@@ -445,7 +446,7 @@ pub fn build_replay_timeline(
             Some(_) => {
                 // sc.seq より前に位置する最後の post を探し、そのキュー終了直後を切替時刻とする
                 let mut prev_cue_idx: Option<usize> = None;
-                for (i, post) in detail.posts.iter().enumerate() {
+                for (i, post) in active_posts.iter().enumerate() {
                     if post.seq < sc.seq {
                         prev_cue_idx = Some(i);
                     } else {
@@ -476,7 +477,7 @@ pub fn build_replay_timeline(
         mode: detail.meta.mode.clone(),
         created_at: detail.meta.created_at.clone(),
         total_duration_ms,
-        total_post_count: detail.posts.len(),
+        total_post_count: active_posts.len(),
         participants,
         cues,
         initial_scene,

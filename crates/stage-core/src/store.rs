@@ -32,6 +32,8 @@ pub struct ThreadMeta {
     pub created_at: String,
 }
 
+pub const RETRACTED_POST_PLACEHOLDER: &str = "（この投稿は本人により取り消されました）";
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PostRecord {
     pub seq: u64,
@@ -76,6 +78,24 @@ pub struct PostRecord {
     pub is_demo: bool,
     #[serde(default)]
     pub source_kind: String,
+    #[serde(default)]
+    pub retracted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_reason: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PostRetractedRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    pub post_id: String,
+    pub res_no: u32,
+    pub retracted_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub created_at: String,
 }
 
@@ -214,6 +234,8 @@ pub struct ThreadDetail {
     pub permission_events: Vec<PermissionChangeRecord>,
     #[serde(default)]
     pub scene_events: Vec<SceneChangedRecord>,
+    #[serde(default)]
+    pub retracted_events: Vec<PostRetractedRecord>,
     pub speech_results: Vec<SpeechResultRecord>,
     pub stopped: Option<StoppedRecord>,
     pub last_seq: u64,
@@ -434,6 +456,9 @@ impl ConversationStore {
             } else {
                 input.source_kind
             },
+            retracted: false,
+            retracted_at: None,
+            retracted_reason: None,
             created_at: created_at.clone(),
         };
 
@@ -790,6 +815,128 @@ impl ConversationStore {
         Ok((rec, true))
     }
 
+    /// 投稿者本人による投稿の論理撤回（`post_retracted`）を追記する。
+    /// 元の `post` 行は改変せず、`res_no` も消費しない。他者の投稿撤回は fail-closed で拒否する。
+    pub fn append_post_retracted(
+        &self,
+        thread_id: &str,
+        post_id: Option<&str>,
+        res_no: Option<u32>,
+        retracted_by: &str,
+        reason: Option<&str>,
+    ) -> Result<(PostRetractedRecord, bool), String> {
+        let actor = retracted_by.trim();
+        if actor.is_empty() {
+            return Err("retracted_by is required".to_string());
+        }
+        let target_pid_opt = post_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        if target_pid_opt.is_none() && res_no.is_none() {
+            return Err("post_id または res_no のいずれかを指定してください".to_string());
+        }
+        let clean_reason = reason
+            .map(|r| {
+                r.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+
+        let path = self.thread_file_path(thread_id)?;
+        if !path.is_file() {
+            return Err("thread not found".to_string());
+        }
+        let file = fs::File::open(&path).map_err(|e| format!("open error: {}", e))?;
+        let reader = BufReader::new(file);
+
+        let mut max_seq: u64 = 0;
+        let mut found_post: Option<(String, u32, String)> = None;
+        let mut existing_retraction: Option<PostRetractedRecord> = None;
+
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(s) = val.get("seq").and_then(|v| v.as_u64()) {
+                max_seq = max_seq.max(s);
+            }
+            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ev_type == "post" {
+                let rn = val.get("res_no").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let pid = val
+                    .get("post_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("post_{}_{}", thread_id, rn));
+                let sp = val
+                    .get("speaker")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let matches_pid = target_pid_opt.map(|tp| tp == pid).unwrap_or(false);
+                let matches_res = res_no.map(|tr| tr == rn).unwrap_or(false);
+                if matches_pid || matches_res {
+                    found_post = Some((pid, rn, sp));
+                }
+            } else if ev_type == "post_retracted" {
+                if let Ok(rec) = serde_json::from_value::<PostRetractedRecord>(val) {
+                    let matches_pid = target_pid_opt.map(|tp| tp == rec.post_id).unwrap_or(false);
+                    let matches_res = res_no.map(|tr| tr == rec.res_no).unwrap_or(false);
+                    if matches_pid || matches_res {
+                        existing_retraction = Some(rec);
+                    }
+                }
+            }
+        }
+
+        let Some((resolved_pid, resolved_res_no, speaker)) = found_post else {
+            return Err("post not found".to_string());
+        };
+        if speaker != actor {
+            return Err("FORBIDDEN: 自分の投稿のみ取り消せます".to_string());
+        }
+        if let Some(existing) = existing_retraction {
+            return Ok((existing, false));
+        }
+
+        let seq = max_seq + 1;
+        let created_at = Local::now().to_rfc3339();
+        let rec = PostRetractedRecord {
+            seq,
+            thread_id: thread_id.to_string(),
+            post_id: resolved_pid,
+            res_no: resolved_res_no,
+            retracted_by: actor.to_string(),
+            reason: clean_reason,
+            created_at: created_at.clone(),
+        };
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "post_retracted",
+            "seq": rec.seq,
+            "thread_id": rec.thread_id,
+            "post_id": rec.post_id,
+            "res_no": rec.res_no,
+            "retracted_by": rec.retracted_by,
+            "reason": rec.reason,
+            "created_at": created_at,
+        });
+        self.append_event_locked(thread_id, &ev)?;
+        Ok((rec, true))
+    }
+
     pub fn append_relay_decision(
         &self,
         thread_id: &str,
@@ -970,6 +1117,7 @@ impl ConversationStore {
         let mut presence_events: Vec<PresenceRecord> = Vec::new();
         let mut permission_events: Vec<PermissionChangeRecord> = Vec::new();
         let mut scene_events: Vec<SceneChangedRecord> = Vec::new();
+        let mut retracted_events: Vec<PostRetractedRecord> = Vec::new();
         let mut speech_results: Vec<SpeechResultRecord> = Vec::new();
         let mut stopped: Option<StoppedRecord> = None;
         let mut last_seq: u64 = 0;
@@ -1016,6 +1164,22 @@ impl ConversationStore {
                 "scene_changed" => {
                     if let Ok(sc) = serde_json::from_value::<SceneChangedRecord>(val.clone()) {
                         scene_events.push(sc);
+                    }
+                }
+                "post_retracted" => {
+                    if let Ok(rr) = serde_json::from_value::<PostRetractedRecord>(val.clone()) {
+                        if let Some(post) = posts.iter_mut().find(|p| {
+                            (!rr.post_id.is_empty() && p.post_id == rr.post_id)
+                                || (rr.res_no > 0 && p.res_no == rr.res_no)
+                        }) {
+                            post.retracted = true;
+                            post.retracted_at = Some(rr.created_at.clone());
+                            post.retracted_reason = rr.reason.clone();
+                            post.body = RETRACTED_POST_PLACEHOLDER.to_string();
+                            post.raw_text = String::new();
+                            post.emotion_tags.clear();
+                        }
+                        retracted_events.push(rr);
                     }
                 }
                 "speech_result" => {
@@ -1128,6 +1292,7 @@ impl ConversationStore {
             presence_events,
             permission_events,
             scene_events,
+            retracted_events,
             speech_results,
             stopped,
             last_seq,
@@ -1261,6 +1426,9 @@ impl ConversationStore {
                 continue;
             };
             for p in detail.posts {
+                if p.retracted {
+                    continue;
+                }
                 if let Some(sp) = speaker {
                     if p.speaker != sp {
                         continue;
@@ -1674,6 +1842,119 @@ mod tests {
         assert_eq!(loaded.scene_events.len(), 1);
         assert_eq!(loaded.scene_events[0].background_id, "preset_daylight_sky");
         assert_eq!(loaded.scene_events[0].speech_display_mode, "bubble");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appends_post_retracted_without_consuming_res_no_and_enforces_owner_only() {
+        let dir = temp_dir("retract");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("投稿撤回検証", "stage_relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+
+        let p1 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_alice".to_string(),
+                speaker_name: "アリス".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[happy] 取り消し前の秘密テスト本文".to_string(),
+                raw_text: "[happy] 取り消し前の秘密テスト本文".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "mcp_board_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mcp_board".to_string(),
+            })
+            .unwrap();
+        assert_eq!(p1.res_no, 1);
+
+        // 他者の投稿撤回は fail-closed で拒否
+        let err = store
+            .append_post_retracted(
+                &meta.thread_id,
+                Some(&p1.post_id),
+                None,
+                "p_other",
+                Some("悪意の撤回"),
+            )
+            .unwrap_err();
+        assert!(err.contains("FORBIDDEN"));
+
+        // 本人による撤回は成功し、元の post 行は残したまま追記される
+        let (ret, newly_written) = store
+            .append_post_retracted(
+                &meta.thread_id,
+                Some(&p1.post_id),
+                None,
+                "p_alice",
+                Some("誤投稿のため"),
+            )
+            .unwrap();
+        assert!(newly_written);
+        assert_eq!(ret.res_no, 1);
+        assert_eq!(ret.retracted_by, "p_alice");
+
+        // 重複撤回は冪等に既存を返す
+        let (ret2, newly_written2) = store
+            .append_post_retracted(&meta.thread_id, Some(&p1.post_id), None, "p_alice", None)
+            .unwrap();
+        assert!(!newly_written2);
+        assert_eq!(ret2.seq, ret.seq);
+
+        // 次の投稿は res_no = 2（post_retracted が res_no を消費しないこと）
+        let p2 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_alice".to_string(),
+                speaker_name: "アリス".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "残る投稿本文".to_string(),
+                raw_text: "残る投稿本文".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "mcp_board_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mcp_board".to_string(),
+            })
+            .unwrap();
+        assert_eq!(p2.res_no, 2);
+
+        // load_thread では撤回済み扱い・本文秘匿、search_posts では非ヒット
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(detail.retracted_events.len(), 1);
+        assert!(detail.posts[0].retracted);
+        assert_eq!(detail.posts[0].body, RETRACTED_POST_PLACEHOLDER);
+        assert!(detail.posts[0].raw_text.is_empty());
+        assert!(!detail.posts[1].retracted);
+        assert!(store
+            .search_posts("秘密テスト本文", Some(&meta.thread_id), None, 20)
+            .is_empty());
+
+        // タイムラインおよび静的 HTML にも撤回済み本文が漏洩しないこと
+        let tl = crate::timeline::build_replay_timeline(&detail, &HashMap::new());
+        assert_eq!(tl.cues.len(), 1);
+        assert_eq!(tl.cues[0].res_no, 2);
+        let rendered = crate::export_html::render_static_html(&detail, &HashMap::new()).unwrap();
+        assert!(!rendered.html.contains("秘密テスト本文"));
+        assert!(rendered.html.contains("残る投稿本文"));
+
+        // JSONL ファイル自体は追記専用（元の post 行も壊れていないこと）
+        let raw_jsonl = fs::read_to_string(store.thread_file_path(&meta.thread_id).unwrap()).unwrap();
+        assert!(raw_jsonl.contains("\"type\":\"post\""));
+        assert!(raw_jsonl.contains("\"type\":\"post_retracted\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -3,6 +3,13 @@ import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
 import { DEFAULT_SCENE_STATE, probeVideoPlayability, StageClient } from "./client/stageClient";
 import {
+  computeExternalJoinSummary,
+  formatCapabilityApprovalSummary,
+  formatOwnerLabelChip,
+  RETRACTED_POST_PLACEHOLDER,
+  summarizeDeclaredCapabilities,
+} from "./mcp/joinHelpers";
+import {
   findActiveCueIndex,
   findSeekTargetCueIndex,
   formatReplayTime,
@@ -39,6 +46,7 @@ import type {
   BackgroundItem,
   BackgroundKind,
   BlurOverride,
+  CapabilityApprovalRequestEvent,
   CastLayoutPreset,
   CastPlacement,
   DimOverride,
@@ -54,6 +62,7 @@ import type {
   ParticipantPermissions,
   PostApprovalRequestEvent,
   PostRecord,
+  PostRetractedRecord,
   RelayRuntimeStatus,
   RenderedMascotSpeech,
   ReplayTimeline,
@@ -132,6 +141,7 @@ interface UiState {
   mascotAdapters: MascotAdapterPublicInfo[];
   mascotLeaseActive: Record<string, boolean>;
   pendingApproval: PostApprovalRequestEvent | null;
+  pendingCapApproval: CapabilityApprovalRequestEvent | null;
   dismissedApprovals: Map<string, number>;
   demoRunning: boolean;
   lipSyncLevels: Record<string, number>;
@@ -216,6 +226,7 @@ const state: UiState = {
   mascotAdapters: [],
   mascotLeaseActive: {},
   pendingApproval: null,
+  pendingCapApproval: null,
   dismissedApprovals: new Map(),
   demoRunning: false,
   lipSyncLevels: {},
@@ -283,6 +294,8 @@ const els = {
   mcpTokenMasked: document.getElementById("mcp-token-masked") as HTMLElement,
   btnCopyMcpUrl: document.getElementById("btn-copy-mcp-url") as HTMLButtonElement,
   btnCopyMcpToken: document.getElementById("btn-copy-mcp-token") as HTMLButtonElement,
+  btnCopyJoinGuide: document.getElementById("btn-copy-join-guide") as HTMLButtonElement,
+  joinStep3Status: document.getElementById("join-step3-status") as HTMLElement,
   mcpHint: document.getElementById("mcp-hint") as HTMLElement,
   mascotConnectForm: document.getElementById("mascot-connect-form") as HTMLFormElement,
   mascotManifestFile: document.getElementById("mascot-manifest-file") as HTMLInputElement,
@@ -370,6 +383,12 @@ const els = {
   approvalBannerText: document.getElementById("approval-banner-text") as HTMLElement,
   btnApprovePost: document.getElementById("btn-approve-post") as HTMLButtonElement,
   btnDismissApproval: document.getElementById("btn-dismiss-approval") as HTMLButtonElement,
+  capApprovalBanner: document.getElementById("capability-approval-banner") as HTMLElement,
+  capApprovalText: document.getElementById("cap-approval-text") as HTMLElement,
+  capApprovalToken: document.getElementById("cap-approval-token") as HTMLInputElement,
+  btnApproveCapability: document.getElementById("btn-approve-capability") as HTMLButtonElement,
+  btnRejectCapability: document.getElementById("btn-reject-capability") as HTMLButtonElement,
+  capApprovalError: document.getElementById("cap-approval-error") as HTMLElement,
   replayBar: document.getElementById("replay-bar") as HTMLElement,
   btnReplayPlayPause: document.getElementById("btn-replay-play-pause") as HTMLButtonElement,
   btnReplayStop: document.getElementById("btn-replay-stop") as HTMLButtonElement,
@@ -1208,6 +1227,16 @@ async function stopStageAction(): Promise<void> {
   }
 }
 
+function showCapApprovalError(msg: string | null): void {
+  if (!msg) {
+    els.capApprovalError.textContent = "";
+    els.capApprovalError.classList.add("hidden");
+  } else {
+    els.capApprovalError.textContent = msg;
+    els.capApprovalError.classList.remove("hidden");
+  }
+}
+
 function renderMcpCard(): void {
   const m = state.mcpStatus;
   if (!m || !m.running) {
@@ -1216,6 +1245,8 @@ function renderMcpCard(): void {
     els.mcpTokenMasked.textContent = "—";
     els.btnCopyMcpUrl.disabled = true;
     els.btnCopyMcpToken.disabled = true;
+    els.btnCopyJoinGuide.disabled = true;
+    els.joinStep3Status.textContent = "MCP サーバー停止中";
     return;
   }
   els.mcpStatusTag.textContent = `稼働中 v${m.stage_protocol_version}`;
@@ -1223,6 +1254,20 @@ function renderMcpCard(): void {
   els.mcpTokenMasked.textContent = m.token_masked;
   els.btnCopyMcpUrl.disabled = false;
   els.btnCopyMcpToken.disabled = false;
+  els.btnCopyJoinGuide.disabled = false;
+
+  const summary = computeExternalJoinSummary(state.participants);
+  const parts: string[] = [`外部参加者 ${summary.connectedCount}名`];
+  if (summary.pendingPostCount > 0) {
+    parts.push(`投稿承認待ち ${summary.pendingPostCount}名`);
+  }
+  if (summary.pendingCapCount > 0) {
+    parts.push(`能力承認待ち ${summary.pendingCapCount}名`);
+  }
+  if (summary.connectedCount === 0) {
+    parts.push("接続待機中（初回は参照のみ）");
+  }
+  els.joinStep3Status.textContent = parts.join(" / ");
 }
 
 function renderMascotAdapterList(): void {
@@ -1264,6 +1309,42 @@ function renderApprovalBanner(): void {
   els.approvalBanner.classList.remove("hidden");
 }
 
+function renderCapabilityApprovalBanner(): void {
+  let req = state.pendingCapApproval;
+  if (!req) {
+    const pendingParticipant = state.participants.find(
+      (p) => p.declared_capabilities?.status === "pending_approval" && p.declared_capabilities.mascot_mcp,
+    );
+    if (pendingParticipant?.declared_capabilities?.mascot_mcp) {
+      const decl = pendingParticipant.declared_capabilities;
+      const ep = decl.mascot_mcp;
+      if (ep) {
+        req = {
+          participant_id: pendingParticipant.participant_id,
+          display_name: pendingParticipant.display_name,
+          owner_label: pendingParticipant.owner_label ?? null,
+          endpoint_url: ep.endpoint_url,
+          tool_prefix: ep.tool_prefix,
+          tools: ep.tools,
+          voice_mode: decl.voice_mode,
+          avatar_mode: decl.avatar_mode,
+          lease_supported: decl.lease_supported,
+          declared_at: decl.declared_at,
+        };
+        state.pendingCapApproval = req;
+      }
+    }
+  }
+  if (!req) {
+    els.capApprovalBanner.classList.add("hidden");
+    els.capApprovalText.textContent = "";
+    showCapApprovalError(null);
+    return;
+  }
+  els.capApprovalText.textContent = formatCapabilityApprovalSummary(req);
+  els.capApprovalBanner.classList.remove("hidden");
+}
+
 function renderParticipantsSidebar(): void {
   els.speechGlobalToggle.checked = state.speechConfig.enabled;
   els.participantList.innerHTML = "";
@@ -1284,17 +1365,34 @@ function renderParticipantsSidebar(): void {
         state.mascotLeaseActive[p.participant_id] !== false,
     );
     const badgeHtml =
-      p.client_kind === "mascot"
-        ? leaseReleased
-          ? `<span class="perm-badge observer" title="マスコット側でデスクトップ単体へ復帰しています">🔓 単体復帰中</span><button type="button" class="btn-mini" data-rejoin-mascot="${escapeHtml(p.participant_id)}" title="マスコットを再び舞台へ参加させます（単体非表示・二重発話抑止）">🔄 舞台へ戻す</button>`
-          : leaseActive
-            ? `<span class="perm-badge approved">🤖 MCP</span><span class="perm-badge approved">🎭 舞台参加中</span>`
-            : `<span class="perm-badge approved">🤖 MCP</span>`
-        : isExternal
-          ? p.permissions.can_post
-            ? `<span class="perm-badge approved">✍ 投稿可</span>`
-            : `<span class="perm-badge observer">👀 参照のみ</span>`
-          : "";
+      leaseReleased
+        ? `<span class="perm-badge observer" title="マスコット側でデスクトップ単体へ復帰しています">🔓 単体復帰中</span><button type="button" class="btn-mini" data-rejoin-mascot="${escapeHtml(p.participant_id)}" title="マスコットを再び舞台へ参加させます（単体非表示・二重発話抑止）">🔄 舞台へ戻す</button>`
+        : leaseActive
+          ? `<span class="perm-badge approved">🤖 MCP</span><span class="perm-badge approved">🎭 舞台参加中</span>`
+          : p.client_kind === "mascot" && !p.session_id
+            ? `<span class="perm-badge approved">🤖 MCP</span>`
+            : isExternal
+              ? p.permissions.can_post
+                ? `<span class="perm-badge approved">✍ 投稿可</span>`
+                : `<span class="perm-badge observer">👀 参照のみ</span>`
+              : "";
+
+    const ownerText = formatOwnerLabelChip(p.owner_label);
+    const ownerHtml = ownerText
+      ? `<span class="owner-chip" title="参加者による自己申告の帰属ラベル">${escapeHtml(ownerText)}</span>`
+      : "";
+    const capSummary = summarizeDeclaredCapabilities(p.declared_capabilities);
+    const capRowHtml = capSummary
+      ? `<div class="cap-status-row">
+          <span>${escapeHtml(capSummary)}</span>
+          ${
+            p.declared_capabilities?.status === "pending_approval" ||
+            p.declared_capabilities?.status === "fallback"
+              ? `<button type="button" class="btn-mini" data-review-cap="${escapeHtml(p.participant_id)}">確認</button>`
+              : ""
+          }
+        </div>`
+      : "";
 
     const permsRowHtml = `
       <div class="participant-perms-row">
@@ -1323,13 +1421,17 @@ function renderParticipantsSidebar(): void {
           <span class="dot ${escapeHtml(p.presence)}"></span>
           <span class="participant-name" style="color:${escapeHtml(p.manifest.accent_color || "#1e293b")}">${escapeHtml(p.display_name)}</span>
           <span class="voice-chip">${escapeHtml(p.manifest.voice_id || "mio")}</span>
+          ${ownerHtml}
           ${badgeHtml}
         </div>
       </div>
+      ${capRowHtml}
       ${permsRowHtml}
     `;
     els.participantList.appendChild(row);
   }
+
+  renderMcpCard();
 
   // 発言者セレクト同期
   const prevSpeaker = els.speakerSelect.value;
@@ -1492,7 +1594,7 @@ function renderStage(): void {
   const key = effective
     .map((p) => {
       const spriteEntry = state.avatarSprites.get(p.participant_id);
-      return `${p.participant_id}:${p.display_name}:${p.manifest.voice_id}:${p.manifest.accent_color}:${p.manifest.supports_render_voice ? "1" : "0"}:${spriteEntry?.revision ?? ""}:${spriteEntry?.sprites.length ?? 0}`;
+      return `${p.participant_id}:${p.display_name}:${p.owner_label ?? ""}:${p.manifest.voice_id}:${p.manifest.accent_color}:${p.manifest.supports_render_voice ? "1" : "0"}:${p.declared_capabilities?.status ?? ""}:${spriteEntry?.revision ?? ""}:${spriteEntry?.sprites.length ?? 0}`;
     })
     .join("|");
   if (key === state.renderedStageKey && els.stageGrid.childElementCount === effective.length) {
@@ -1539,6 +1641,10 @@ function renderStage(): void {
     const voiceLabel = p.manifest.supports_render_voice
       ? `🎙 専用声（予備: ${p.manifest.voice_id || "mio"}）`
       : `chibi-tts: ${p.manifest.voice_id || "mio"}`;
+    const stageOwnerText = formatOwnerLabelChip(p.owner_label);
+    const stageOwnerHtml = stageOwnerText
+      ? `<div class="stage-card-owner" title="参加者による自己申告ラベル">${escapeHtml(stageOwnerText)}</div>`
+      : "";
 
     card.innerHTML = `
       <div class="char-bubble hidden" data-bubble-for="${escapeHtml(p.participant_id)}">
@@ -1556,6 +1662,7 @@ function renderStage(): void {
           <span class="stage-card-dot"></span>
           <span>${escapeHtml(p.display_name)}</span>
         </div>
+        ${stageOwnerHtml}
         <div class="stage-card-status">${escapeHtml(statusLabel)}</div>
         <div class="stage-card-voice">${escapeHtml(voiceLabel)}</div>
       </div>
@@ -1698,33 +1805,42 @@ function renderThreadDetail(): void {
     const item = document.createElement("article");
     const isSpeaking = speakingPostId === post.post_id;
     const isNew = state.latestAddedPostId === post.post_id;
-    item.className = `res-item${isSpeaking ? " speaking" : ""}${isNew ? " is-new" : ""}`;
+    const isRetracted = Boolean(post.retracted);
+    item.className = `res-item${isSpeaking ? " speaking" : ""}${isNew ? " is-new" : ""}${isRetracted ? " retracted" : ""}`;
     item.dataset.postId = post.post_id;
 
     const pInfo = participantMap.get(post.speaker);
     const color = pInfo?.manifest.accent_color || "#1e293b";
     const demoBadgeHtml = post.is_demo ? `<span class="demo-badge">DEMO</span>` : "";
-    const emotionsHtml = post.emotion_tags
-      .map((tag) => `<span class="emotion-badge">[${escapeHtml(tag)}]</span>`)
-      .join("");
-    const speakingHtml = isSpeaking
-      ? `<span class="speaking-badge">🔊 読み上げ中</span>`
+    const retractedBadgeHtml = isRetracted
+      ? `<span class="perm-badge observer">取消済</span>`
       : "";
-    const foot = formatSpeechFooter(post);
+    const emotionsHtml = isRetracted
+      ? ""
+      : post.emotion_tags
+          .map((tag) => `<span class="emotion-badge">[${escapeHtml(tag)}]</span>`)
+          .join("");
+    const speakingHtml =
+      isSpeaking && !isRetracted
+        ? `<span class="speaking-badge">🔊 読み上げ中</span>`
+        : "";
+    const foot = isRetracted ? null : formatSpeechFooter(post);
     const footHtml = foot
       ? `<div class="res-speech-foot ${foot.cls}">${escapeHtml(foot.text)}</div>`
       : "";
+    const displayBody = isRetracted ? RETRACTED_POST_PLACEHOLDER : post.body;
 
     item.innerHTML = `
       <div class="res-head">
         <span class="res-no">${post.res_no}</span>
         <span class="res-speaker" style="color:${escapeHtml(color)}">${escapeHtml(post.speaker_name)}</span>
         ${demoBadgeHtml}
+        ${retractedBadgeHtml}
         <span class="res-time">${escapeHtml(formatShortTime(post.created_at))}</span>
         ${emotionsHtml}
         ${speakingHtml}
       </div>
-      <div class="res-body">${escapeHtml(post.body)}</div>
+      <div class="res-body">${escapeHtml(displayBody)}</div>
       ${footHtml}
     `;
     els.resList.appendChild(item);
@@ -2342,9 +2458,75 @@ function bindEvents(): void {
     try {
       const token = await invoke<string>("get_mcp_token_for_copy");
       await navigator.clipboard.writeText(token);
-      els.mcpHint.textContent = "Bearer トークンをクリップボードへコピーしました";
+      els.mcpHint.textContent = "Step 1 完了: Bearer トークンをコピーしました";
     } catch (err) {
       els.mcpHint.textContent = `トークン取得エラー: ${String(err)}`;
+    }
+  });
+
+  els.btnCopyJoinGuide.addEventListener("click", async () => {
+    try {
+      const snippet = await invoke<string>("get_join_guide_snippet", { includeToken: true });
+      await navigator.clipboard.writeText(snippet);
+      els.mcpHint.textContent =
+        "Step 2 完了: 参加指示文をコピーしました。お好きな AI / マスコットへ貼り付けてください";
+    } catch (err) {
+      els.mcpHint.textContent = `参加指示文の生成エラー: ${String(err)}`;
+    }
+  });
+
+  els.btnApproveCapability.addEventListener("click", async () => {
+    const req = state.pendingCapApproval;
+    if (!req) return;
+    showCapApprovalError(null);
+    const token = els.capApprovalToken.value.trim();
+    if (!token) {
+      showCapApprovalError("マスコット側の Bearer トークンを入力してください");
+      els.capApprovalToken.focus();
+      return;
+    }
+    els.btnApproveCapability.disabled = true;
+    try {
+      const updated = await invoke<Participant>("approve_participant_capabilities", {
+        payload: {
+          participant_id: req.participant_id,
+          auth_token: token,
+        },
+      });
+      els.capApprovalToken.value = "";
+      state.pendingCapApproval = null;
+      renderCapabilityApprovalBanner();
+      await syncAvatarCacheForParticipant(updated);
+      showNotice(
+        `「${updated.display_name}」の拡張能力（実声・立ち絵・リース）を検証・承認しました`,
+      );
+    } catch (err) {
+      els.capApprovalToken.value = "";
+      showCapApprovalError(String(err));
+    } finally {
+      els.btnApproveCapability.disabled = false;
+    }
+  });
+
+  els.btnRejectCapability.addEventListener("click", async () => {
+    const req = state.pendingCapApproval;
+    if (!req) return;
+    showCapApprovalError(null);
+    els.btnRejectCapability.disabled = true;
+    try {
+      const updated = await invoke<Participant>("reject_participant_capabilities", {
+        participantId: req.participant_id,
+      });
+      els.capApprovalToken.value = "";
+      state.pendingCapApproval = null;
+      renderCapabilityApprovalBanner();
+      showNotice(
+        `「${updated.display_name}」のマスコット拡張接続を却下しました（登録済み立ち絵＋chibi-tts で継続します）`,
+      );
+    } catch (err) {
+      showCapApprovalError(String(err));
+    } finally {
+      els.btnRejectCapability.disabled = false;
     }
   });
 
@@ -2444,6 +2626,28 @@ function bindEvents(): void {
 
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const reviewCapPid = target.dataset.reviewCap;
+    if (reviewCapPid) {
+      const p = state.participants.find((item) => item.participant_id === reviewCapPid);
+      const decl = p?.declared_capabilities;
+      if (p && decl?.mascot_mcp) {
+        state.pendingCapApproval = {
+          participant_id: p.participant_id,
+          display_name: p.display_name,
+          owner_label: p.owner_label ?? null,
+          endpoint_url: decl.mascot_mcp.endpoint_url,
+          tool_prefix: decl.mascot_mcp.tool_prefix,
+          tools: decl.mascot_mcp.tools,
+          voice_mode: decl.voice_mode,
+          avatar_mode: decl.avatar_mode,
+          lease_supported: decl.lease_supported,
+          declared_at: decl.declared_at,
+        };
+        renderCapabilityApprovalBanner();
+        els.capApprovalToken.focus();
+      }
+      return;
+    }
     const rejoinPid = target.dataset.rejoinMascot;
     if (!rejoinPid) return;
     showMascotError(null);
@@ -3245,7 +3449,16 @@ async function subscribeTauriEvents(): Promise<void> {
       state.pendingApproval = null;
       renderApprovalBanner();
     }
+    if (
+      state.pendingCapApproval &&
+      state.pendingCapApproval.participant_id === updated.participant_id &&
+      updated.declared_capabilities?.status !== "pending_approval"
+    ) {
+      state.pendingCapApproval = null;
+      renderCapabilityApprovalBanner();
+    }
     renderParticipantsSidebar();
+    renderCapabilityApprovalBanner();
     renderStage();
     void syncAvatarCacheForParticipant(updated);
   });
@@ -3295,6 +3508,32 @@ async function subscribeTauriEvents(): Promise<void> {
     }
     state.pendingApproval = req;
     renderApprovalBanner();
+  });
+
+  await listen<CapabilityApprovalRequestEvent>("stage:capability_approval_requested", (ev) => {
+    state.pendingCapApproval = ev.payload;
+    showCapApprovalError(null);
+    renderCapabilityApprovalBanner();
+    renderMcpCard();
+  });
+
+  await listen<PostRetractedRecord>("stage:post_retracted", (ev) => {
+    const rec = ev.payload;
+    if (state.currentThread && state.currentThread.meta.thread_id === rec.thread_id) {
+      const target = state.currentThread.posts.find(
+        (p) => p.post_id === rec.post_id || p.res_no === rec.res_no,
+      );
+      if (target) {
+        target.retracted = true;
+        target.retracted_at = rec.created_at;
+        target.retracted_reason = rec.reason ?? null;
+        target.body = RETRACTED_POST_PLACEHOLDER;
+        target.raw_text = "";
+        target.emotion_tags = [];
+        renderThreadDetail();
+      }
+    }
+    void refreshThreads();
   });
 
   await listen<RelayRuntimeStatus>("stage:relay_status", (ev) => {
@@ -3466,6 +3705,7 @@ async function bootstrap(): Promise<void> {
   renderMcpCard();
   renderMascotAdapterList();
   renderApprovalBanner();
+  renderCapabilityApprovalBanner();
   renderParticipantsSidebar();
   renderStage();
   for (const p of state.participants) {

@@ -55,11 +55,11 @@ pub struct ParsedLocalEndpoint {
     pub path: String,
 }
 
-/// SSRF 防止：`http://127.0.0.1:<port>/...` または `http://localhost:<port>/...` のみ許可する（fail-closed）。
+/// SSRF 防止：`http://127.0.0.1:<port>/...`、`http://localhost:<port>/...`、または `http://[::1]:<port>/...` のみ許可する（fail-closed）。
 pub fn validate_local_endpoint_url(raw: &str) -> Result<ParsedLocalEndpoint, String> {
     let trimmed = raw.trim();
     let Some(rest) = trimmed.strip_prefix("http://") else {
-        return Err("エンドポイントは http://127.0.0.1:<port>/... または http://localhost:<port>/... のみ許可されています".to_string());
+        return Err("エンドポイントは http://127.0.0.1:<port>/... / http://localhost:<port>/... / http://[::1]:<port>/... のみ許可されています".to_string());
     };
     let (host_port, path_part) = match rest.split_once('/') {
         Some((hp, p)) => (hp, format!("/{}", p)),
@@ -68,16 +68,21 @@ pub fn validate_local_endpoint_url(raw: &str) -> Result<ParsedLocalEndpoint, Str
     if host_port.contains('@') || host_port.contains('?') || host_port.contains('#') {
         return Err("エンドポイント URL に不正な文字が含まれています".to_string());
     }
-    let Some((host_raw, port_str)) = host_port.split_once(':') else {
-        return Err("ポート番号を指定してください（例: http://127.0.0.1:18765/mcp）".to_string());
+    let (host, port_str) = if let Some(after_bracket) = host_port.strip_prefix("[::1]:") {
+        ("::1".to_string(), after_bracket)
+    } else {
+        let Some((host_raw, port_str)) = host_port.split_once(':') else {
+            return Err("ポート番号を指定してください（例: http://127.0.0.1:18765/mcp）".to_string());
+        };
+        let h = host_raw.trim().to_ascii_lowercase();
+        if h != "127.0.0.1" && h != "localhost" {
+            return Err(format!(
+                "SSRF 防止のためローカルホスト以外（{}）へは接続できません",
+                host_raw
+            ));
+        }
+        (h, port_str)
     };
-    let host = host_raw.trim().to_ascii_lowercase();
-    if host != "127.0.0.1" && host != "localhost" {
-        return Err(format!(
-            "SSRF 防止のためローカルホスト以外（{}）へは接続できません",
-            host_raw
-        ));
-    }
     let port = port_str
         .trim()
         .parse::<u16>()
@@ -145,6 +150,9 @@ pub struct MascotMcpAdapterConfig {
     pub supports_stage_participation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_revision: Option<String>,
+    /// 能力申告承認時に固定された許可ツール一覧（空でない場合は未申告ツール呼出を fail-closed 拒否）。
+    #[serde(default)]
+    pub approved_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +173,9 @@ pub struct MascotAdapterPublicInfo {
     pub supports_stage_participation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_revision: Option<String>,
+    /// 能力申告承認時に固定された許可ツール一覧（空でない場合は未申告ツール呼出を fail-closed 拒否）。
+    #[serde(default)]
+    pub approved_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -236,6 +247,7 @@ impl MascotMcpAdapterConfig {
             supports_render_voice: self.supports_render_voice,
             supports_stage_participation: self.supports_stage_participation,
             avatar_revision: self.avatar_revision.clone(),
+            approved_tools: self.approved_tools.clone(),
         }
     }
 }
@@ -264,6 +276,106 @@ impl MascotMcpAdapter {
             reply_poll_wait_secs: MCP_REPLY_POLL_WAIT_SECS,
             reply_total_timeout: Duration::from_secs(MCP_REPLY_TOTAL_TIMEOUT_SECS),
         })
+    }
+
+    /// 能力申告承認時に固定されたツール許可リストを検証する（空の場合は従来手動接続のため全許可）。
+    pub fn verify_tool_allowed(&self, tool_name: &str) -> Result<(), String> {
+        if self.config.approved_tools.is_empty() {
+            return Ok(());
+        }
+        if self.config.approved_tools.iter().any(|t| t == tool_name) {
+            Ok(())
+        } else {
+            Err(format!(
+                "未承認またはツール構成ドリフト検知により {} の呼び出しを拒否しました（再承認が必要です）",
+                tool_name
+            ))
+        }
+    }
+
+    /// 能力申告承認用：任意機能ツール（`*_get_stage_profile` / `*_render_speech` / `*_stage_participation` / `*_send_message`）を `tools/list` から検証する。
+    pub async fn probe_optional_mascot_tools(&self) -> Result<(String, Vec<String>), String> {
+        let init_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "ai-on-stage", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let (code, headers, _) = post_mcp_jsonrpc(
+            &self.endpoint,
+            &self.config.auth_token,
+            None,
+            &init_payload,
+            Duration::from_secs(5),
+        )
+        .await?;
+        if code != 200 {
+            return Err(format!("MCP initialize failed with HTTP {}", code));
+        }
+        let sid = headers.get("mcp-session-id").cloned();
+
+        let list_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        let (code2, _, list_val) = post_mcp_jsonrpc(
+            &self.endpoint,
+            &self.config.auth_token,
+            sid.as_deref(),
+            &list_payload,
+            Duration::from_secs(5),
+        )
+        .await?;
+        if code2 != 200 {
+            return Err(format!("MCP tools/list failed with HTTP {}", code2));
+        }
+
+        let tools: Vec<String> = list_val
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let resolved_prefix = if !self.config.tool_prefix.is_empty() {
+            self.config.tool_prefix.clone()
+        } else {
+            detect_tool_prefix_from_tools(&tools)
+                .or_else(|| {
+                    for suffix in ["_get_stage_profile", "_render_speech", "_stage_participation"] {
+                        for t in &tools {
+                            if let Some(p) = t.strip_suffix(suffix) {
+                                if !p.is_empty() {
+                                    return Some(p.to_string());
+                                }
+                            }
+                        }
+                    }
+                    None
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "対応するマスコット拡張ツールが見つかりませんでした（検出: {}）",
+                        if tools.is_empty() {
+                            "なし".to_string()
+                        } else {
+                            tools.join(", ")
+                        }
+                    )
+                })?
+        };
+
+        Ok((resolved_prefix, tools))
     }
 
     /// 接続テストを実行し、確定した `tool_prefix`（自動検出含む）と検出ツール一覧を返す。
@@ -567,6 +679,8 @@ impl MascotMcpAdapter {
 
     /// 公開プロトコル `{prefix}_get_stage_profile` を呼び出し、立ち絵・口パク画像と公開プロフィールを取得する。
     pub async fn fetch_stage_profile(&self) -> Result<MascotStageProfilePayload, String> {
+        let tool_name = format!("{}_get_stage_profile", self.config.tool_prefix);
+        self.verify_tool_allowed(&tool_name)?;
         let init_payload = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -650,7 +764,9 @@ impl MascotMcpAdapter {
             safe_emotion
         };
 
-        // 1. 参加者別レート制限チェック
+        // 1. 許可リスト検証・参加者別レート制限チェック
+        let tool_name = format!("{}_render_speech", self.config.tool_prefix);
+        self.verify_tool_allowed(&tool_name)?;
         {
             let mut pacer = rate_pacer
                 .lock()
@@ -754,6 +870,8 @@ impl MascotMcpAdapter {
         ttl_secs: u64,
         stage_name: &str,
     ) -> Result<StageParticipationResponse, String> {
+        let tool_name = format!("{}_stage_participation", self.config.tool_prefix);
+        self.verify_tool_allowed(&tool_name)?;
         let init_payload = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -877,10 +995,21 @@ impl LocalDemoRelayAdapter {
     }
 }
 
+/// 掲示板 MCP 一本化（Issue #7）経由で参加する外部 AI / マスコット用のプル型リレーアダプタ。
+/// ターン配布は `PullTurnHub`（`board_wait_for_turn` + `board_post`）で行い、
+/// 人間が能力申告を承認した場合のみ `mascot_enhancement` で実声・立ち絵・舞台参加リースを強化利用する。
+#[derive(Debug, Clone)]
+pub struct PullTurnAdapter {
+    pub participant_id: String,
+    pub display_name: String,
+    pub mascot_enhancement: Option<MascotMcpAdapter>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ParticipantAdapter {
     MascotMcp(MascotMcpAdapter),
     LocalDemo(LocalDemoRelayAdapter),
+    PullTurn(PullTurnAdapter),
 }
 
 impl ParticipantAdapter {
@@ -892,6 +1021,15 @@ impl ParticipantAdapter {
         match self {
             Self::MascotMcp(_) => "mascot_mcp",
             Self::LocalDemo(_) => "local_demo",
+            Self::PullTurn(_) => "mcp_pull",
+        }
+    }
+
+    pub fn mascot_adapter(&self) -> Option<&MascotMcpAdapter> {
+        match self {
+            Self::MascotMcp(m) => Some(m),
+            Self::PullTurn(p) => p.mascot_enhancement.as_ref(),
+            Self::LocalDemo(_) => None,
         }
     }
 }
@@ -935,13 +1073,36 @@ impl AdapterStore {
         self.adapters.contains_key(participant_id)
     }
 
+    pub fn get_mascot_adapter(&self, participant_id: &str) -> Option<MascotMcpAdapter> {
+        self.adapters
+            .get(participant_id)
+            .and_then(|a| a.mascot_adapter().cloned())
+    }
+
+    pub fn attach_mascot_enhancement(
+        &mut self,
+        participant_id: &str,
+        mascot: MascotMcpAdapter,
+    ) -> bool {
+        if let Some(ParticipantAdapter::PullTurn(p)) = self.adapters.get_mut(participant_id) {
+            p.mascot_enhancement = Some(mascot);
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_mascot_enhancement(&mut self, participant_id: &str) -> bool {
+        if let Some(ParticipantAdapter::PullTurn(p)) = self.adapters.get_mut(participant_id) {
+            let had = p.mascot_enhancement.take().is_some();
+            return had;
+        }
+        false
+    }
+
     pub fn list_mascot_public_info(&self) -> Vec<MascotAdapterPublicInfo> {
         self.adapters
             .values()
-            .filter_map(|a| match a {
-                ParticipantAdapter::MascotMcp(m) => Some(m.config.to_public_info()),
-                ParticipantAdapter::LocalDemo(_) => None,
-            })
+            .filter_map(|a| a.mascot_adapter().map(|m| m.config.to_public_info()))
             .collect()
     }
 
@@ -1204,13 +1365,16 @@ async fn post_mcp_jsonrpc_bounded(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<(u16, HashMap<String, String>, Value), String> {
-    let addr = format!("127.0.0.1:{}", endpoint.port);
+    let host_header = if endpoint.host.contains(':') {
+        format!("[{}]:{}", endpoint.host, endpoint.port)
+    } else {
+        format!("{}:{}", endpoint.host, endpoint.port)
+    };
     let body_bytes = serde_json::to_vec(payload).map_err(|e| format!("json error: {}", e))?;
     let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         endpoint.path,
-        endpoint.host,
-        endpoint.port,
+        host_header,
         token,
         body_bytes.len()
     );
@@ -1220,9 +1384,30 @@ async fn post_mcp_jsonrpc_bounded(
     req.push_str("\r\n");
 
     let fut = async {
-        let mut stream = TcpStream::connect(&addr)
+        // 解決先アドレスが確実にループバック（127.0.0.1 / ::1）であることを接続前に検証（DNS リバインディング対策）
+        let resolved: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+                .await
+                .map_err(|e| format!("MCP resolve {} failed: {}", host_header, e))?
+                .collect();
+        if resolved.is_empty() {
+            return Err(format!("MCP resolve {} returned no addresses", host_header));
+        }
+        if resolved.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(format!(
+                "SSRF 防止のため非ループバック IP へ解決される接続先（{}）は拒否されました",
+                host_header
+            ));
+        }
+        let target_addr = resolved
+            .iter()
+            .find(|a| a.is_ipv4())
+            .copied()
+            .unwrap_or(resolved[0]);
+
+        let mut stream = TcpStream::connect(target_addr)
             .await
-            .map_err(|e| format!("MCP connect {} failed: {}", addr, e))?;
+            .map_err(|e| format!("MCP connect {} failed: {}", target_addr, e))?;
         stream
             .write_all(req.as_bytes())
             .await
@@ -1236,6 +1421,12 @@ async fn post_mcp_jsonrpc_bounded(
             .await
             .map_err(|e| format!("flush error: {}", e))?;
         let (code, headers, resp_body) = read_http_response_raw(&mut stream, max_body_bytes).await?;
+        if (300..=399).contains(&code) {
+            return Err(format!(
+                "セキュリティ上 HTTP リダイレクト（HTTP {}）は禁止されています",
+                code
+            ));
+        }
         let json_val: Value = serde_json::from_slice(&resp_body).map_err(|e| {
             format!(
                 "invalid MCP JSON (status {}): {}",
@@ -1398,6 +1589,7 @@ mod tests {
             supports_render_voice: false,
             supports_stage_participation: false,
             avatar_revision: None,
+            approved_tools: vec![],
         })
         .unwrap();
 
