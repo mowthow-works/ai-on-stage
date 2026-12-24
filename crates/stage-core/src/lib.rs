@@ -3,6 +3,7 @@ pub mod emotion;
 pub mod export_html;
 pub mod prefix;
 pub mod rate_pacer;
+pub mod scene_layouts;
 pub mod stop_reason;
 pub mod store;
 pub mod timeline;
@@ -63,4 +64,8 @@ pub fn default_avatar_cache_dir() -> PathBuf {
 
 pub fn default_background_cache_dir() -> PathBuf {
     default_data_root().join("cache").join("backgrounds")
+}
+
+pub fn default_scene_layouts_path() -> PathBuf {
+    default_data_root().join("scene_layouts.json")
 }

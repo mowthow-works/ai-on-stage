@@ -131,17 +131,54 @@ export interface ThreadDetail {
   corrupt_lines: number;
 }
 
-export type BackgroundKind = "preset" | "user";
+export type BackgroundKind = "preset" | "user" | "user_video";
 export type DimOverride = "auto" | "light" | "strong" | "off";
+export type BlurOverride = "off" | "light" | "strong";
 export type SpeechDisplayMode = "bubble" | "subtitle";
+export type CastLayoutPreset = "auto_even" | "auto_spotlight" | "custom";
+export type LogPanelMode = "dock_right" | "dock_left" | "dock_bottom" | "floating";
 export type LogDrawerPlacement = "right" | "bottom";
+
+export interface CastPlacement {
+  participant_id: string;
+  display_name_hint?: string | null;
+  x_pct: number;
+  y_pct: number;
+  scale: number;
+  z_index: number;
+}
+
+export interface LogPanelLayout {
+  mode: LogPanelMode;
+  open: boolean;
+  dock_size: number;
+  float_x_pct: number;
+  float_y_pct: number;
+  float_w_pct: number;
+  float_h_pct: number;
+}
 
 export interface SceneState {
   schema_version: number;
   background_kind: BackgroundKind;
   background_id: string;
   dim_override: DimOverride;
+  blur_override: BlurOverride;
   speech_display_mode: SpeechDisplayMode;
+  layout_preset: CastLayoutPreset;
+  cast_placements: CastPlacement[];
+  log_layout: LogPanelLayout;
+}
+
+export interface SavedSceneLayout {
+  scene_key: string;
+  dim_override: DimOverride;
+  blur_override: BlurOverride;
+  speech_display_mode: SpeechDisplayMode;
+  layout_preset: CastLayoutPreset;
+  cast_placements: CastPlacement[];
+  log_layout: LogPanelLayout;
+  updated_at?: string;
 }
 
 export interface SceneChangedRecord extends SceneState {
@@ -165,6 +202,7 @@ export interface BackgroundItem {
   width?: number | null;
   height?: number | null;
   size_bytes?: number | null;
+  duration_ms?: number | null;
   preset_url?: string | null;
 }
 
@@ -174,9 +212,18 @@ export interface StageCapabilitiesResponse {
   capabilities: {
     scene_http_api: boolean;
     user_background_upload: boolean;
+    video_background_upload?: boolean;
+    scene_layout_persistence?: boolean;
     local_mascot_lease: boolean;
     native_download_dir: boolean;
     window_exit_auto_leave: boolean;
+  };
+  limits?: {
+    max_image_bytes: number;
+    max_video_bytes: number;
+    max_video_width: number;
+    max_video_height: number;
+    max_video_duration_secs: number;
   };
 }
 

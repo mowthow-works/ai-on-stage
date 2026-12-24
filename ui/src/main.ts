@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
-import { DEFAULT_SCENE_STATE, StageClient } from "./client/stageClient";
+import { DEFAULT_SCENE_STATE, probeVideoPlayability, StageClient } from "./client/stageClient";
 import {
   findActiveCueIndex,
   findSeekTargetCueIndex,
@@ -10,7 +10,25 @@ import {
   resolveSceneAtMs,
   sampleLipSyncLevel,
 } from "./replay/helpers";
-import { analyzeImageElementLuminance, evaluateBackdropTreatment } from "./scene/luminance";
+import {
+  alignCastPlacements,
+  clamp,
+  clampCastPlacement,
+  clampLogPanelLayout,
+  DEFAULT_LOG_PANEL_LAYOUT,
+  detectLogDockZone,
+  resolveCastPlacements,
+  round3,
+  sceneKeyFromState,
+  snapPctToGrid,
+  type CastAlignOperation,
+} from "./scene/layout";
+import {
+  analyzeImageElementLuminance,
+  analyzeVideoElementLuminance,
+  evaluateBackdropTreatment,
+  type LuminanceMetrics,
+} from "./scene/luminance";
 import {
   computeAutoImmersiveTransition,
   resolveEffectiveSpeechMode,
@@ -19,11 +37,17 @@ import {
 import type {
   AvatarSpriteDataUrl,
   BackgroundItem,
+  BackgroundKind,
+  BlurOverride,
+  CastLayoutPreset,
+  CastPlacement,
   DimOverride,
   ExportHtmlSummary,
   ImportedStageManifest,
   InitialStateResponse,
   LogDrawerPlacement,
+  LogPanelLayout,
+  LogPanelMode,
   MascotAdapterPublicInfo,
   McpPublicStatus,
   Participant,
@@ -33,6 +57,7 @@ import type {
   RelayRuntimeStatus,
   RenderedMascotSpeech,
   ReplayTimeline,
+  SavedSceneLayout,
   SceneChangedRecord,
   SceneState,
   SpeechCancelPayload,
@@ -118,11 +143,17 @@ interface UiState {
   stageClient: StageClient | null;
   capabilities: StageCapabilitiesResponse | null;
   backgrounds: BackgroundItem[];
+  savedSceneLayouts: Record<string, SavedSceneLayout>;
   liveScene: SceneState;
   activeScene: SceneState;
   appliedBgUrl: string;
+  appliedBgKind: BackgroundKind;
+  lastLuminanceMetrics: LuminanceMetrics | null;
   sceneApplyNonce: number;
   editMode: boolean;
+  selectedCastId: string | null;
+  gridVisible: boolean;
+  snapEnabled: boolean;
   immersiveMode: boolean;
   immersiveAutoEntered: boolean;
   immersiveDismissedForSession: boolean;
@@ -207,11 +238,25 @@ const state: UiState = {
   stageClient: null,
   capabilities: null,
   backgrounds: [...FALLBACK_PRESET_BACKGROUNDS],
-  liveScene: { ...DEFAULT_SCENE_STATE },
-  activeScene: { ...DEFAULT_SCENE_STATE },
+  savedSceneLayouts: {},
+  liveScene: {
+    ...DEFAULT_SCENE_STATE,
+    cast_placements: [],
+    log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT },
+  },
+  activeScene: {
+    ...DEFAULT_SCENE_STATE,
+    cast_placements: [],
+    log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT },
+  },
   appliedBgUrl: "",
+  appliedBgKind: "preset",
+  lastLuminanceMetrics: null,
   sceneApplyNonce: 0,
   editMode: false,
+  selectedCastId: null,
+  gridVisible: false,
+  snapEnabled: true,
   immersiveMode: false,
   immersiveAutoEntered: false,
   immersiveDismissedForSession: false,
@@ -279,14 +324,35 @@ const els = {
   sceneBgList: document.getElementById("scene-bg-list") as HTMLElement,
   sceneBgUploadInput: document.getElementById("scene-bg-upload-input") as HTMLInputElement,
   btnSceneBgUpload: document.getElementById("btn-scene-bg-upload") as HTMLButtonElement,
+  sceneBgVideoInput: document.getElementById("scene-bg-video-input") as HTMLInputElement,
+  btnSceneBgVideo: document.getElementById("btn-scene-bg-video") as HTMLButtonElement,
   sceneDimGroup: document.getElementById("scene-dim-group") as HTMLElement,
+  sceneBlurGroup: document.getElementById("scene-blur-group") as HTMLElement,
   sceneLuminanceHint: document.getElementById("scene-luminance-hint") as HTMLElement,
   sceneSpeechGroup: document.getElementById("scene-speech-group") as HTMLElement,
+  sceneLayoutGroup: document.getElementById("scene-layout-group") as HTMLElement,
+  sceneGridToggle: document.getElementById("scene-grid-toggle") as HTMLInputElement,
+  sceneSnapToggle: document.getElementById("scene-snap-toggle") as HTMLInputElement,
+  btnAlignHorizontal: document.getElementById("btn-align-horizontal") as HTMLButtonElement,
+  btnAlignDistribute: document.getElementById("btn-align-distribute") as HTMLButtonElement,
+  btnAlignScale: document.getElementById("btn-align-scale") as HTMLButtonElement,
+  selectedCastName: document.getElementById("selected-cast-name") as HTMLElement,
+  btnCastScaleDown: document.getElementById("btn-cast-scale-down") as HTMLButtonElement,
+  btnCastScaleReset: document.getElementById("btn-cast-scale-reset") as HTMLButtonElement,
+  btnCastScaleUp: document.getElementById("btn-cast-scale-up") as HTMLButtonElement,
+  btnCastZDown: document.getElementById("btn-cast-z-down") as HTMLButtonElement,
+  btnCastZUp: document.getElementById("btn-cast-z-up") as HTMLButtonElement,
+  sceneLogModeGroup: document.getElementById("scene-log-mode-group") as HTMLElement,
+  btnSceneReset: document.getElementById("btn-scene-reset") as HTMLButtonElement,
   sceneEditError: document.getElementById("scene-edit-error") as HTMLElement,
   workspace: document.getElementById("workspace") as HTMLElement,
+  dockDropIndicator: document.getElementById("dock-drop-indicator") as HTMLElement,
   stageBgImg: document.getElementById("stage-bg-img") as HTMLImageElement,
+  stageBgVideo: document.getElementById("stage-bg-video") as HTMLVideoElement,
   stageBgOverlay: document.getElementById("stage-bg-overlay") as HTMLElement,
   stageBgMissing: document.getElementById("stage-bg-missing") as HTMLElement,
+  stageArena: document.getElementById("stage-arena") as HTMLElement,
+  stageGridOverlay: document.getElementById("stage-grid-overlay") as HTMLElement,
   immersiveFab: document.getElementById("immersive-fab") as HTMLElement,
   immersiveEscHint: document.getElementById("immersive-esc-hint") as HTMLElement,
   btnImmersiveStop: document.getElementById("btn-immersive-stop") as HTMLButtonElement,
@@ -294,6 +360,9 @@ const els = {
   btnImmersiveEdit: document.getElementById("btn-immersive-edit") as HTMLButtonElement,
   btnImmersiveExit: document.getElementById("btn-immersive-exit") as HTMLButtonElement,
   logDrawer: document.getElementById("log-drawer") as HTMLElement,
+  logDockResizer: document.getElementById("log-dock-resizer") as HTMLElement,
+  logDrawerHead: document.getElementById("log-drawer-head") as HTMLElement,
+  logFloatResizer: document.getElementById("log-float-resizer") as HTMLElement,
   btnCloseLog: document.getElementById("btn-close-log") as HTMLButtonElement,
   btnJumpLatest: document.getElementById("btn-jump-latest") as HTMLButtonElement,
   boardScroll: document.getElementById("board-scroll") as HTMLElement,
@@ -405,28 +474,56 @@ function showSceneEditError(msg: string | null): void {
   }
 }
 
+function normalizeSceneState(raw: Partial<SceneState> | null | undefined): SceneState {
+  return {
+    schema_version: raw?.schema_version || 2,
+    background_kind:
+      raw?.background_kind === "user" || raw?.background_kind === "user_video"
+        ? raw.background_kind
+        : "preset",
+    background_id: raw?.background_id || DEFAULT_SCENE_STATE.background_id,
+    dim_override:
+      raw?.dim_override === "light" ||
+      raw?.dim_override === "strong" ||
+      raw?.dim_override === "off"
+        ? raw.dim_override
+        : "auto",
+    blur_override:
+      raw?.blur_override === "light" || raw?.blur_override === "strong"
+        ? raw.blur_override
+        : "off",
+    speech_display_mode: raw?.speech_display_mode === "bubble" ? "bubble" : "subtitle",
+    layout_preset:
+      raw?.layout_preset === "auto_spotlight" || raw?.layout_preset === "custom"
+        ? raw.layout_preset
+        : "auto_even",
+    cast_placements: Array.isArray(raw?.cast_placements)
+      ? raw.cast_placements.map((p) => clampCastPlacement(p))
+      : [],
+    log_layout: clampLogPanelLayout(raw?.log_layout),
+  };
+}
+
 function scenesEqual(a: SceneState, b: SceneState): boolean {
   return (
     a.background_kind === b.background_kind &&
     a.background_id === b.background_id &&
     a.dim_override === b.dim_override &&
-    a.speech_display_mode === b.speech_display_mode
+    a.blur_override === b.blur_override &&
+    a.speech_display_mode === b.speech_display_mode &&
+    a.layout_preset === b.layout_preset &&
+    JSON.stringify(a.cast_placements) === JSON.stringify(b.cast_placements) &&
+    JSON.stringify(a.log_layout) === JSON.stringify(b.log_layout)
   );
 }
 
 function extractLatestThreadScene(detail: ThreadDetail | null): SceneState {
   const evs = detail?.scene_events;
   if (!evs || evs.length === 0) {
-    return { ...DEFAULT_SCENE_STATE };
+    return normalizeSceneState(DEFAULT_SCENE_STATE);
   }
   const last = evs[evs.length - 1];
-  return {
-    schema_version: last.schema_version || 1,
-    background_kind: last.background_kind,
-    background_id: last.background_id,
-    dim_override: last.dim_override,
-    speech_display_mode: last.speech_display_mode,
-  };
+  return normalizeSceneState(last);
 }
 
 function presetIconFor(bgId: string): string {
@@ -459,9 +556,27 @@ function renderSceneEditControlsState(): void {
     btn.classList.toggle("active", match);
     btn.setAttribute("aria-pressed", String(match));
   }
+  const blurBtns = els.sceneBlurGroup.querySelectorAll<HTMLButtonElement>("[data-blur-override]");
+  for (const btn of blurBtns) {
+    const match = btn.dataset.blurOverride === sc.blur_override;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-pressed", String(match));
+  }
   const modeBtns = els.sceneSpeechGroup.querySelectorAll<HTMLButtonElement>("[data-speech-mode]");
   for (const btn of modeBtns) {
     const match = btn.dataset.speechMode === sc.speech_display_mode;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-pressed", String(match));
+  }
+  const layoutBtns = els.sceneLayoutGroup.querySelectorAll<HTMLButtonElement>("[data-layout-preset]");
+  for (const btn of layoutBtns) {
+    const match = btn.dataset.layoutPreset === sc.layout_preset;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-pressed", String(match));
+  }
+  const logBtns = els.sceneLogModeGroup.querySelectorAll<HTMLButtonElement>("[data-log-mode]");
+  for (const btn of logBtns) {
+    const match = btn.dataset.logMode === sc.log_layout.mode;
     btn.classList.toggle("active", match);
     btn.setAttribute("aria-pressed", String(match));
   }
@@ -478,28 +593,40 @@ function renderSceneBgList(): void {
     btn.dataset.bgKind = item.background_kind;
     btn.dataset.bgId = item.background_id;
     const icon =
-      item.background_kind === "preset" ? presetIconFor(item.background_id) : "🖼";
+      item.background_kind === "preset"
+        ? presetIconFor(item.background_id)
+        : item.background_kind === "user_video"
+          ? "🎬"
+          : "🖼";
     btn.textContent = `${icon} ${item.label}`;
     btn.title =
-      item.background_kind === "user"
-        ? `ユーザー背景 (${item.background_id}${item.width && item.height ? ` / ${item.width}x${item.height}` : ""})`
-        : item.label;
+      item.background_kind === "user_video"
+        ? `背景動画 (${item.background_id}${item.width && item.height ? ` / ${item.width}x${item.height}` : ""}${item.duration_ms ? ` / ${Math.round(item.duration_ms / 1000)}s` : ""})`
+        : item.background_kind === "user"
+          ? `ユーザー背景 (${item.background_id}${item.width && item.height ? ` / ${item.width}x${item.height}` : ""})`
+          : item.label;
     els.sceneBgList.appendChild(btn);
   }
   renderSceneEditControlsState();
 }
 
-function applyBackdropLuminance(img: HTMLImageElement, dimOverride: DimOverride): void {
-  const metrics = analyzeImageElementLuminance(img);
-  const treatment = evaluateBackdropTreatment(metrics, dimOverride);
+function applyBackdropTreatment(
+  metrics: LuminanceMetrics | null,
+  dimOverride: DimOverride,
+  blurOverride: BlurOverride,
+  isVideo: boolean,
+): void {
+  state.lastLuminanceMetrics = metrics;
+  const treatment = evaluateBackdropTreatment(metrics, dimOverride, blurOverride, isVideo);
   els.stageBgOverlay.style.backgroundColor = `rgba(15, 23, 42, ${treatment.overlayOpacity.toFixed(2)})`;
-  els.stageBgImg.style.filter =
-    treatment.blurPx > 0 ? `blur(${treatment.blurPx}px)` : "none";
+  const filterStr = treatment.blurPx > 0 ? `blur(${treatment.blurPx}px)` : "none";
+  els.stageBgImg.style.filter = filterStr;
+  els.stageBgVideo.style.filter = filterStr;
 
   const autoLabelMap: Record<typeof treatment.autoLevel, string> = {
     dark: "暗め",
     medium: "中間",
-    bright: "明るい（自動暗転＋ぼかし）",
+    bright: "明るい（自動暗転）",
     fallback: "既定フォールバック",
   };
   const overrideLabelMap: Record<DimOverride, string> = {
@@ -511,17 +638,95 @@ function applyBackdropLuminance(img: HTMLImageElement, dimOverride: DimOverride)
   const metricText = metrics
     ? ` 平均${Math.round(metrics.meanL * 100)}%/上位${Math.round(metrics.top10L * 100)}%`
     : "";
+  const videoTag = isVideo ? " 🎬動画+暗転" : "";
   const manualSuffix =
     dimOverride !== "auto" ? ` → 手動:${overrideLabelMap[dimOverride]}` : "";
-  els.sceneLuminanceHint.textContent = `判定: ${autoLabelMap[treatment.autoLevel]}${metricText}${manualSuffix}`;
+  els.sceneLuminanceHint.textContent = `判定: ${autoLabelMap[treatment.autoLevel]}${metricText}${videoTag}${manualSuffix}`;
 }
 
-async function applySceneVisual(scene: SceneState): Promise<void> {
-  state.activeScene = { ...scene };
+function releaseStageBgVideo(): void {
+  if (!els.stageBgVideo.classList.contains("hidden") || els.stageBgVideo.getAttribute("src")) {
+    els.stageBgVideo.pause();
+    els.stageBgVideo.removeAttribute("src");
+    els.stageBgVideo.load();
+    els.stageBgVideo.classList.add("hidden");
+  }
+}
+
+function applyCastPlacementsToDom(): void {
+  const effective = getEffectiveStageParticipants();
+  const seen = new Set<string>();
+  const unique: Participant[] = [];
+  for (const p of effective) {
+    if (seen.has(p.participant_id)) continue;
+    seen.add(p.participant_id);
+    unique.push(p);
+  }
+  const placements = resolveCastPlacements(unique, state.activeScene);
+  const pMap = new Map(placements.map((pl) => [pl.participant_id, pl]));
+
+  if (state.selectedCastId && !pMap.has(state.selectedCastId)) {
+    state.selectedCastId = unique[0]?.participant_id ?? null;
+  }
+
+  const cards = els.stageGrid.querySelectorAll<HTMLElement>(".stage-card");
+  for (const card of cards) {
+    const pid = card.dataset.participantId;
+    if (!pid) continue;
+    const pl = pMap.get(pid);
+    if (pl) {
+      card.style.setProperty("--cast-x", String(pl.x_pct));
+      card.style.setProperty("--cast-y", String(pl.y_pct));
+      card.style.setProperty("--cast-scale", String(pl.scale));
+      card.style.setProperty("--cast-z", String(pl.z_index));
+    }
+    card.classList.toggle("is-selected", Boolean(state.editMode && state.selectedCastId === pid));
+  }
+
+  const selPid = state.selectedCastId ?? unique[0]?.participant_id ?? null;
+  const selParticipant = unique.find((p) => p.participant_id === selPid);
+  const selPlacement = selPid ? pMap.get(selPid) : null;
+  if (selParticipant && selPlacement) {
+    els.selectedCastName.textContent = `選択: ${selParticipant.display_name} (${Math.round(selPlacement.scale * 100)}% / Z:${selPlacement.z_index})`;
+  } else {
+    els.selectedCastName.textContent = "選択: なし";
+  }
+}
+
+function applyLogLayoutVisual(rawLayout: LogPanelLayout): void {
+  const layout = clampLogPanelLayout(rawLayout);
+  state.logDrawer.open = layout.open;
+  els.workspace.dataset.logMode = layout.mode;
+  els.workspace.dataset.drawerOpen = String(layout.open);
+  els.workspace.style.setProperty(
+    "--log-dock-w",
+    `${layout.mode === "dock_bottom" ? 390 : layout.dock_size}px`,
+  );
+  els.workspace.style.setProperty(
+    "--log-dock-h",
+    `${layout.mode === "dock_bottom" ? layout.dock_size : 240}px`,
+  );
+  els.workspace.style.setProperty("--log-fx", String(layout.float_x_pct));
+  els.workspace.style.setProperty("--log-fy", String(layout.float_y_pct));
+  els.workspace.style.setProperty("--log-fw", String(layout.float_w_pct));
+  els.workspace.style.setProperty("--log-fh", String(layout.float_h_pct));
+  els.logFloatResizer.classList.toggle(
+    "hidden",
+    !(state.editMode && !state.replay.active && layout.mode === "floating"),
+  );
+  syncLogDrawerLayout();
+}
+
+async function applySceneVisual(rawScene: SceneState): Promise<void> {
+  const scene = normalizeSceneState(rawScene);
+  state.activeScene = scene;
   renderSceneEditControlsState();
+  applyCastPlacementsToDom();
+  applyLogLayoutVisual(scene.log_layout);
 
   const nonce = ++state.sceneApplyNonce;
   let targetUrl = "/backgrounds/preset_stage_dark.webp";
+  let isVideo = scene.background_kind === "user_video";
   let missingUserBg = false;
 
   if (scene.background_kind === "preset") {
@@ -532,43 +737,122 @@ async function applySceneVisual(scene: SceneState): Promise<void> {
       matched?.preset_url ??
       `/backgrounds/${encodeURIComponent(scene.background_id)}.webp`;
   } else if (state.stageClient) {
-    const resolved = await state.stageClient.resolveUserBackgroundUrl(scene.background_id);
+    const resolved = await state.stageClient.resolveUserMediaUrl(
+      scene.background_id,
+      scene.background_kind,
+    );
     if (nonce !== state.sceneApplyNonce) return;
     if (resolved) {
       targetUrl = resolved;
     } else {
       missingUserBg = true;
+      isVideo = false;
     }
   } else {
     missingUserBg = true;
+    isVideo = false;
   }
 
   if (missingUserBg) {
     els.stageBgMissing.textContent =
-      "⚠ 記録されていたユーザー背景画像が見つからないため既定背景を表示しています";
+      "⚠ 記録されていたユーザー背景素材が見つからないため既定背景を表示しています";
     els.stageBgMissing.classList.remove("hidden");
   } else {
     els.stageBgMissing.textContent = "";
     els.stageBgMissing.classList.add("hidden");
   }
 
+  if (isVideo) {
+    els.stageBgImg.classList.add("hidden");
+    els.stageBgVideo.classList.remove("hidden");
+    els.stageBgVideo.muted = true;
+    els.stageBgVideo.loop = true;
+    els.stageBgVideo.playsInline = true;
+    els.stageBgVideo.autoplay = true;
+
+    if (
+      targetUrl === state.appliedBgUrl &&
+      state.appliedBgKind === "user_video" &&
+      els.stageBgVideo.readyState >= 2
+    ) {
+      els.stageBgVideo.classList.remove("is-fading");
+      applyBackdropTreatment(
+        state.lastLuminanceMetrics,
+        scene.dim_override,
+        scene.blur_override,
+        true,
+      );
+      if (els.stageBgVideo.paused) {
+        void els.stageBgVideo.play().catch(() => {});
+      }
+      return;
+    }
+
+    state.appliedBgUrl = targetUrl;
+    state.appliedBgKind = "user_video";
+    els.stageBgVideo.classList.add("is-fading");
+    els.stageBgVideo.onloadeddata = () => {
+      if (nonce !== state.sceneApplyNonce) return;
+      els.stageBgVideo.classList.remove("is-fading");
+      const metrics = analyzeVideoElementLuminance(els.stageBgVideo);
+      applyBackdropTreatment(
+        metrics,
+        state.activeScene.dim_override,
+        state.activeScene.blur_override,
+        true,
+      );
+      void els.stageBgVideo.play().catch(() => {});
+    };
+    els.stageBgVideo.onerror = () => {
+      if (nonce !== state.sceneApplyNonce) return;
+      releaseStageBgVideo();
+      els.stageBgImg.classList.remove("hidden");
+      els.stageBgMissing.textContent =
+        "⚠ 背景動画の再生に失敗したため既定背景を表示しています";
+      els.stageBgMissing.classList.remove("hidden");
+      state.appliedBgKind = "preset";
+      state.appliedBgUrl = "/backgrounds/preset_stage_dark.webp";
+      els.stageBgImg.src = state.appliedBgUrl;
+    };
+    els.stageBgVideo.src = targetUrl;
+    els.stageBgVideo.load();
+    void els.stageBgVideo.play().catch(() => {});
+    return;
+  }
+
+  // 画像（プリセットまたはユーザー画像）
+  releaseStageBgVideo();
+  els.stageBgImg.classList.remove("hidden");
+
   if (
     targetUrl === state.appliedBgUrl &&
+    state.appliedBgKind !== "user_video" &&
     els.stageBgImg.complete &&
     els.stageBgImg.naturalWidth > 0
   ) {
     els.stageBgImg.classList.remove("is-fading");
-    applyBackdropLuminance(els.stageBgImg, scene.dim_override);
+    applyBackdropTreatment(
+      analyzeImageElementLuminance(els.stageBgImg),
+      scene.dim_override,
+      scene.blur_override,
+      false,
+    );
     return;
   }
 
   state.appliedBgUrl = targetUrl;
+  state.appliedBgKind = scene.background_kind;
   els.stageBgImg.classList.add("is-fading");
 
   const finalizeLoad = () => {
     if (nonce !== state.sceneApplyNonce) return;
     els.stageBgImg.classList.remove("is-fading");
-    applyBackdropLuminance(els.stageBgImg, state.activeScene.dim_override);
+    applyBackdropTreatment(
+      analyzeImageElementLuminance(els.stageBgImg),
+      state.activeScene.dim_override,
+      state.activeScene.blur_override,
+      false,
+    );
   };
 
   els.stageBgImg.onload = finalizeLoad;
@@ -577,6 +861,7 @@ async function applySceneVisual(scene: SceneState): Promise<void> {
     els.stageBgImg.classList.remove("is-fading");
     if (targetUrl !== "/backgrounds/preset_stage_dark.webp") {
       state.appliedBgUrl = "/backgrounds/preset_stage_dark.webp";
+      state.appliedBgKind = "preset";
       els.stageBgMissing.textContent =
         "⚠ 背景画像の読み込みに失敗したため既定背景を表示しています";
       els.stageBgMissing.classList.remove("hidden");
@@ -584,7 +869,12 @@ async function applySceneVisual(scene: SceneState): Promise<void> {
       els.stageBgImg.onerror = null;
       els.stageBgImg.src = "/backgrounds/preset_stage_dark.webp";
     } else {
-      applyBackdropLuminance(els.stageBgImg, state.activeScene.dim_override);
+      applyBackdropTreatment(
+        analyzeImageElementLuminance(els.stageBgImg),
+        state.activeScene.dim_override,
+        state.activeScene.blur_override,
+        false,
+      );
     }
   };
   els.stageBgImg.src = targetUrl;
@@ -594,7 +884,10 @@ async function applySceneVisual(scene: SceneState): Promise<void> {
   }
 }
 
-function updateLiveScene(patch: Partial<SceneState>): void {
+function updateLiveScene(
+  patch: Partial<SceneState>,
+  options?: { persistSceneLayout?: boolean; restoreSavedForBgSwitch?: boolean },
+): void {
   if (state.replay.active) {
     showSceneEditError(
       "振り返り再生中は場面編集を保存できません（再生を終了してから編集してください）",
@@ -603,18 +896,37 @@ function updateLiveScene(patch: Partial<SceneState>): void {
   }
   showSceneEditError(null);
   const prevMode = state.liveScene.speech_display_mode;
-  const next: SceneState = {
+
+  let merged: SceneState = normalizeSceneState({
     ...state.liveScene,
     ...patch,
-    schema_version: 1,
-  };
-  state.liveScene = next;
-  void applySceneVisual(next);
+    schema_version: 2,
+  });
+
+  // 背景切替時: 該当場面（scene_key）に保存済みレイアウトがあれば既定値として復元する
+  if (options?.restoreSavedForBgSwitch) {
+    const key = sceneKeyFromState(merged);
+    const saved = state.savedSceneLayouts[key];
+    if (saved) {
+      merged = normalizeSceneState({
+        ...merged,
+        dim_override: saved.dim_override,
+        blur_override: saved.blur_override,
+        speech_display_mode: saved.speech_display_mode,
+        layout_preset: saved.layout_preset,
+        cast_placements: saved.cast_placements,
+        log_layout: saved.log_layout,
+      });
+    }
+  }
+
+  state.liveScene = merged;
+  void applySceneVisual(merged);
 
   // ユーザーが明示的に言葉表示形式を切り替えた場合のみ、表示中の発話へ即時反映
-  if (patch.speech_display_mode && patch.speech_display_mode !== prevMode && state.activeSpeechDisplay) {
+  if (merged.speech_display_mode !== prevMode && state.activeSpeechDisplay) {
     const resolved = resolveEffectiveSpeechMode(
-      next.speech_display_mode,
+      merged.speech_display_mode,
       state.activeSpeechDisplay.text,
     );
     state.activeSpeechDisplay = {
@@ -629,29 +941,91 @@ function updateLiveScene(patch: Partial<SceneState>): void {
     window.clearTimeout(state.scenePersistTimer);
     state.scenePersistTimer = null;
   }
-  const threadId = state.currentThread?.meta.thread_id;
-  if (!threadId || !state.stageClient) {
+  if (!state.stageClient) {
     return;
   }
-  const snapshot: SceneState = { ...next };
+  const threadId = state.currentThread?.meta.thread_id;
+  const snapshot: SceneState = normalizeSceneState(merged);
+  const shouldSaveLayout = options?.persistSceneLayout !== false;
+  const sceneKey = sceneKeyFromState(snapshot);
+
   state.scenePersistTimer = window.setTimeout(() => {
     state.scenePersistTimer = null;
     if (!state.stageClient || state.replay.active) return;
-    void state.stageClient.setThreadScene(threadId, snapshot, "human").catch((err) => {
-      showSceneEditError(`場面の保存に失敗しました（会話は継続します）: ${String(err)}`);
-    });
+    if (threadId) {
+      void state.stageClient.setThreadScene(threadId, snapshot, "human").catch((err) => {
+        showSceneEditError(`場面の保存に失敗しました（会話は継続します）: ${String(err)}`);
+      });
+    }
+    if (shouldSaveLayout) {
+      void state.stageClient
+        .saveSceneLayout(sceneKey, snapshot)
+        .then((saved) => {
+          state.savedSceneLayouts[sceneKey] = saved;
+        })
+        .catch(() => {
+          // 場面既定保存失敗でも会話と表示は止めない
+        });
+    }
   }, 250);
+}
+
+function getCurrentResolvedCastPlacements(): CastPlacement[] {
+  const seen = new Set<string>();
+  const unique: Participant[] = [];
+  for (const p of getEffectiveStageParticipants()) {
+    if (seen.has(p.participant_id)) continue;
+    seen.add(p.participant_id);
+    unique.push(p);
+  }
+  return resolveCastPlacements(unique, state.liveScene);
+}
+
+function mutateSelectedCast(mutator: (p: CastPlacement) => CastPlacement): void {
+  if (state.replay.active) return;
+  const current = getCurrentResolvedCastPlacements();
+  if (current.length === 0) return;
+  const targetId =
+    state.selectedCastId && current.some((c) => c.participant_id === state.selectedCastId)
+      ? state.selectedCastId
+      : current[0].participant_id;
+  state.selectedCastId = targetId;
+  const nextPlacements = current.map((p) =>
+    p.participant_id === targetId ? clampCastPlacement(mutator(p)) : p,
+  );
+  updateLiveScene({
+    layout_preset: "custom",
+    cast_placements: nextPlacements,
+  });
+}
+
+function applyCastAlignment(op: CastAlignOperation): void {
+  if (state.replay.active) return;
+  const current = getCurrentResolvedCastPlacements();
+  if (current.length === 0) return;
+  const aligned = alignCastPlacements(current, op);
+  updateLiveScene({
+    layout_preset: "custom",
+    cast_placements: aligned,
+  });
 }
 
 function setEditMode(open: boolean): void {
   state.editMode = open;
+  document.body.classList.toggle("edit-mode", open);
   els.sceneEditBar.classList.toggle("hidden", !open);
+  els.stageGridOverlay.classList.toggle("hidden", !(open && state.gridVisible));
   els.btnToggleEdit.setAttribute("aria-pressed", String(open));
   els.btnToggleEdit.textContent = open ? "✏️ 場面編集（開）" : "✏️ 場面編集";
   els.btnImmersiveEdit.textContent = open ? "✏️ 編集閉" : "✏️ 編集";
+  if (open && !state.selectedCastId && state.participants.length > 0) {
+    state.selectedCastId = state.participants[0].participant_id;
+  }
   if (!open) {
     showSceneEditError(null);
   }
+  applyCastPlacementsToDom();
+  applyLogLayoutVisual(state.activeScene.log_layout);
 }
 
 function syncLogDrawerLayout(): void {
@@ -671,7 +1045,14 @@ function syncLogDrawerLayout(): void {
 
 function setLogDrawerOpen(open: boolean): void {
   state.logDrawer.open = open;
-  syncLogDrawerLayout();
+  if (!state.replay.active) {
+    updateLiveScene({
+      log_layout: { ...state.liveScene.log_layout, open },
+    });
+  } else {
+    els.workspace.dataset.drawerOpen = String(open);
+    syncLogDrawerLayout();
+  }
   if (open && state.logDrawer.autoFollow) {
     window.requestAnimationFrame(() => {
       els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
@@ -1116,6 +1497,7 @@ function renderStage(): void {
     .join("|");
   if (key === state.renderedStageKey && els.stageGrid.childElementCount === effective.length) {
     updateStageStatusOnly();
+    applyCastPlacementsToDom();
     renderSpeechDisplay();
     return;
   }
@@ -1177,10 +1559,12 @@ function renderStage(): void {
         <div class="stage-card-status">${escapeHtml(statusLabel)}</div>
         <div class="stage-card-voice">${escapeHtml(voiceLabel)}</div>
       </div>
+      <div class="card-resize-handle" data-resize-for="${escapeHtml(p.participant_id)}" title="ドラッグで拡大縮小">⤡</div>
     `;
     els.stageGrid.appendChild(card);
   }
   updateMouthSvgs();
+  applyCastPlacementsToDom();
   renderSpeechDisplay();
 }
 
@@ -1755,17 +2139,26 @@ async function enterReplayMode(): Promise<void> {
     }
 
     stopReplayLoopsOnly();
-    const preloadBgIds: string[] = [];
-    if (timeline.initial_scene?.background_kind === "user") {
-      preloadBgIds.push(timeline.initial_scene.background_id);
+    const preloadBgEntries: Array<{ kind: BackgroundKind; id: string }> = [];
+    if (
+      timeline.initial_scene?.background_kind === "user" ||
+      timeline.initial_scene?.background_kind === "user_video"
+    ) {
+      preloadBgEntries.push({
+        kind: timeline.initial_scene.background_kind,
+        id: timeline.initial_scene.background_id,
+      });
     }
     for (const ev of timeline.scene_events ?? []) {
-      if (ev.state.background_kind === "user") {
-        preloadBgIds.push(ev.state.background_id);
+      if (ev.state.background_kind === "user" || ev.state.background_kind === "user_video") {
+        preloadBgEntries.push({
+          kind: ev.state.background_kind,
+          id: ev.state.background_id,
+        });
       }
     }
-    if (preloadBgIds.length > 0 && state.stageClient) {
-      await state.stageClient.preloadUserBackgrounds(preloadBgIds);
+    if (preloadBgEntries.length > 0 && state.stageClient) {
+      await state.stageClient.preloadUserBackgrounds(preloadBgEntries);
     }
 
     state.replay.active = true;
@@ -1887,7 +2280,11 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
         background_kind: state.liveScene.background_kind,
         background_id: state.liveScene.background_id,
         dim_override: state.liveScene.dim_override,
+        blur_override: state.liveScene.blur_override,
         speech_display_mode: state.liveScene.speech_display_mode,
+        layout_preset: state.liveScene.layout_preset,
+        cast_placements: state.liveScene.cast_placements,
+        log_layout: state.liveScene.log_layout,
       },
     });
     els.topicInput.value = "";
@@ -2302,7 +2699,10 @@ function bindEvents(): void {
     const bgKind = btn.dataset.bgKind as SceneState["background_kind"] | undefined;
     const bgId = btn.dataset.bgId;
     if (!bgKind || !bgId) return;
-    updateLiveScene({ background_kind: bgKind, background_id: bgId });
+    updateLiveScene(
+      { background_kind: bgKind, background_id: bgId },
+      { restoreSavedForBgSwitch: true, persistSceneLayout: false },
+    );
   });
 
   els.btnSceneBgUpload.addEventListener("click", () => {
@@ -2327,14 +2727,54 @@ function bindEvents(): void {
       const uploaded = await state.stageClient.uploadBackground(file);
       state.backgrounds = await state.stageClient.listBackgrounds();
       renderSceneBgList();
-      updateLiveScene({
-        background_kind: "user",
-        background_id: uploaded.background_id,
-      });
+      updateLiveScene(
+        {
+          background_kind: "user",
+          background_id: uploaded.background_id,
+        },
+        { restoreSavedForBgSwitch: true },
+      );
     } catch (err) {
       showSceneEditError(String(err));
     } finally {
       els.btnSceneBgUpload.disabled = false;
+    }
+  });
+
+  els.btnSceneBgVideo.addEventListener("click", () => {
+    if (state.replay.active) {
+      showSceneEditError("振り返り再生中は背景動画の追加はできません");
+      return;
+    }
+    els.sceneBgVideoInput.value = "";
+    els.sceneBgVideoInput.click();
+  });
+
+  els.sceneBgVideoInput.addEventListener("change", async () => {
+    const file = els.sceneBgVideoInput.files?.[0];
+    if (!file) return;
+    showSceneEditError(null);
+    if (!state.stageClient) {
+      showSceneEditError("ローカル HTTP API へ未接続のため背景動画をアップロードできません");
+      return;
+    }
+    els.btnSceneBgVideo.disabled = true;
+    try {
+      const meta = await probeVideoPlayability(file);
+      const uploaded = await state.stageClient.uploadVideoBackground(file, meta);
+      state.backgrounds = await state.stageClient.listBackgrounds();
+      renderSceneBgList();
+      updateLiveScene(
+        {
+          background_kind: "user_video",
+          background_id: uploaded.background_id,
+        },
+        { restoreSavedForBgSwitch: true },
+      );
+    } catch (err) {
+      showSceneEditError(String(err));
+    } finally {
+      els.btnSceneBgVideo.disabled = false;
     }
   });
 
@@ -2345,11 +2785,369 @@ function bindEvents(): void {
     updateLiveScene({ dim_override: override });
   });
 
+  els.sceneBlurGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-blur-override]");
+    const override = btn?.dataset.blurOverride as BlurOverride | undefined;
+    if (!override) return;
+    updateLiveScene({ blur_override: override });
+  });
+
   els.sceneSpeechGroup.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-speech-mode]");
     const mode = btn?.dataset.speechMode as SpeechDisplayMode | undefined;
     if (!mode) return;
     updateLiveScene({ speech_display_mode: mode });
+  });
+
+  els.sceneLayoutGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-layout-preset]");
+    const preset = btn?.dataset.layoutPreset as CastLayoutPreset | undefined;
+    if (!preset) return;
+    if (preset === "custom") {
+      updateLiveScene({
+        layout_preset: "custom",
+        cast_placements: getCurrentResolvedCastPlacements(),
+      });
+    } else {
+      updateLiveScene({
+        layout_preset: preset,
+        cast_placements: [],
+      });
+    }
+  });
+
+  els.sceneGridToggle.addEventListener("change", () => {
+    state.gridVisible = els.sceneGridToggle.checked;
+    els.stageGridOverlay.classList.toggle("hidden", !(state.editMode && state.gridVisible));
+  });
+
+  els.sceneSnapToggle.addEventListener("change", () => {
+    state.snapEnabled = els.sceneSnapToggle.checked;
+  });
+
+  els.btnAlignHorizontal.addEventListener("click", () => applyCastAlignment("horizontal"));
+  els.btnAlignDistribute.addEventListener("click", () => applyCastAlignment("distribute"));
+  els.btnAlignScale.addEventListener("click", () => applyCastAlignment("uniform_scale"));
+
+  els.btnCastScaleDown.addEventListener("click", () =>
+    mutateSelectedCast((p) => ({ ...p, scale: p.scale - 0.1 })),
+  );
+  els.btnCastScaleReset.addEventListener("click", () =>
+    mutateSelectedCast((p) => ({ ...p, scale: 1.0 })),
+  );
+  els.btnCastScaleUp.addEventListener("click", () =>
+    mutateSelectedCast((p) => ({ ...p, scale: p.scale + 0.1 })),
+  );
+  els.btnCastZDown.addEventListener("click", () =>
+    mutateSelectedCast((p) => ({ ...p, z_index: p.z_index - 1 })),
+  );
+  els.btnCastZUp.addEventListener("click", () =>
+    mutateSelectedCast((p) => ({ ...p, z_index: p.z_index + 1 })),
+  );
+
+  els.sceneLogModeGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-log-mode]");
+    const mode = btn?.dataset.logMode as LogPanelMode | undefined;
+    if (!mode) return;
+    const nextDock =
+      mode === "dock_bottom"
+        ? clamp(state.liveScene.log_layout.dock_size, 170, 480)
+        : clamp(state.liveScene.log_layout.dock_size, 260, 640);
+    updateLiveScene({
+      log_layout: clampLogPanelLayout({
+        ...state.liveScene.log_layout,
+        mode,
+        open: true,
+        dock_size: nextDock,
+      }),
+    });
+  });
+
+  els.btnSceneReset.addEventListener("click", async () => {
+    if (state.replay.active) return;
+    const key = sceneKeyFromState(state.liveScene);
+    delete state.savedSceneLayouts[key];
+    if (state.stageClient) {
+      await state.stageClient.deleteSceneLayout(key).catch(() => {});
+    }
+    updateLiveScene(
+      {
+        dim_override: "auto",
+        blur_override: "off",
+        layout_preset: "auto_even",
+        cast_placements: [],
+        log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT },
+      },
+      { persistSceneLayout: false },
+    );
+  });
+
+  // 住人カードの編集モード限定ドラッグ移動 & 右下リサイズハンドル拡大縮小
+  els.stageGrid.addEventListener("pointerdown", (ev) => {
+    if (!state.editMode || state.replay.active) return;
+    if (ev.button !== 0) return;
+    const target = ev.target as HTMLElement;
+    const card = target.closest<HTMLElement>(".stage-card");
+    if (!card) return;
+    const pid = card.dataset.participantId;
+    if (!pid) return;
+
+    ev.preventDefault();
+    state.selectedCastId = pid;
+    const basePlacements = getCurrentResolvedCastPlacements();
+    const startItem = basePlacements.find((p) => p.participant_id === pid);
+    if (!startItem) return;
+    applyCastPlacementsToDom();
+
+    const isResize = Boolean(target.closest(".card-resize-handle"));
+    const gridRect = els.stageGrid.getBoundingClientRect();
+    if (gridRect.width <= 0 || gridRect.height <= 0) return;
+
+    const startClientX = ev.clientX;
+    const startClientY = ev.clientY;
+    let latest = { ...startItem };
+    let moved = false;
+    card.classList.add("is-dragging");
+    card.setPointerCapture(ev.pointerId);
+
+    const onMove = (moveEv: PointerEvent) => {
+      const dx = moveEv.clientX - startClientX;
+      const dy = moveEv.clientY - startClientY;
+      if (!moved && Math.hypot(dx, dy) < 3) return;
+      moved = true;
+
+      if (isResize) {
+        const delta = (dx + dy) / 220;
+        const rawScale = clamp(startItem.scale + delta, 0.65, 1.8);
+        latest = clampCastPlacement({
+          ...startItem,
+          scale: state.snapEnabled ? snapPctToGrid(rawScale, 0.05) : rawScale,
+        });
+      } else {
+        let nextX = startItem.x_pct + dx / gridRect.width;
+        let nextY = startItem.y_pct + dy / gridRect.height;
+        if (state.snapEnabled) {
+          nextX = snapPctToGrid(nextX, 0.05);
+          nextY = snapPctToGrid(nextY, 0.05);
+        }
+        latest = clampCastPlacement({
+          ...startItem,
+          x_pct: nextX,
+          y_pct: nextY,
+        });
+      }
+      card.style.setProperty("--cast-x", String(latest.x_pct));
+      card.style.setProperty("--cast-y", String(latest.y_pct));
+      card.style.setProperty("--cast-scale", String(latest.scale));
+      els.selectedCastName.textContent = `選択: ${latest.display_name_hint ?? pid} (${Math.round(latest.scale * 100)}% / Z:${latest.z_index})`;
+    };
+
+    const onEnd = () => {
+      card.classList.remove("is-dragging");
+      card.removeEventListener("pointermove", onMove);
+      card.removeEventListener("pointerup", onEnd);
+      card.removeEventListener("pointercancel", onEnd);
+      if (moved) {
+        const nextList = basePlacements.map((p) =>
+          p.participant_id === pid ? latest : p,
+        );
+        updateLiveScene({
+          layout_preset: "custom",
+          cast_placements: nextList,
+        });
+      }
+    };
+
+    card.addEventListener("pointermove", onMove);
+    card.addEventListener("pointerup", onEnd);
+    card.addEventListener("pointercancel", onEnd);
+  });
+
+  // ログドッキング幅／高さリサイズ（通常時・編集時ともに操作可・Muse合意）
+  els.logDockResizer.addEventListener("pointerdown", (ev) => {
+    if (state.replay.active) return;
+    if (ev.button !== 0) return;
+    const mode = state.liveScene.log_layout.mode;
+    if (mode === "floating") return;
+    ev.preventDefault();
+
+    const effectiveBottom =
+      mode === "dock_bottom" || state.logDrawer.placement === "bottom";
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const startSize = state.liveScene.log_layout.dock_size;
+    let currentSize = startSize;
+    let moved = false;
+    els.logDockResizer.classList.add("is-dragging");
+    els.logDockResizer.setPointerCapture(ev.pointerId);
+
+    const onMove = (moveEv: PointerEvent) => {
+      moved = true;
+      if (effectiveBottom) {
+        currentSize = Math.round(clamp(startSize + (startY - moveEv.clientY), 170, 480));
+        els.workspace.style.setProperty("--log-dock-h", `${currentSize}px`);
+      } else if (mode === "dock_left") {
+        currentSize = Math.round(clamp(startSize + (moveEv.clientX - startX), 260, 640));
+        els.workspace.style.setProperty("--log-dock-w", `${currentSize}px`);
+      } else {
+        currentSize = Math.round(clamp(startSize + (startX - moveEv.clientX), 260, 640));
+        els.workspace.style.setProperty("--log-dock-w", `${currentSize}px`);
+      }
+    };
+
+    const onEnd = () => {
+      els.logDockResizer.classList.remove("is-dragging");
+      els.logDockResizer.removeEventListener("pointermove", onMove);
+      els.logDockResizer.removeEventListener("pointerup", onEnd);
+      els.logDockResizer.removeEventListener("pointercancel", onEnd);
+      if (moved && currentSize !== startSize) {
+        updateLiveScene({
+          log_layout: clampLogPanelLayout({
+            ...state.liveScene.log_layout,
+            dock_size: currentSize,
+          }),
+        });
+      }
+    };
+
+    els.logDockResizer.addEventListener("pointermove", onMove);
+    els.logDockResizer.addEventListener("pointerup", onEnd);
+    els.logDockResizer.addEventListener("pointercancel", onEnd);
+  });
+
+  // ログヘッダドラッグによるフローティング移動 & ワークスペース端 64px スナップドッキング（編集モード限定）
+  els.logDrawerHead.addEventListener("pointerdown", (ev) => {
+    if (!state.editMode || state.replay.active) return;
+    if (ev.button !== 0) return;
+    if ((ev.target as HTMLElement).closest("button")) return;
+    ev.preventDefault();
+
+    const wsRect = els.workspace.getBoundingClientRect();
+    const drawerRect = els.logDrawer.getBoundingClientRect();
+    if (wsRect.width <= 0 || wsRect.height <= 0) return;
+
+    const offsetX = ev.clientX - drawerRect.left;
+    const offsetY = ev.clientY - drawerRect.top;
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    let dragging = false;
+    let dockZone: "dock_left" | "dock_right" | "dock_bottom" | null = null;
+    let nextFloat = clampLogPanelLayout({
+      ...state.liveScene.log_layout,
+      mode: "floating",
+      float_w_pct:
+        state.liveScene.log_layout.mode === "floating"
+          ? state.liveScene.log_layout.float_w_pct
+          : round3(clamp(drawerRect.width / wsRect.width, 0.24, 0.55)),
+      float_h_pct:
+        state.liveScene.log_layout.mode === "floating"
+          ? state.liveScene.log_layout.float_h_pct
+          : round3(clamp(drawerRect.height / wsRect.height, 0.3, 0.8)),
+    });
+
+    els.logDrawerHead.setPointerCapture(ev.pointerId);
+
+    const onMove = (moveEv: PointerEvent) => {
+      if (!dragging && Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY) < 6) {
+        return;
+      }
+      dragging = true;
+      els.workspace.dataset.logMode = "floating";
+      const fx = (moveEv.clientX - offsetX - wsRect.left) / wsRect.width;
+      const fy = (moveEv.clientY - offsetY - wsRect.top) / wsRect.height;
+      nextFloat = clampLogPanelLayout({
+        ...nextFloat,
+        mode: "floating",
+        float_x_pct: fx,
+        float_y_pct: fy,
+      });
+      els.workspace.style.setProperty("--log-fx", String(nextFloat.float_x_pct));
+      els.workspace.style.setProperty("--log-fy", String(nextFloat.float_y_pct));
+      els.workspace.style.setProperty("--log-fw", String(nextFloat.float_w_pct));
+      els.workspace.style.setProperty("--log-fh", String(nextFloat.float_h_pct));
+
+      dockZone = detectLogDockZone(moveEv.clientX, moveEv.clientY, wsRect, 64);
+      if (dockZone) {
+        els.dockDropIndicator.dataset.zone = dockZone;
+        els.dockDropIndicator.classList.remove("hidden");
+      } else {
+        els.dockDropIndicator.classList.add("hidden");
+      }
+    };
+
+    const onEnd = () => {
+      els.dockDropIndicator.classList.add("hidden");
+      els.logDrawerHead.removeEventListener("pointermove", onMove);
+      els.logDrawerHead.removeEventListener("pointerup", onEnd);
+      els.logDrawerHead.removeEventListener("pointercancel", onEnd);
+      if (!dragging) return;
+      if (dockZone) {
+        const nextDockSize =
+          dockZone === "dock_bottom"
+            ? clamp(state.liveScene.log_layout.dock_size, 170, 480)
+            : clamp(state.liveScene.log_layout.dock_size, 260, 640);
+        updateLiveScene({
+          log_layout: clampLogPanelLayout({
+            ...nextFloat,
+            mode: dockZone,
+            open: true,
+            dock_size: nextDockSize,
+          }),
+        });
+      } else {
+        updateLiveScene({ log_layout: nextFloat });
+      }
+    };
+
+    els.logDrawerHead.addEventListener("pointermove", onMove);
+    els.logDrawerHead.addEventListener("pointerup", onEnd);
+    els.logDrawerHead.addEventListener("pointercancel", onEnd);
+  });
+
+  // フローティングログ右下リサイズ（編集モード限定）
+  els.logFloatResizer.addEventListener("pointerdown", (ev) => {
+    if (!state.editMode || state.replay.active) return;
+    if (state.liveScene.log_layout.mode !== "floating") return;
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+
+    const wsRect = els.workspace.getBoundingClientRect();
+    if (wsRect.width <= 0 || wsRect.height <= 0) return;
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const base = { ...state.liveScene.log_layout };
+    let latest = { ...base };
+    let moved = false;
+    els.logFloatResizer.setPointerCapture(ev.pointerId);
+
+    const onMove = (moveEv: PointerEvent) => {
+      moved = true;
+      const nextW = base.float_w_pct + (moveEv.clientX - startX) / wsRect.width;
+      const nextH = base.float_h_pct + (moveEv.clientY - startY) / wsRect.height;
+      latest = clampLogPanelLayout({
+        ...base,
+        mode: "floating",
+        float_w_pct: nextW,
+        float_h_pct: nextH,
+      });
+      els.workspace.style.setProperty("--log-fw", String(latest.float_w_pct));
+      els.workspace.style.setProperty("--log-fh", String(latest.float_h_pct));
+      els.workspace.style.setProperty("--log-fx", String(latest.float_x_pct));
+      els.workspace.style.setProperty("--log-fy", String(latest.float_y_pct));
+    };
+
+    const onEnd = () => {
+      els.logFloatResizer.removeEventListener("pointermove", onMove);
+      els.logFloatResizer.removeEventListener("pointerup", onEnd);
+      els.logFloatResizer.removeEventListener("pointercancel", onEnd);
+      if (moved) {
+        updateLiveScene({ log_layout: latest });
+      }
+    };
+
+    els.logFloatResizer.addEventListener("pointermove", onMove);
+    els.logFloatResizer.addEventListener("pointerup", onEnd);
+    els.logFloatResizer.addEventListener("pointercancel", onEnd);
   });
 
   els.boardScroll.addEventListener("scroll", () => {
@@ -2394,6 +3192,7 @@ function bindEvents(): void {
   });
 
   window.addEventListener("beforeunload", () => {
+    releaseStageBgVideo();
     state.stageClient?.dispose();
   });
 }
@@ -2559,13 +3358,7 @@ async function subscribeTauriEvents(): Promise<void> {
         state.currentThread.scene_events.push(rec);
       }
       if (!state.replay.active) {
-        const nextScene: SceneState = {
-          schema_version: rec.schema_version || 1,
-          background_kind: rec.background_kind,
-          background_id: rec.background_id,
-          dim_override: rec.dim_override,
-          speech_display_mode: rec.speech_display_mode,
-        };
+        const nextScene = normalizeSceneState(rec);
         if (!scenesEqual(nextScene, state.liveScene)) {
           state.liveScene = nextScene;
           void applySceneVisual(nextScene);
@@ -2655,11 +3448,13 @@ async function bootstrap(): Promise<void> {
   try {
     const bridge = await invoke<UiBridgeInfo>("get_ui_bridge_info");
     state.stageClient = new StageClient(bridge);
-    const [caps, bgs] = await Promise.all([
+    const [caps, bgs, layouts] = await Promise.all([
       state.stageClient.getCapabilities(),
       state.stageClient.listBackgrounds(),
+      state.stageClient.listSceneLayouts().catch(() => ({})),
     ]);
     state.capabilities = caps;
+    state.savedSceneLayouts = layouts;
     if (bgs.length > 0) {
       state.backgrounds = bgs;
       renderSceneBgList();

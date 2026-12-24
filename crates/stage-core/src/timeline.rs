@@ -65,13 +65,29 @@ pub struct TimelineStopped {
     pub created_at: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TimelineSceneState {
     pub schema_version: u32,
     pub background_kind: String,
     pub background_id: String,
     pub dim_override: String,
+    #[serde(default = "default_blur_override_string")]
+    pub blur_override: String,
     pub speech_display_mode: String,
+    #[serde(default = "default_layout_preset_string")]
+    pub layout_preset: String,
+    #[serde(default)]
+    pub cast_placements: Vec<crate::scene_layouts::CastPlacement>,
+    #[serde(default)]
+    pub log_layout: crate::scene_layouts::LogPanelLayout,
+}
+
+fn default_blur_override_string() -> String {
+    crate::store::DEFAULT_SCENE_BLUR_OVERRIDE.to_string()
+}
+
+fn default_layout_preset_string() -> String {
+    crate::store::DEFAULT_SCENE_LAYOUT_PRESET.to_string()
 }
 
 impl Default for TimelineSceneState {
@@ -81,12 +97,16 @@ impl Default for TimelineSceneState {
             background_kind: DEFAULT_SCENE_BACKGROUND_KIND.to_string(),
             background_id: DEFAULT_SCENE_BACKGROUND_ID.to_string(),
             dim_override: DEFAULT_SCENE_DIM_OVERRIDE.to_string(),
+            blur_override: crate::store::DEFAULT_SCENE_BLUR_OVERRIDE.to_string(),
             speech_display_mode: DEFAULT_SCENE_SPEECH_MODE.to_string(),
+            layout_preset: crate::store::DEFAULT_SCENE_LAYOUT_PRESET.to_string(),
+            cast_placements: Vec::new(),
+            log_layout: crate::scene_layouts::LogPanelLayout::default(),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TimelineSceneEvent {
     pub seq: u64,
     pub at_ms: u64,
@@ -407,7 +427,11 @@ pub fn build_replay_timeline(
             background_kind: sc.background_kind.clone(),
             background_id: sc.background_id.clone(),
             dim_override: sc.dim_override.clone(),
+            blur_override: sc.blur_override.clone(),
             speech_display_mode: sc.speech_display_mode.clone(),
+            layout_preset: sc.layout_preset.clone(),
+            cast_placements: sc.cast_placements.clone(),
+            log_layout: sc.log_layout.clone(),
         };
         let at_ms = match first_post_seq {
             None => {
@@ -603,7 +627,11 @@ mod tests {
                 background_kind: "preset".to_string(),
                 background_id: "preset_warm_lounge".to_string(),
                 dim_override: "auto".to_string(),
+                blur_override: "off".to_string(),
                 speech_display_mode: "bubble".to_string(),
+                layout_preset: "auto_even".to_string(),
+                cast_placements: vec![],
+                log_layout: crate::scene_layouts::LogPanelLayout::default(),
                 actor: "human".to_string(),
             })
             .unwrap();
@@ -652,7 +680,26 @@ mod tests {
                 background_kind: "preset".to_string(),
                 background_id: "preset_daylight_sky".to_string(),
                 dim_override: "strong".to_string(),
+                blur_override: "light".to_string(),
                 speech_display_mode: "subtitle".to_string(),
+                layout_preset: "custom".to_string(),
+                cast_placements: vec![crate::scene_layouts::CastPlacement {
+                    participant_id: "p_mio".to_string(),
+                    display_name_hint: Some("ミオ".to_string()),
+                    x_pct: 0.25,
+                    y_pct: 0.90,
+                    scale: 1.2,
+                    z_index: 4,
+                }],
+                log_layout: crate::scene_layouts::LogPanelLayout {
+                    mode: "floating".to_string(),
+                    open: true,
+                    dock_size: 390,
+                    float_x_pct: 0.55,
+                    float_y_pct: 0.12,
+                    float_w_pct: 0.36,
+                    float_h_pct: 0.65,
+                },
                 actor: "human".to_string(),
             })
             .unwrap();
@@ -688,7 +735,11 @@ mod tests {
         assert_eq!(tl.scene_events[1].at_ms, 2000);
         assert_eq!(tl.scene_events[1].state.background_id, "preset_daylight_sky");
         assert_eq!(tl.scene_events[1].state.dim_override, "strong");
+        assert_eq!(tl.scene_events[1].state.blur_override, "light");
         assert_eq!(tl.scene_events[1].state.speech_display_mode, "subtitle");
+        assert_eq!(tl.scene_events[1].state.layout_preset, "custom");
+        assert_eq!(tl.scene_events[1].state.cast_placements.len(), 1);
+        assert_eq!(tl.scene_events[1].state.log_layout.mode, "floating");
 
         let _ = fs::remove_dir_all(&dir);
     }

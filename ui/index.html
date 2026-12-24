@@ -158,36 +158,92 @@
       </div>
     </div>
 
-    <section class="scene-edit-bar hidden" id="scene-edit-bar" aria-label="小さな場面編集モード">
-      <div class="scene-edit-group">
-        <span class="scene-edit-label">🖼 背景</span>
-        <div class="scene-bg-list" id="scene-bg-list"></div>
-        <input type="file" id="scene-bg-upload-input" accept="image/png,image/jpeg,image/webp" class="hidden">
-        <button type="button" class="btn-mini" id="btn-scene-bg-upload">＋ 画像を選択</button>
-      </div>
-      <div class="scene-edit-group">
-        <span class="scene-edit-label">🌗 暗転</span>
-        <div class="seg-group" id="scene-dim-group" role="group" aria-label="暗転とぼかしの上書き">
-          <button type="button" class="seg-btn active" data-dim-override="auto">自動</button>
-          <button type="button" class="seg-btn" data-dim-override="light">弱</button>
-          <button type="button" class="seg-btn" data-dim-override="strong">強</button>
-          <button type="button" class="seg-btn" data-dim-override="off">なし</button>
+    <section class="scene-edit-bar hidden" id="scene-edit-bar" aria-label="場面編集モード">
+      <div class="scene-edit-row">
+        <div class="scene-edit-group">
+          <span class="scene-edit-label">🖼 背景</span>
+          <div class="scene-bg-list" id="scene-bg-list"></div>
+          <input type="file" id="scene-bg-upload-input" accept="image/png,image/jpeg,image/webp" class="hidden">
+          <button type="button" class="btn-mini" id="btn-scene-bg-upload">＋ 画像</button>
+          <input type="file" id="scene-bg-video-input" accept="video/mp4,video/webm" class="hidden">
+          <button type="button" class="btn-mini" id="btn-scene-bg-video">＋ 動画</button>
         </div>
-        <span class="scene-edit-hint" id="scene-luminance-hint">自動判定: 待機中</span>
-      </div>
-      <div class="scene-edit-group">
-        <span class="scene-edit-label">💬 言葉表示</span>
-        <div class="seg-group" id="scene-speech-group" role="group" aria-label="言葉表示形式">
-          <button type="button" class="seg-btn" data-speech-mode="bubble">吹き出し</button>
-          <button type="button" class="seg-btn active" data-speech-mode="subtitle">下部字幕</button>
+        <div class="scene-edit-group">
+          <span class="scene-edit-label">🌗 暗転</span>
+          <div class="seg-group" id="scene-dim-group" role="group" aria-label="暗転の上書き">
+            <button type="button" class="seg-btn active" data-dim-override="auto">自動</button>
+            <button type="button" class="seg-btn" data-dim-override="light">弱</button>
+            <button type="button" class="seg-btn" data-dim-override="strong">強</button>
+            <button type="button" class="seg-btn" data-dim-override="off">なし</button>
+          </div>
+          <span class="scene-edit-hint" id="scene-luminance-hint">判定: 待機中</span>
+        </div>
+        <div class="scene-edit-group">
+          <span class="scene-edit-label">💧 ぼかし</span>
+          <div class="seg-group" id="scene-blur-group" role="group" aria-label="背景ぼかし手動切替">
+            <button type="button" class="seg-btn active" data-blur-override="off">なし</button>
+            <button type="button" class="seg-btn" data-blur-override="light">弱</button>
+            <button type="button" class="seg-btn" data-blur-override="strong">強</button>
+          </div>
+        </div>
+        <div class="scene-edit-group">
+          <span class="scene-edit-label">💬 言葉</span>
+          <div class="seg-group" id="scene-speech-group" role="group" aria-label="言葉表示形式">
+            <button type="button" class="seg-btn" data-speech-mode="bubble">吹き出し</button>
+            <button type="button" class="seg-btn active" data-speech-mode="subtitle">下部字幕</button>
+          </div>
         </div>
       </div>
-      <div class="scene-edit-error hidden" id="scene-edit-error" role="alert"></div>
+      <div class="scene-edit-row">
+        <div class="scene-edit-group">
+          <span class="scene-edit-label">🧍 配置</span>
+          <div class="seg-group" id="scene-layout-group" role="group" aria-label="住人配置プリセット">
+            <button type="button" class="seg-btn active" data-layout-preset="auto_even">自動:等分</button>
+            <button type="button" class="seg-btn" data-layout-preset="auto_spotlight">自動:スポット</button>
+            <button type="button" class="seg-btn" data-layout-preset="custom">自由配置</button>
+          </div>
+          <label class="toggle-inline">
+            <input type="checkbox" id="scene-grid-toggle">
+            <span>グリッド</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" id="scene-snap-toggle" checked>
+            <span>スナップ</span>
+          </label>
+          <button type="button" class="btn-mini" id="btn-align-horizontal" title="全住人の高さを揃える">水平揃え</button>
+          <button type="button" class="btn-mini" id="btn-align-distribute" title="全住人を左右均等へ並べる">均等配置</button>
+          <button type="button" class="btn-mini" id="btn-align-scale" title="全住人の大きさを揃える">サイズ統一</button>
+        </div>
+        <div class="scene-edit-group" id="selected-cast-controls">
+          <span class="scene-edit-label" id="selected-cast-name">選択: なし</span>
+          <button type="button" class="btn-mini" id="btn-cast-scale-down" title="選択中住人を縮小">－</button>
+          <button type="button" class="btn-mini" id="btn-cast-scale-reset" title="100%へ戻す">100%</button>
+          <button type="button" class="btn-mini" id="btn-cast-scale-up" title="選択中住人を拡大">＋</button>
+          <button type="button" class="btn-mini" id="btn-cast-z-down" title="重なり順を奥へ">▼奥</button>
+          <button type="button" class="btn-mini" id="btn-cast-z-up" title="重なり順を前へ">▲前</button>
+        </div>
+        <div class="scene-edit-group">
+          <span class="scene-edit-label">📋 ログ位置</span>
+          <div class="seg-group" id="scene-log-mode-group" role="group" aria-label="ログ配置モード">
+            <button type="button" class="seg-btn active" data-log-mode="dock_right">右</button>
+            <button type="button" class="seg-btn" data-log-mode="dock_left">左</button>
+            <button type="button" class="seg-btn" data-log-mode="dock_bottom">下</button>
+            <button type="button" class="seg-btn" data-log-mode="floating">フロート</button>
+          </div>
+          <button type="button" class="btn-mini" id="btn-scene-reset" title="この場面の配置・ログ位置を既定へ戻す">↺ リセット</button>
+        </div>
+      </div>
+      <div class="scene-edit-row scene-edit-foot">
+        <span class="scene-edit-hint">※ 編集中もリレー・口パクは止まりません。ユーザー素材の権利確認は利用者の責任です（画像5MB / 動画 MP4・WebM 25MB・FHD・60秒まで）</span>
+        <div class="scene-edit-error hidden" id="scene-edit-error" role="alert"></div>
+      </div>
     </section>
 
-    <div class="workspace" id="workspace" data-drawer-placement="right" data-drawer-open="true">
+    <div class="workspace" id="workspace" data-drawer-placement="right" data-log-mode="dock_right" data-drawer-open="true">
+      <div class="dock-drop-indicator hidden" id="dock-drop-indicator" aria-hidden="true"></div>
       <section class="stage-pane theme-stage_dark" id="stage-pane" aria-label="参加メンバーのステージ">
         <img class="stage-bg-img" id="stage-bg-img" src="/backgrounds/preset_stage_dark.webp" alt="">
+        <video class="stage-bg-video hidden" id="stage-bg-video" autoplay muted loop playsinline></video>
         <div class="stage-bg-overlay" id="stage-bg-overlay"></div>
         <div class="stage-bg-missing hidden" id="stage-bg-missing" role="status"></div>
 
@@ -200,6 +256,7 @@
         </div>
 
         <div class="stage-arena" id="stage-arena">
+          <div class="stage-grid-overlay hidden" id="stage-grid-overlay" aria-hidden="true"></div>
           <div class="stage-grid" id="stage-grid"></div>
         </div>
 
@@ -214,7 +271,8 @@
       </section>
 
       <aside class="log-drawer" id="log-drawer" aria-label="会話ログドロワー">
-        <div class="log-drawer-head">
+        <div class="log-dock-resizer" id="log-dock-resizer" title="ドラッグでログ幅・高さを調整"></div>
+        <div class="log-drawer-head" id="log-drawer-head">
           <div class="log-drawer-titles">
             <h1 class="thread-title" id="thread-title">スレッドを選択するか、左のフォームから新しいスレッドを立ててください</h1>
             <div class="thread-meta-line" id="thread-meta-line"></div>
@@ -230,6 +288,7 @@
           <div class="notice-banner hidden" id="notice-banner"></div>
         </section>
         <button type="button" class="btn-jump-latest hidden" id="btn-jump-latest">↓ 最新へ戻る</button>
+        <div class="log-float-resizer hidden" id="log-float-resizer" title="ドラッグでサイズ変更"></div>
       </aside>
     </div>
 

@@ -658,17 +658,27 @@ body.immersive-mode .composer {
   display: none !important;
 }
 
-/* 小さな場面編集バー（非オーバーレイ flex 領域：舞台を押し下げて吹き出しと被らない） */
+/* 場面編集バー（非オーバーレイ flex 領域：舞台を押し下げて吹き出しと被らない） */
 .scene-edit-bar {
   background: #f8fafc;
   border-bottom: 1px solid var(--border-strong);
-  padding: 8px 14px;
+  padding: 7px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  z-index: 12;
+}
+
+.scene-edit-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px 18px;
-  flex-shrink: 0;
-  z-index: 12;
+  gap: 8px 14px;
+}
+
+.scene-edit-foot {
+  justify-content: space-between;
 }
 
 .scene-edit-group {
@@ -756,7 +766,7 @@ body.immersive-mode .composer {
   border-radius: 5px;
 }
 
-/* ワークスペース：主役ステージ + 開閉ログドロワー（既定:右 / 狭幅・縦長:下） */
+/* ワークスペース：主役ステージ + 開閉・ドッキング・フロート対応ログドロワー */
 .workspace {
   flex: 1;
   display: flex;
@@ -767,7 +777,13 @@ body.immersive-mode .composer {
   position: relative;
 }
 
-.workspace[data-drawer-placement="bottom"] {
+.workspace[data-log-mode="dock_left"] {
+  flex-direction: row-reverse;
+}
+
+.workspace[data-log-mode="dock_bottom"],
+.workspace[data-drawer-placement="bottom"][data-log-mode="dock_right"],
+.workspace[data-drawer-placement="bottom"][data-log-mode="dock_left"] {
   flex-direction: column;
 }
 
@@ -775,9 +791,40 @@ body.immersive-mode .composer {
   display: none;
 }
 
+.dock-drop-indicator {
+  position: absolute;
+  z-index: 28;
+  pointer-events: none;
+  background: rgba(37, 99, 235, 0.2);
+  border: 2.5px dashed #3b82f6;
+  border-radius: 10px;
+}
+
+.dock-drop-indicator[data-zone="dock_left"] {
+  left: 6px;
+  top: 6px;
+  bottom: 6px;
+  width: 300px;
+}
+
+.dock-drop-indicator[data-zone="dock_right"] {
+  right: 6px;
+  top: 6px;
+  bottom: 6px;
+  width: 300px;
+}
+
+.dock-drop-indicator[data-zone="dock_bottom"] {
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  height: 220px;
+}
+
 .log-drawer {
-  width: 390px;
-  max-width: 46vw;
+  width: var(--log-dock-w, 390px);
+  max-width: 65vw;
+  min-width: 260px;
   flex-shrink: 0;
   background: var(--bg-board);
   border-left: 1px solid var(--border-strong);
@@ -787,14 +834,97 @@ body.immersive-mode .composer {
   position: relative;
 }
 
-.workspace[data-drawer-placement="bottom"] .log-drawer {
+.workspace[data-log-mode="dock_left"] .log-drawer {
+  border-left: none;
+  border-right: 1px solid var(--border-strong);
+}
+
+.workspace[data-log-mode="dock_bottom"] .log-drawer,
+.workspace[data-drawer-placement="bottom"][data-log-mode="dock_right"] .log-drawer,
+.workspace[data-drawer-placement="bottom"][data-log-mode="dock_left"] .log-drawer {
   width: 100%;
   max-width: 100%;
-  height: 36vh;
+  min-width: 0;
+  height: var(--log-dock-h, 240px);
   min-height: 170px;
-  max-height: 46vh;
+  max-height: 55vh;
   border-left: none;
+  border-right: none;
   border-top: 1px solid var(--border-strong);
+}
+
+.workspace[data-log-mode="floating"] .log-drawer {
+  position: absolute;
+  left: calc(var(--log-fx, 0.62) * 100%);
+  top: calc(var(--log-fy, 0.08) * 100%);
+  width: calc(var(--log-fw, 0.34) * 100%);
+  height: calc(var(--log-fh, 0.72) * 100%);
+  min-width: 260px;
+  min-height: 180px;
+  max-width: 96%;
+  max-height: 94%;
+  z-index: 24;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(2, 6, 23, 0.42);
+  overflow: hidden;
+}
+
+/* ドッキング境界リサイズバー（通常時も操作可能） */
+.log-dock-resizer {
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 12;
+  background: transparent;
+}
+
+.log-dock-resizer:hover,
+.log-dock-resizer.is-dragging {
+  background: rgba(37, 99, 235, 0.35);
+}
+
+.workspace[data-log-mode="dock_left"] .log-dock-resizer {
+  left: auto;
+  right: -3px;
+}
+
+.workspace[data-log-mode="dock_bottom"] .log-dock-resizer,
+.workspace[data-drawer-placement="bottom"][data-log-mode="dock_right"] .log-dock-resizer,
+.workspace[data-drawer-placement="bottom"][data-log-mode="dock_left"] .log-dock-resizer {
+  left: 0;
+  right: 0;
+  top: -3px;
+  bottom: auto;
+  width: auto;
+  height: 7px;
+  cursor: row-resize;
+}
+
+.workspace[data-log-mode="floating"] .log-dock-resizer {
+  display: none;
+}
+
+body.edit-mode .log-drawer-head {
+  cursor: move;
+  user-select: none;
+  background: #eff6ff;
+}
+
+.log-float-resizer {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  z-index: 14;
+  background: linear-gradient(135deg, transparent 50%, #2563eb 50%);
+  border-bottom-right-radius: 6px;
+  opacity: 0.78;
 }
 
 .log-drawer-head {
@@ -1026,7 +1156,8 @@ body.immersive-mode .composer {
   justify-content: flex-end;
 }
 
-.stage-bg-img {
+.stage-bg-img,
+.stage-bg-video {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -1040,7 +1171,8 @@ body.immersive-mode .composer {
   transition: filter 0.3s ease, opacity 0.3s ease;
 }
 
-.stage-bg-img.is-fading {
+.stage-bg-img.is-fading,
+.stage-bg-video.is-fading {
   opacity: 0.35;
 }
 
@@ -1120,42 +1252,90 @@ body.immersive-mode .composer {
   position: relative;
   z-index: 3;
   flex: 1;
-  min-height: 0;
+  min-height: 220px;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  padding: 58px 20px 16px;
-  overflow-x: auto;
-  overflow-y: visible;
+  padding: 58px 16px 8px;
+  overflow: hidden;
+}
+
+.stage-grid-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.22) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+  background-size: 5% 5%;
 }
 
 .stage-grid {
-  display: flex;
-  flex-wrap: nowrap;
-  justify-content: center;
-  align-items: flex-end;
-  gap: 18px;
+  position: relative;
   width: 100%;
-  min-height: 190px;
+  flex: 1;
+  min-height: 200px;
 }
 
+/* 住人カード：足元中央アンカー統一（等分／スポットライト／自由配置で座標系を完全共有） */
 .stage-card {
-  position: relative;
-  flex: 0 1 220px;
-  min-width: 132px;
+  position: absolute;
+  left: calc(var(--cast-x, 0.5) * 100%);
+  top: calc(var(--cast-y, 0.92) * 100%);
+  transform: translate(-50%, -100%) scale(var(--cast-scale, 1));
+  transform-origin: center bottom;
+  z-index: var(--cast-z, 2);
+  width: 220px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
   padding: 10px 8px 8px;
   border-radius: 16px;
-  z-index: 2;
-  transition: transform 0.22s ease, filter 0.22s ease;
+  transition: left 0.18s ease, top 0.18s ease, transform 0.18s ease, filter 0.22s ease;
+}
+
+.stage-card.is-dragging {
+  transition: none !important;
+  cursor: grabbing !important;
+}
+
+body.edit-mode .stage-card {
+  cursor: grab;
+  user-select: none;
+  outline: 1.5px dashed rgba(226, 232, 240, 0.45);
+}
+
+body.edit-mode .stage-card.is-selected {
+  outline: 2.5px solid #38bdf8;
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.24);
+}
+
+.card-resize-handle {
+  display: none;
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #38bdf8;
+  color: #0f172a;
+  font-size: 10px;
+  font-weight: 900;
+  line-height: 16px;
+  text-align: center;
+  cursor: nwse-resize;
+  z-index: 25;
+}
+
+body.edit-mode .stage-card.is-selected .card-resize-handle {
+  display: block;
 }
 
 .stage-card.speaking {
-  z-index: 8;
-  transform: translateY(-4px);
+  z-index: 22;
+  transform: translate(-50%, calc(-100% - 4px)) scale(var(--cast-scale, 1));
 }
 
 .stage-card.speaking::before {
@@ -1221,15 +1401,15 @@ body.immersive-mode .composer {
 }
 
 .stage-avatar {
-  width: 112px;
-  height: 112px;
+  width: 140px;
+  height: 140px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   background: rgba(15, 23, 42, 0.72);
-  border: 3px solid var(--card-accent, #38bdf8);
+  border: 3.5px solid var(--card-accent, #38bdf8);
   box-shadow: 0 8px 22px rgba(2, 6, 23, 0.45);
   overflow: hidden;
   transition: box-shadow 0.22s ease, border-width 0.22s ease, transform 0.22s ease;
@@ -1237,14 +1417,14 @@ body.immersive-mode .composer {
 
 .stage-card.speaking .stage-avatar {
   box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--card-accent, #fb923c) 45%, transparent),
-    0 0 28px color-mix(in srgb, var(--card-accent, #fb923c) 75%, transparent),
+    0 0 0 4px color-mix(in srgb, var(--card-accent, #fb923c) 50%, transparent),
+    0 0 32px color-mix(in srgb, var(--card-accent, #fb923c) 82%, transparent),
     0 10px 26px rgba(2, 6, 23, 0.55);
 }
 
 .stage-avatar svg {
-  width: 96px;
-  height: 96px;
+  width: 120px;
+  height: 120px;
 }
 
 .avatar-sprite-img {
@@ -1426,16 +1606,16 @@ body.immersive-mode .composer {
   }
 
   .stage-avatar {
-    width: 84px;
-    height: 84px;
+    width: 96px;
+    height: 96px;
   }
 
   .stage-avatar svg {
-    width: 72px;
-    height: 72px;
+    width: 82px;
+    height: 82px;
   }
 
   .stage-card {
-    min-width: 112px;
+    width: 168px;
   }
 }

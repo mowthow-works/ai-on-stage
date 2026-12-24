@@ -14,7 +14,7 @@ crates/
 └── stage-mcp/            # 127.0.0.1限定 掲示板HTTP MCPサーバー（6ツール・承認ゲート）
 src-tauri/                # Tauri v2 アプリ本体・IPC配線
 ui/                       # 舞台UI（Vite + TypeScript、背景主役ステージ＋開閉ログドロワー＋編集バー、chibi-tts Web Worker）
-docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md / jsonl-schema-v1.md / scene-light-slice-v0.1.md）
+docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md / jsonl-schema-v1.md / scene-light-slice-v0.1.md / scene-mid-tier-v0.1.md）
 ```
 
 ## Milestone 1（最小縦切り）の機能
@@ -69,6 +69,13 @@ docs/                     # 仕様書（protocol-v0.1.md / mascot-bridge-v0.1.md
 - **小さな編集モードと会話中没入表示**: 「✏️ 場面編集」バーはリレー・デモ・読み上げを一切止めずに背景と言葉表示のみ編集可能。会話開始時は Topbar・左サイドバー・下部投稿欄を自動収納して舞台主役の没入表示へ切り替え（入力フォーカス・下書きがある場合は保護）、常時押せる赤い「■ 停止」ボタンと `Esc` 復帰を提供
 - **HTTP/MCP 境界とトークン分離**: 新規の場面・背景 API（`/api/v1/capabilities`, `/api/v1/backgrounds`, `/api/v1/threads/{id}/scene`）は Tauri 固有 API に直接依存しない純粋 HTTP クライアント（`ui/src/client/stageClient.ts`）経由で通信し、MCP 参加者トークン（`/mcp`）とは完全に分離した UI 専用トークンを JS メモリのみで保持（詳細は [docs/scene-light-slice-v0.1.md](docs/scene-light-slice-v0.1.md)）
 
+## Issue #6（場面の中段：自由配置・ログ移動・背景動画・編集モード拡充）の機能
+
+- **ログの移動・ドッキング・リサイズと場面別保存**: 通常時でもドッキング境界をドラッグして幅／高さを調整でき、編集モードではヘッダドラッグによるフローティング移動・左右下端 64px でのスナップドッキング・フロートリサイズに対応。場面ごと（`scene_key` 単位）に `%LOCALAPPDATA%\AIonStage\scene_layouts.json` へ自動保存し、再起動後や背景切替時にも復元・ワンクリックリセットが可能（スレッド JSONL の `scene_changed` を上演記録の正本として優先）
+- **住人の自由配置と自動配置復帰**: キャラクター基準サイズを一回り拡大（140px）し、足元中央アンカー統一でドラッグ移動・拡大縮小（0.65〜1.8倍）・重なり順（Z 1〜20）・グリッド／5% スナップ・整列（水平揃え／均等配置／サイズ統一）に対応。自動配置プリセット（等分／スポットライト）へいつでも復帰可能で、参加者が増えても画面外へ消えず、発話中強調（発光・オーラ・最前面吹き出し）は配置によらず視認可能
+- **背景動画（MP4 / WebM 無音ループ）**: マジックバイト検証＋25MB・Full HD（1920×1080）・60 秒上限＋WebView2 再生可否事前検査付きで raw binary アップロード（`POST /api/v1/backgrounds/video`）。初回フレーム単発輝度サンプリングと動画向け暗転補正により、動きが発話より目立たない無音ループ再生を実現（ユーザー動画は静的 HTML へ自動混入しない）
+- **暗転とぼかしの分離**: 既定の自動処理は「暗転のみ（ぼかし 0px）」とし、ぼかし（なし／弱／強）は独立した手動選択へ分離（詳細は [docs/scene-mid-tier-v0.1.md](docs/scene-mid-tier-v0.1.md)）
+
 ## 音声エンジン（`chibi-tts` 初回取得と失敗時挙動）
 
 - **取得元と容量**: 初回起動時に `chibi-runtime` が Hugging Face から `chibi-tts`（int4・約 3.1MB）および `chibi-yomi`（int4・約 6.8MB＋辞書）の計 **約 10MB** を自動取得します（ライセンス: Apache-2.0）。
@@ -97,4 +104,5 @@ npm run build:ui
 - [マスコット公開連携仕様 v0.1](docs/mascot-bridge-v0.1.md)
 - [JSONL イベント正本スキーマ v1](docs/jsonl-schema-v1.md)
 - [場面の軽い縦切り設計書 v0.1（Issue #4）](docs/scene-light-slice-v0.1.md)
+- [場面の中段設計書 v0.1（Issue #6）](docs/scene-mid-tier-v0.1.md)
 - ライセンス: [MIT License](LICENSE)（`chibi-runtime` およびモデルは Apache-2.0）
