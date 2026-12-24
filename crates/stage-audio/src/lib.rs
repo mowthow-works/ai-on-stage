@@ -1,6 +1,6 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use stage_core::emotion::strip_emotion_tags_for_speech;
+use stage_core::emotion::{split_speech_segments, SpeechSegment};
 use stage_core::store::{ConversationStore, NewSpeechResultInput, SpeechResultRecord};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -89,6 +89,8 @@ pub struct SpeechDispatchPayload {
     #[serde(default)]
     pub emotion: String,
     pub text: String,
+    #[serde(default)]
+    pub segments: Vec<SpeechSegment>,
     pub synth_start_timeout_secs: u64,
     pub first_audio_timeout_secs: u64,
     pub playback_stall_timeout_secs: u64,
@@ -154,6 +156,7 @@ struct QueueItem {
     voice_id: String,
     emotion: String,
     speech_text: String,
+    segments: Vec<SpeechSegment>,
     enqueued_at: Instant,
 }
 
@@ -247,12 +250,8 @@ impl SpeechOrchestrator {
             return Ok(None);
         }
 
-        let cleaned = strip_emotion_tags_for_speech(&req.raw_body);
-        let first_emotion = stage_core::emotion::extract_emotion_tags(&req.raw_body)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "neutral".to_string());
-        if cleaned.is_empty() {
+        let segments = split_speech_segments(&req.raw_body);
+        if segments.is_empty() {
             let rec = self.store.append_speech_result(NewSpeechResultInput {
                 thread_id: req.thread_id,
                 post_id: req.post_id,
@@ -270,6 +269,13 @@ impl SpeechOrchestrator {
             return Ok(None);
         }
 
+        let first_emotion = segments[0].emotion.clone();
+        let cleaned = segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+
         let speech_id = format!("sp_{}_{}", req.res_no, &Uuid::new_v4().simple().to_string()[..8]);
         let item = QueueItem {
             speech_id: speech_id.clone(),
@@ -282,6 +288,7 @@ impl SpeechOrchestrator {
             voice_id: req.voice_id.clone(),
             emotion: first_emotion,
             speech_text: cleaned,
+            segments,
             enqueued_at: Instant::now(),
         };
 
@@ -474,6 +481,7 @@ impl SpeechOrchestrator {
                 voice_id: item.voice_id.clone(),
                 emotion: item.emotion.clone(),
                 text: item.speech_text.clone(),
+                segments: item.segments.clone(),
                 synth_start_timeout_secs: self.timeouts.synth_start.as_secs().max(1),
                 first_audio_timeout_secs: self.timeouts.first_audio.as_secs().max(1),
                 playback_stall_timeout_secs: self.timeouts.playback_stall.as_secs().max(1),
@@ -914,6 +922,93 @@ mod tests {
         assert_eq!(detail.posts[2].speech_status.as_deref(), Some("skipped_queue_full"));
 
         orch.cancel_all("cleanup");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatches_emotion_segments_and_records_completed_with_partial_fallback_reason() {
+        let dir = temp_dir("segments");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("文分割ディスパッチ検証", "stage_demo", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        let body = "最初はニュートラルだよ。[happy] 次は嬉しい気分！\n[serious] 最後はしっかり締めるよ。";
+        let p1 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: body.to_string(),
+                raw_text: body.to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: true,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        let dispatched: Arc<Mutex<Vec<SpeechDispatchPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let disp_clone = Arc::clone(&dispatched);
+        let orch = SpeechOrchestrator::start(
+            store.clone(),
+            SpeechTimeouts::default(),
+            Arc::new(move |ev| {
+                if let SpeechUiEvent::Dispatch(d) = ev {
+                    disp_clone.lock().unwrap().push(d);
+                }
+            }),
+        );
+
+        let sp = orch
+            .enqueue(SpeechEnqueueRequest {
+                thread_id: meta.thread_id.clone(),
+                post_id: p1.post_id.clone(),
+                res_no: p1.res_no,
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                engine: "mascot_render".to_string(),
+                voice_id: "mio".to_string(),
+                raw_body: body.to_string(),
+                speech_enabled: true,
+            })
+            .unwrap()
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let d = dispatched.lock().unwrap();
+            assert_eq!(d.len(), 1);
+            assert_eq!(d[0].segments.len(), 3);
+            assert_eq!(d[0].segments[0].emotion, "neutral");
+            assert_eq!(d[0].segments[1].emotion, "happy");
+            assert_eq!(d[0].segments[2].emotion, "serious");
+        }
+
+        assert!(orch.report_progress(&sp, SpeechProgressStage::SynthStarted));
+        assert!(orch.report_progress(&sp, SpeechProgressStage::FirstAudio));
+        assert!(orch.report_result(
+            &sp,
+            "completed".to_string(),
+            Some(2100),
+            Some("部分フォールバック（全3文中 1文をchibi-tts代替: #2 代替:タイムアウト）".to_string()),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(detail.posts[0].speech_status.as_deref(), Some("completed"));
+        assert!(detail.posts[0]
+            .speech_reason
+            .as_deref()
+            .unwrap()
+            .contains("部分フォールバック"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

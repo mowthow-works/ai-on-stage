@@ -746,6 +746,28 @@ impl MascotMcpAdapter {
         rate_pacer: &Mutex<ParticipantRatePacer>,
         rate_cfg: RatePacerConfig,
     ) -> Result<RenderedMascotSpeech, String> {
+        self.render_speech_with_timeout(
+            text,
+            emotion,
+            max_duration_secs,
+            Duration::from_secs(MCP_RENDER_SPEECH_TIMEOUT_SECS),
+            concurrency_limiter,
+            rate_pacer,
+            rate_cfg,
+        )
+        .await
+    }
+
+    pub async fn render_speech_with_timeout(
+        &self,
+        text: &str,
+        emotion: &str,
+        max_duration_secs: u64,
+        request_timeout: Duration,
+        concurrency_limiter: &Semaphore,
+        rate_pacer: &Mutex<ParticipantRatePacer>,
+        rate_cfg: RatePacerConfig,
+    ) -> Result<RenderedMascotSpeech, String> {
         let trimmed: String = text.trim().chars().take(MAX_RENDER_TEXT_CHARS).collect();
         if trimmed.is_empty() {
             return Err("render_speech 対象テキストが空です".to_string());
@@ -768,18 +790,40 @@ impl MascotMcpAdapter {
         let tool_name = format!("{}_render_speech", self.config.tool_prefix);
         self.verify_tool_allowed(&tool_name)?;
         {
-            let mut pacer = rate_pacer
-                .lock()
-                .map_err(|_| "render_pacer lock poisoned".to_string())?;
-            let now = Instant::now();
-            let wait = pacer.compute_wait(&self.config.participant_id, now, rate_cfg);
+            let wait = {
+                let mut pacer = rate_pacer
+                    .lock()
+                    .map_err(|_| "render_pacer lock poisoned".to_string())?;
+                let now = Instant::now();
+                let w = pacer.compute_wait(&self.config.participant_id, now, rate_cfg);
+                if w.is_zero() {
+                    pacer.record_send(&self.config.participant_id, now);
+                }
+                w
+            };
             if !wait.is_zero() {
-                return Err(format!(
-                    "render_speech レート上限超過（{}ms 後に再試行可能）",
-                    wait.as_millis()
-                ));
+                // 文単位先読みの高速連続呼び出しによる微小間隔（<= 250ms）のみ平滑待機し、窓上限超過は即拒否する
+                if wait <= Duration::from_millis(250) {
+                    tokio::time::sleep(wait).await;
+                    let mut pacer = rate_pacer
+                        .lock()
+                        .map_err(|_| "render_pacer lock poisoned".to_string())?;
+                    let now2 = Instant::now();
+                    let w2 = pacer.compute_wait(&self.config.participant_id, now2, rate_cfg);
+                    if !w2.is_zero() {
+                        return Err(format!(
+                            "render_speech レート上限超過（{}ms 後に再試行可能）",
+                            w2.as_millis()
+                        ));
+                    }
+                    pacer.record_send(&self.config.participant_id, now2);
+                } else {
+                    return Err(format!(
+                        "render_speech レート上限超過（{}ms 後に再試行可能）",
+                        wait.as_millis()
+                    ));
+                }
             }
-            pacer.record_send(&self.config.participant_id, now);
         }
 
         // 2. 同時実行数 1 の直列化セマフォ（待機上限 2 秒で超過時は即フォールバック可能にする）
@@ -827,12 +871,16 @@ impl MascotMcpAdapter {
                 }
             }
         });
+        let clamped_req_timeout = request_timeout.clamp(
+            Duration::from_secs(2),
+            Duration::from_secs(MCP_RENDER_SPEECH_TIMEOUT_SECS),
+        );
         let (code2, _, rpc_val) = post_mcp_jsonrpc_bounded(
             &self.endpoint,
             &self.config.auth_token,
             sid.as_deref(),
             &call_payload,
-            Duration::from_secs(MCP_RENDER_SPEECH_TIMEOUT_SECS),
+            clamped_req_timeout,
             MAX_ASSET_HTTP_BODY_BYTES,
         )
         .await?;

@@ -296,6 +296,12 @@ export interface SpeechRuntimeStatus {
   max_queue_len: number;
 }
 
+export interface SpeechSegment {
+  index: number;
+  emotion: string;
+  text: string;
+}
+
 export interface SpeechDispatchPayload {
   speech_id: string;
   thread_id: string;
@@ -307,6 +313,7 @@ export interface SpeechDispatchPayload {
   voice_id: string;
   emotion?: string;
   text: string;
+  segments?: SpeechSegment[];
   synth_start_timeout_secs: number;
   first_audio_timeout_secs: number;
   playback_stall_timeout_secs: number;

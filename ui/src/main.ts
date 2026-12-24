@@ -431,6 +431,10 @@ const speechPlayer = new ChibiSpeechPlayer({
     }
     updateMouthSvgs();
   },
+  onSegmentEmotionChange(speakerId, emotion) {
+    state.participantEmotions[speakerId] = emotion || "neutral";
+    updateMouthSvgs();
+  },
   async onRenderMascotSpeech(speakerId, text, emotion) {
     return invoke<RenderedMascotSpeech>("render_mascot_speech", {
       participantId: speakerId,
@@ -1756,6 +1760,9 @@ function formatSpeechFooter(post: PostRecord): { text: string; cls: string } | n
   }
   switch (post.speech_status) {
     case "completed":
+      if (post.speech_reason) {
+        return { text: `🔊 読み上げ完了（${post.speech_reason}）`, cls: "warn" };
+      }
       return { text: "🔊 読み上げ完了", cls: "ok" };
     case "skipped":
       return { text: `🔇 省略: ${post.speech_reason ?? "読み上げOFF"}`, cls: "" };

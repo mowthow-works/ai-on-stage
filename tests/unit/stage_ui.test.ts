@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { computeLipSyncEnvelope } from "../../ui/src/audio/envelope";
 import {
+  formatPartialFallbackReason,
+  runSentencePlaybackPipeline,
+  summarizeSegmentError,
+} from "../../ui/src/audio/sentencePipeline";
+import {
   findActiveCueIndex,
   findSeekTargetCueIndex,
   formatReplayTime,
@@ -462,5 +467,110 @@ describe("Issue #7 unified MCP join & capability helpers", () => {
       pendingPostCount: 1,
       pendingCapCount: 1,
     });
+  });
+});
+
+describe("Issue #9 sentence playback pipeline (TTFA prefetch, partial fallback, emotion sync, immediate cancel)", () => {
+  const sampleSegments = [
+    { index: 0, emotion: "neutral", text: "1文目は普通に話すよ。" },
+    { index: 1, emotion: "happy", text: "2文目は嬉しい気分だけど途中で失敗するよ！" },
+    { index: 2, emotion: "serious", text: "3文目はまた実声に戻って締めくくるよ。" },
+  ];
+
+  it("starts playing 1st sentence immediately while prefetching 2nd, falls back ONLY failed 2nd sentence to chibi-tts, and switches emotions in order", async () => {
+    const timeline: string[] = [];
+    const emotionsPlayed: string[] = [];
+    const mascotCalls: number[] = [];
+    const chibiCalls: number[] = [];
+
+    let releaseSeg2Synth!: () => void;
+    const seg2SynthGate = new Promise<void>((r) => {
+      releaseSeg2Synth = r;
+    });
+
+    const result = await runSentencePlaybackPipeline<string>({
+      segments: sampleSegments,
+      preferMascot: true,
+      isCancelled: () => false,
+      synthesizeMascot: async (seg) => {
+        mascotCalls.push(seg.index);
+        timeline.push(`mascot_start_${seg.index}`);
+        if (seg.index === 1) {
+          await seg2SynthGate;
+          throw new Error("MCP request timeout (9s)");
+        }
+        return { buffer: `mascot_${seg.index}`, envelope: [0.5], durationMs: 300 };
+      },
+      synthesizeChibi: async (seg) => {
+        chibiCalls.push(seg.index);
+        timeline.push(`chibi_synth_${seg.index}`);
+        return { buffer: `chibi_${seg.index}`, envelope: [0.4], durationMs: 250 };
+      },
+      onSegmentStart: (seg) => {
+        emotionsPlayed.push(seg.emotion);
+        timeline.push(`emotion_${seg.index}_${seg.emotion}`);
+      },
+      playSegment: async (prepared, isFirstAudio) => {
+        timeline.push(`play_${prepared.segment.index}_${prepared.buffer}_first=${isFirstAudio}`);
+        if (prepared.segment.index === 0) {
+          // 1文目の再生開始時点で2文目の先読み合成が既に走っていること（TTFA短縮＋深さ1先読み）
+          expect(mascotCalls).toContain(1);
+          releaseSeg2Synth();
+        }
+      },
+    });
+
+    expect(result.cancelled).toBe(false);
+    expect(result.allFailedError).toBeNull();
+    expect(result.playedCount).toBe(3);
+    expect(result.totalDurationMs).toBe(850);
+    // 1文目・3文目は実声、2文目だけ chibi-tts へ部分フォールバック
+    expect(mascotCalls).toEqual([0, 1, 2]);
+    expect(chibiCalls).toEqual([1]);
+    expect(emotionsPlayed).toEqual(["neutral", "happy", "serious"]);
+    expect(timeline[0]).toBe("mascot_start_0");
+    expect(timeline[1]).toBe("mascot_start_1");
+    expect(timeline[2]).toBe("emotion_0_neutral");
+    expect(timeline[3]).toBe("play_0_mascot_0_first=true");
+
+    const reason = formatPartialFallbackReason(sampleSegments.length, result.fallbackNotes);
+    expect(reason).toContain("全3文中 1文をchibi-tts代替");
+    expect(reason).toContain("#2 代替:タイムアウト");
+  });
+
+  it("cancels immediately during 1st sentence playback and never plays remaining prefetched sentences", async () => {
+    let cancelled = false;
+    const played: number[] = [];
+
+    const result = await runSentencePlaybackPipeline<string>({
+      segments: sampleSegments,
+      preferMascot: false,
+      isCancelled: () => cancelled,
+      synthesizeChibi: async (seg) => ({
+        buffer: `chibi_${seg.index}`,
+        envelope: [0.3],
+        durationMs: 200,
+      }),
+      playSegment: async (prepared) => {
+        played.push(prepared.segment.index);
+        if (prepared.segment.index === 0) {
+          cancelled = true;
+        }
+      },
+    });
+
+    expect(result.cancelled).toBe(true);
+    expect(played).toEqual([0]);
+  });
+
+  it("classifies segment failure reasons accurately without mislabeling non-timeout errors", () => {
+    expect(summarizeSegmentError(new Error("MCP request timeout (9s)"))).toBe("タイムアウト");
+    expect(summarizeSegmentError(new Error("operation timed out"))).toBe("タイムアウト");
+    expect(summarizeSegmentError(new Error("tcp connect refused"))).toBe("接続断");
+    expect(summarizeSegmentError(new Error("HTTP 401 Unauthorized"))).toBe("認証エラー");
+    expect(summarizeSegmentError(new Error("render_speech レート上限超過"))).toBe("レート上限");
+    expect(summarizeSegmentError(new Error("VOICEVOX engine synthesis failed"))).toBe(
+      "VOICEVOX engine synthesis failed",
+    );
   });
 });

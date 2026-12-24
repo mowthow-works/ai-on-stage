@@ -1191,6 +1191,7 @@ async fn render_mascot_speech(
     participant_id: String,
     text: String,
     emotion: Option<String>,
+    timeout_secs: Option<u64>,
 ) -> Result<RenderedMascotSpeech, String> {
     let (adapter, is_pull_enhancement) = {
         let adp = state
@@ -1217,16 +1218,24 @@ async fn render_mascot_speech(
         }
     };
 
+    // 文単位パイプライン向け調整：同時実行数 1（Semaphore）と 16 セグメント/500 文字上限を維持しつつ連続文を通す
     let rate_cfg = RatePacerConfig {
-        min_interval: Duration::from_millis(500),
+        min_interval: Duration::from_millis(150),
         window: Duration::from_secs(60),
-        max_per_window: 20,
+        max_per_window: 40,
     };
+    let req_timeout_secs = timeout_secs
+        .unwrap_or_else(|| {
+            stage_core::emotion::estimate_segment_render_timeout_secs(text.chars().count())
+        })
+        .clamp(2, 20);
+
     match adapter
-        .render_speech(
+        .render_speech_with_timeout(
             &text,
             emotion.as_deref().unwrap_or("neutral"),
             MAX_RENDER_DURATION_SECS,
+            Duration::from_secs(req_timeout_secs),
             &state.render_speech_limiter,
             &state.render_pacer,
             rate_cfg,
@@ -1235,14 +1244,14 @@ async fn render_mascot_speech(
     {
         Ok(speech) => Ok(speech),
         Err(err) => {
-            // 能力申告経由の任意マスコット接続で切断・ドリフト・認証失敗が起きた場合は即 chibi-tts へフォールバック（舞台は止めない）
+            // 単発の文タイムアウトやツールエラーでは参加者の実声設定を剥奪せず「その1文だけ」部分フォールバックさせる。
+            // 接続断・認証失敗・ツール構成ドリフト・リダイレクト拒否のみ永続フォールバックへ遷移する。
             if is_pull_enhancement
                 && (err.contains("connect")
                     || err.contains("HTTP 401")
                     || err.contains("HTTP 403")
                     || err.contains("ドリフト")
-                    || err.contains("リダイレクト")
-                    || err.contains("timeout"))
+                    || err.contains("リダイレクト"))
             {
                 release_stage_participation_lease(&state.stage_leases, &participant_id).await;
                 if let Ok(mut adp) = state.adapters.lock() {
