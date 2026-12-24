@@ -20,6 +20,7 @@ export interface SpeechPlayerCallbacks {
     segmentIndex: number,
     segmentCount: number,
   ) => void;
+  onSpeechEnd?: (speakerId: string, cancelled: boolean) => void;
   onRenderMascotSpeech?: (
     speakerId: string,
     text: string,
@@ -152,6 +153,7 @@ export class ChibiSpeechPlayer {
           null,
           "読み上げ対象セグメントが空のため省略しました",
         );
+        this.callbacks.onSpeechEnd?.(payload.speaker, false);
       }
       return;
     }
@@ -308,6 +310,7 @@ export class ChibiSpeechPlayer {
             partialReason,
           );
         }
+        this.callbacks.onSpeechEnd?.(payload.speaker, false);
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -316,6 +319,7 @@ export class ChibiSpeechPlayer {
         this.activeSpeakerId = null;
         this.stopLocalPlaybackOnly();
         await this.callbacks.onReportResult(payload.speech_id, "error", null, detail);
+        this.callbacks.onSpeechEnd?.(payload.speaker, false);
       }
     }
   }
@@ -326,6 +330,7 @@ export class ChibiSpeechPlayer {
     }
     this.dispatchSeq += 1;
     const cancellingId = this.activeSpeechId;
+    const cancellingSpeaker = this.activeSpeakerId;
     this.activeSpeechId = null;
     this.activeSpeakerId = null;
     if (cancellingId) {
@@ -338,6 +343,9 @@ export class ChibiSpeechPlayer {
       }
     }
     this.stopLocalPlaybackOnly();
+    if (cancellingSpeaker) {
+      this.callbacks.onSpeechEnd?.(cancellingSpeaker, true);
+    }
   }
 
   /**

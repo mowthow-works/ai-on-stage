@@ -417,6 +417,53 @@ const els = {
   footerThreadId: document.getElementById("footer-thread-id") as HTMLElement,
 };
 
+const EMOTION_IDLE_RESET_MS = 1200;
+const emotionResetTimers = new Map<string, number>();
+
+function clearEmotionResetTimer(speakerId: string): void {
+  const existing = emotionResetTimers.get(speakerId);
+  if (existing !== undefined) {
+    window.clearTimeout(existing);
+    emotionResetTimers.delete(speakerId);
+  }
+}
+
+function scheduleEmotionNeutralReset(speakerId: string, immediate: boolean): void {
+  clearEmotionResetTimer(speakerId);
+  if (immediate) {
+    if ((state.participantEmotions[speakerId] ?? "neutral") !== "neutral") {
+      state.participantEmotions[speakerId] = "neutral";
+      updateMouthSvgs();
+    }
+    return;
+  }
+  const timerId = window.setTimeout(() => {
+    emotionResetTimers.delete(speakerId);
+    if ((state.participantEmotions[speakerId] ?? "neutral") !== "neutral") {
+      state.participantEmotions[speakerId] = "neutral";
+      updateMouthSvgs();
+    }
+  }, EMOTION_IDLE_RESET_MS);
+  emotionResetTimers.set(speakerId, timerId);
+}
+
+function resetAllEmotionsToNeutral(): void {
+  for (const timerId of emotionResetTimers.values()) {
+    window.clearTimeout(timerId);
+  }
+  emotionResetTimers.clear();
+  let changed = false;
+  for (const pid of Object.keys(state.participantEmotions)) {
+    if (state.participantEmotions[pid] !== "neutral") {
+      state.participantEmotions[pid] = "neutral";
+      changed = true;
+    }
+  }
+  if (changed) {
+    updateMouthSvgs();
+  }
+}
+
 const speechPlayer = new ChibiSpeechPlayer({
   onEngineStatus(phase, detail) {
     els.ttsEnginePill.textContent = `🔊 ${detail}`;
@@ -432,8 +479,12 @@ const speechPlayer = new ChibiSpeechPlayer({
     updateMouthSvgs();
   },
   onSegmentEmotionChange(speakerId, emotion) {
+    clearEmotionResetTimer(speakerId);
     state.participantEmotions[speakerId] = emotion || "neutral";
     updateMouthSvgs();
+  },
+  onSpeechEnd(speakerId, cancelled) {
+    scheduleEmotionNeutralReset(speakerId, cancelled);
   },
   async onRenderMascotSpeech(speakerId, text, emotion) {
     return invoke<RenderedMascotSpeech>("render_mascot_speech", {
@@ -1222,6 +1273,7 @@ async function stopStageAction(): Promise<void> {
   if (state.replay.active) {
     exitReplayMode();
   }
+  resetAllEmotionsToNeutral();
   try {
     await invoke("stop_stage", {
       threadId: state.currentThread?.meta.thread_id ?? null,
@@ -1282,19 +1334,26 @@ function renderMascotAdapterList(): void {
   for (const a of state.mascotAdapters) {
     const row = document.createElement("div");
     row.className = "mascot-adapter-item";
+    const leaseReleased =
+      a.supports_stage_participation && state.mascotLeaseActive[a.participant_id] === false;
     const leaseBadge = a.supports_stage_participation
-      ? state.mascotLeaseActive[a.participant_id] === false
+      ? leaseReleased
         ? `<span class="cap-chip" title="マスコット側で単体表示へ復帰しました。🔄 で舞台参加を再開できます">🔓 単体復帰中</span>`
         : `<span class="cap-chip">🎭 舞台参加中</span>`
       : "";
     const capBadges = `${a.supports_stage_profile ? `<span class="cap-chip">🖼 立ち絵</span>` : ""}${a.supports_render_voice ? `<span class="cap-chip">🎙 専用声</span>` : ""}${leaseBadge}`;
+    const leaseActionBtn =
+      a.supports_stage_participation && !leaseReleased
+        ? `<button type="button" class="btn-mini" data-release-mascot="${escapeHtml(a.participant_id)}" title="舞台登録を残したまま単体マスコットへ戻します（MCP応答不能時の回復用）">🔓 単体へ戻す</button>`
+        : "";
     row.innerHTML = `
       <div>
         <strong>${escapeHtml(a.display_name)}</strong> (${escapeHtml(a.tool_prefix)})${capBadges}<br>
         <span>${escapeHtml(a.endpoint_url)} / ${escapeHtml(a.token_masked)}</span>
       </div>
       <div class="mascot-adapter-actions">
-        <button type="button" class="btn-mini" data-refresh-mascot="${escapeHtml(a.participant_id)}" title="公開プロフィールと立ち絵を再取得">🔄</button>
+        ${leaseActionBtn}
+        <button type="button" class="btn-mini" data-refresh-mascot="${escapeHtml(a.participant_id)}" title="公開プロフィールと立ち絵を再取得・舞台へ戻す">🔄</button>
         <button type="button" class="btn-mini" data-remove-mascot="${escapeHtml(a.participant_id)}">解除</button>
       </div>
     `;
@@ -1370,9 +1429,9 @@ function renderParticipantsSidebar(): void {
     );
     const badgeHtml =
       leaseReleased
-        ? `<span class="perm-badge observer" title="マスコット側でデスクトップ単体へ復帰しています">🔓 単体復帰中</span><button type="button" class="btn-mini" data-rejoin-mascot="${escapeHtml(p.participant_id)}" title="マスコットを再び舞台へ参加させます（単体非表示・二重発話抑止）">🔄 舞台へ戻す</button>`
+        ? `<span class="perm-badge observer" title="単体マスコットとして表示中です。回復後に「🔄 舞台へ戻す」を押してください">🔓 単体復帰中</span><button type="button" class="btn-mini" data-rejoin-mascot="${escapeHtml(p.participant_id)}" title="マスコットを再び舞台へ参加させます（単体非表示・二重発話抑止）">🔄 舞台へ戻す</button>`
         : leaseActive
-          ? `<span class="perm-badge approved">🤖 MCP</span><span class="perm-badge approved">🎭 舞台参加中</span>`
+          ? `<span class="perm-badge approved">🤖 MCP</span><span class="perm-badge approved">🎭 舞台参加中</span><button type="button" class="btn-mini" data-release-mascot="${escapeHtml(p.participant_id)}" title="舞台登録を残したまま単体マスコットへ戻します（MCP応答不能時の回復用）">🔓 単体へ戻す</button>`
           : p.client_kind === "mascot" && !p.session_id
             ? `<span class="perm-badge approved">🤖 MCP</span>`
             : isExternal
@@ -2333,6 +2392,7 @@ function exitReplayMode(): void {
   for (const k of Object.keys(state.lipSyncLevels)) {
     state.lipSyncLevels[k] = 0;
   }
+  resetAllEmotionsToNeutral();
   state.renderedStageKey = "";
   renderStage();
   renderThreadDetail();
@@ -2655,6 +2715,21 @@ function bindEvents(): void {
       }
       return;
     }
+    const releasePid = target.dataset.releaseMascot;
+    if (releasePid) {
+      showMascotError(null);
+      try {
+        const displayName = await invoke<string>("release_mascot_stage_lease", {
+          participantId: releasePid,
+        });
+        showNotice(
+          `「${displayName}」を単体マスコットへ戻しました。①単体側でチャット画面を開き応答回復（応答不能なら単体アプリを再起動）→ ②回復後に「🔄 舞台へ戻す」を押してください`,
+        );
+      } catch (err) {
+        showNotice(`単体復帰の要求に失敗しました: ${String(err)}`);
+      }
+      return;
+    }
     const rejoinPid = target.dataset.rejoinMascot;
     if (!rejoinPid) return;
     showMascotError(null);
@@ -2671,6 +2746,21 @@ function bindEvents(): void {
 
   els.mascotAdapterList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const releasePid = target.dataset.releaseMascot;
+    if (releasePid) {
+      showMascotError(null);
+      try {
+        const displayName = await invoke<string>("release_mascot_stage_lease", {
+          participantId: releasePid,
+        });
+        showNotice(
+          `「${displayName}」を単体マスコットへ戻しました。①単体側でチャット画面を開き応答回復（応答不能なら単体アプリを再起動）→ ②回復後に「🔄 舞台へ戻す」を押してください`,
+        );
+      } catch (err) {
+        showMascotError(String(err));
+      }
+      return;
+    }
     const refreshPid = target.dataset.refreshMascot;
     if (refreshPid) {
       showMascotError(null);
@@ -3411,9 +3501,12 @@ function bindEvents(): void {
 async function subscribeTauriEvents(): Promise<void> {
   await listen<PostRecord>("stage:post_added", (ev) => {
     const post = ev.payload;
-    if (post.emotion_tags && post.emotion_tags.length > 0) {
+    const willSpeak = Boolean(post.speech_enabled && state.speechConfig.enabled);
+    if (!willSpeak && post.emotion_tags && post.emotion_tags.length > 0) {
+      clearEmotionResetTimer(post.speaker);
       state.participantEmotions[post.speaker] = post.emotion_tags[0];
       updateMouthSvgs();
+      scheduleEmotionNeutralReset(post.speaker, false);
     }
     if (state.currentThread && state.currentThread.meta.thread_id === post.thread_id) {
       if (!state.currentThread.posts.some((p) => p.post_id === post.post_id)) {
@@ -3489,16 +3582,16 @@ async function subscribeTauriEvents(): Promise<void> {
   await listen<{ participant_id: string; active: boolean; reason?: string | null }>(
     "stage:mascot_lease_changed",
     (ev) => {
-      const { participant_id, active } = ev.payload;
+      const { participant_id, active, reason } = ev.payload;
       state.mascotLeaseActive[participant_id] = active;
       renderMascotAdapterList();
       renderParticipantsSidebar();
       renderStage();
-      if (!active) {
+      if (!active && reason !== "user_released_from_stage") {
         const adapter = state.mascotAdapters.find((a) => a.participant_id === participant_id);
         const name = adapter?.display_name ?? participant_id;
         showNotice(
-          `マスコット「${name}」はマスコット側（トレイ手動復帰・別セッション・連携OFF等）で単体表示へ戻りました。舞台へ戻すには「🔄 舞台へ戻す」を押してください`,
+          `マスコット「${name}」は単体表示へ戻りました。回復・操作が終わったら「🔄 舞台へ戻す」を押してください`,
         );
       }
     },
@@ -3550,10 +3643,6 @@ async function subscribeTauriEvents(): Promise<void> {
   });
 
   await listen<SpeechDispatchPayload>("stage:speech_dispatch", (ev) => {
-    if (ev.payload.emotion) {
-      state.participantEmotions[ev.payload.speaker] = ev.payload.emotion;
-      updateMouthSvgs();
-    }
     if (!state.replay.active) {
       const p = state.participants.find(
         (item) => item.participant_id === ev.payload.speaker,

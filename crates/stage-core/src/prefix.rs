@@ -75,7 +75,8 @@ pub fn build_relay_prompt(
 あなた（{}）は舞台の参加者としてお題について会話します。以下のルールを厳守してください。\n\
 - 他の参加者へ続けて返してほしい時だけ、返信の1行目に相手の合図（{}）を完全一致で1行だけ書いてください。\n\
 - 1行目は完全一致のみ有効です（前後の空白・句読点・装飾・引用符は付けないでください）。\n\
-- 2行目以降に本文を書いてください（感情タグを使う場合も2行目以降に書いてください）。\n\
+- 2行目以降に本文を書いてください。舞台上の掛け合いなので、1発言は2〜4文程度でテンポよく話し、「[選択肢]」や箇条書きメニュー等の定型フッターは付けないでください。\n\
+- 表情と声色を切り替える感情タグ（[happy] / [gentle] / [serious] / [surprised] / [sad] / [neutral]）を、2行目以降の文頭や気持ちが変わる文の頭に自然に混ぜて使えます（例: [happy] なるほど！ [serious] ただ、ここは注意が必要だね。）。\n\
 - 会話を終えたい時は、1行目に合図を付けずに締めくくってください（合図が無ければ安全終了します）。\n\
 \n\
 【お題】\n{}",
@@ -263,5 +264,40 @@ mod tests {
             RelayParseOutcome::Stop { decision, .. } => assert_eq!(decision, "stop_no_prefix"),
             other => panic!("expected no prefix stop, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn first_relay_prompt_guides_emotion_tags_and_concise_dialogue() {
+        let targets = vec![("p_lucky".to_string(), "ラッキー".to_string())];
+        let p1 = build_relay_prompt(
+            "メガネ秘書",
+            "p_lucky",
+            "ラッキー",
+            &targets,
+            "テストお題",
+            None,
+            true,
+            1,
+            3,
+        );
+        for tag in ["[happy]", "[gentle]", "[serious]", "[surprised]", "[sad]", "[neutral]"] {
+            assert!(p1.contains(tag), "missing tag {} in prompt", tag);
+        }
+        assert!(p1.contains("[選択肢]"));
+        assert!(p1.contains("2〜4文"));
+
+        let p2 = build_relay_prompt(
+            "メガネ秘書",
+            "p_lucky",
+            "ラッキー",
+            &targets,
+            "テストお題",
+            Some("次よろしく！"),
+            false,
+            2,
+            3,
+        );
+        assert!(!p2.contains("[選択肢]"));
+        assert!(p2.contains("次よろしく！"));
     }
 }
