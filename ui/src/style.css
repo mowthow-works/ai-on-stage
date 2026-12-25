@@ -1590,6 +1590,14 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
     0 10px 26px rgba(2, 6, 23, 0.55);
 }
 
+.stage-avatar-mask {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .stage-avatar svg {
   width: 120px;
   height: 120px;
@@ -1619,6 +1627,12 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   transform: translate(-50%, calc(-100% - 6px)) scale(calc(var(--cast-scale, 1) * 1.06));
 }
 
+/* 住人モードでは円形カード用の矩形放射背景(::before)を無効化し、四角いハローを防ぐ */
+.stage-card.mode-bust.speaking::before {
+  content: none;
+  display: none;
+}
+
 .stage-card.mode-bust .stage-avatar {
   width: 224px;
   height: 236px;
@@ -1628,10 +1642,23 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   box-shadow: none;
   overflow: visible;
   align-items: flex-end;
+  filter: drop-shadow(0 6px 12px rgba(2, 6, 23, 0.42));
+  transition: filter 0.22s ease, transform 0.22s ease;
 }
 
+/* filter: drop-shadow を mask-image の外側コンテナへ掛けることで矩形クリッピングを解消 */
 .stage-card.mode-bust.speaking .stage-avatar {
   box-shadow: none;
+  filter:
+    drop-shadow(0 0 6px color-mix(in srgb, var(--card-accent, #fb923c) 72%, transparent))
+    drop-shadow(0 0 16px color-mix(in srgb, var(--card-accent, #fb923c) 40%, transparent))
+    drop-shadow(0 6px 12px rgba(2, 6, 23, 0.45));
+}
+
+.stage-card.mode-bust .stage-avatar-mask {
+  align-items: flex-end;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
 }
 
 .stage-card.mode-bust .avatar-sprite-img {
@@ -1639,17 +1666,6 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   height: 100%;
   object-fit: contain;
   object-position: center bottom;
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
-  filter: drop-shadow(0 8px 14px rgba(2, 6, 23, 0.52));
-  transition: filter 0.22s ease, transform 0.22s ease;
-}
-
-.stage-card.mode-bust.speaking .avatar-sprite-img {
-  filter:
-    drop-shadow(0 0 11px color-mix(in srgb, var(--card-accent, #fb923c) 88%, transparent))
-    drop-shadow(0 0 24px color-mix(in srgb, var(--card-accent, #fb923c) 46%, transparent))
-    drop-shadow(0 8px 14px rgba(2, 6, 23, 0.55));
 }
 
 .stage-card.mode-bust .stage-ground-shadow {

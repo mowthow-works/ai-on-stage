@@ -1873,7 +1873,9 @@ function renderStage(): void {
         <div class="char-bubble-text"></div>
       </div>
       <div class="stage-avatar">
-        ${avatarInnerHtml}
+        <div class="stage-avatar-mask">
+          ${avatarInnerHtml}
+        </div>
       </div>
       <div class="stage-ground-shadow" aria-hidden="true"></div>
       <div class="stage-card-info">
