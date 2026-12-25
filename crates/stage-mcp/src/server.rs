@@ -1349,13 +1349,27 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
         return;
     }
 
-    if method != "POST" || path != "/mcp" {
+    if path != "/mcp" {
         write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "Not Found" })).await;
         return;
     }
 
+    // 認証・Host・Origin 検証を必ずメソッド判定より先に実施する（未認証での 405 による存在推定を防止）
     if let Err((code, msg)) = validate_http_security(&headers, ctx.port, &ctx.auth_token, true) {
         write_json_response(&mut stream, code, msg, &json!({ "error": msg })).await;
+        return;
+    }
+
+    if method != "POST" {
+        // MCP Streamable HTTP 2025-03-26: 単独 GET SSE ストリーム / DELETE セッション未提供時は 405 + Allow: POST を返す
+        let payload = br#"{"error":"Method Not Allowed"}"#;
+        let head = format!(
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(payload).await;
+        let _ = stream.flush().await;
         return;
     }
 
@@ -1377,12 +1391,16 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
         }
     };
 
+    let has_id = rpc.get("id").is_some();
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
     let rpc_method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    if rpc_method == "notifications/initialized" {
-        write_json_response(&mut stream, 202, "Accepted", &json!({ "ok": true })).await;
+    // JSON-RPC 通知（notifications/* または id なし）は状態変更・記録を行わず 202 Accepted（空ボディ）を返す
+    if rpc_method.starts_with("notifications/") || !has_id {
+        let head = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.flush().await;
         return;
     }
 
@@ -1412,6 +1430,32 @@ async fn dispatch_jsonrpc(id: Value, method: &str, params: Value, ctx: &ServerCo
                     "stage_protocol_version": STAGE_PROTOCOL_VERSION,
                     "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION
                 }
+            }
+        }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": []
+            }
+        }),
+        "resources/templates/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resourceTemplates": []
+            }
+        }),
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "prompts": []
             }
         }),
         "tools/list" => json!({
@@ -3490,6 +3534,236 @@ mod tests {
         .await;
         assert_eq!(retract_self["result"]["isError"], false);
         assert_eq!(retract_self["result"]["structuredContent"]["retracted"], true);
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_streamable_http_empty_lists_ping_405_and_202_compat() {
+        let dir = temp_dir("issue13_codex_compat");
+        let store = ConversationStore::new(dir.join("threads"));
+        let meta = store
+            .create_thread("Codex互換テスト", "stage_relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+        let registry = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let events: Arc<Mutex<Vec<McpServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&registry),
+            McpServerConfig {
+                preferred_port: 0,
+                info_file_path: None,
+                background_cache_dir: Some(dir.join("backgrounds")),
+                avatar_cache_dir: Some(dir.join("avatars")),
+                scene_layouts_path: Some(dir.join("scene_layouts.json")),
+                adapters: None,
+                turn_hub: None,
+                presence_ttl_secs: 30,
+                pacer_config: RatePacerConfig::disabled_for_test(),
+                ..McpServerConfig::default()
+            },
+            Arc::new(move |ev| {
+                ev_clone.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let tok = handle.auth_token().to_string();
+        let host = format!("127.0.0.1:{}", port);
+
+        // 1. 未認証の GET /mcp は 405 ではなく 401（存在推定を防止）
+        let (code_get_unauth, _) = raw_http_call(port, "GET", "/mcp", &host, None, None, None).await;
+        assert_eq!(code_get_unauth, 401);
+
+        // 2. 認証済み GET /mcp と DELETE /mcp は 405 Method Not Allowed（Allow: POST 確認）
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "GET /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+                host, tok
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            let resp_text = String::from_utf8_lossy(&resp);
+            assert!(resp_text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+            assert!(resp_text.contains("\r\nAllow: POST\r\n"));
+        }
+        let (code_del, _) = raw_http_call(port, "DELETE", "/mcp", &host, None, Some(&tok), None).await;
+        assert_eq!(code_del, 405);
+
+        // 3. notifications/initialized および未知通知は状態変更せず 202 Accepted（空ボディ）
+        for notif_method in ["notifications/initialized", "notifications/cancelled"] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "method": notif_method
+            }))
+            .unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                host,
+                tok,
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            let resp_text = String::from_utf8_lossy(&resp);
+            assert!(resp_text.starts_with("HTTP/1.1 202 Accepted\r\n"));
+            assert!(resp_text.ends_with("\r\n\r\n"), "202 body must be empty");
+        }
+        assert!(events.lock().unwrap().is_empty());
+
+        // 4. resources/list, prompts/list, resources/templates/list, ping がそれぞれ空オブジェクト/空配列で 200 OK
+        let (c_res, res_json) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":10,"method":"resources/list","params":{}})),
+        )
+        .await;
+        assert_eq!(c_res, 200);
+        assert_eq!(res_json["result"]["resources"], json!([]));
+
+        let (c_tpl, tpl_json) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":11,"method":"resources/templates/list","params":{}})),
+        )
+        .await;
+        assert_eq!(c_tpl, 200);
+        assert_eq!(tpl_json["result"]["resourceTemplates"], json!([]));
+
+        let (c_prm, prm_json) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":12,"method":"prompts/list","params":{}})),
+        )
+        .await;
+        assert_eq!(c_prm, 200);
+        assert_eq!(prm_json["result"]["prompts"], json!([]));
+
+        let (c_ping, ping_json) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":13,"method":"ping"})),
+        )
+        .await;
+        assert_eq!(c_ping, 200);
+        assert_eq!(ping_json["result"], json!({}));
+
+        // 5. tools/list は既存 10 ツール（board_join 含む）を維持し、未知メソッドは -32601 のまま
+        let (c_tools, tools_json) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":14,"method":"tools/list"})),
+        )
+        .await;
+        assert_eq!(c_tools, 200);
+        let tools = tools_json["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+        assert!(tools.iter().any(|t| t["name"] == "board_join"));
+
+        let (c_unk, unk_json) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({"jsonrpc":"2.0","id":15,"method":"unknown/method"})),
+        )
+        .await;
+        assert_eq!(c_unk, 200);
+        assert_eq!(unk_json["error"]["code"], -32601);
+
+        // 6. Codex 名義の board_join は初回 observer（can_post=false）で承認ゲート維持
+        let (_, join_json) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "Codex",
+                        "client_kind": "agent"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(join_json["result"]["isError"], false);
+        let sid = join_json["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            join_json["result"]["structuredContent"]["permissions"]["can_post"],
+            false
+        );
+
+        let (_, unapproved_post) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": meta.thread_id,
+                        "body": "未承認投稿"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(unapproved_post["result"]["isError"], true);
+        assert_eq!(
+            unapproved_post["result"]["structuredContent"]["code"],
+            ERR_POST_APPROVAL_REQUIRED
+        );
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);
