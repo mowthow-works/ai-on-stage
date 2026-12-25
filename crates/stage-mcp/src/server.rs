@@ -19,8 +19,8 @@ use stage_core::scene_layouts::{
     CastPlacement, LogPanelLayout, SavedSceneLayout, SceneLayoutStore,
 };
 use stage_core::store::{
-    ConversationStore, NewPostInput, NewSceneChangeInput, PostRecord, PostRetractedRecord,
-    SceneChangedRecord,
+    ConversationStore, DiaryQuery, NewPostInput, NewSceneChangeInput, PostRecord,
+    PostRetractedRecord, SceneChangedRecord,
 };
 use stage_participants::adapter::{
     validate_local_endpoint_url, validate_tool_prefix, AdapterStore, ParticipantAdapter,
@@ -700,10 +700,33 @@ fn percent_decode_basic(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
+fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(q) = query else {
+        return map;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let k = percent_decode_basic(&k_raw.replace('+', " "));
+        let v = percent_decode_basic(&v_raw.replace('+', " "));
+        if !k.is_empty() {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
 async fn handle_ui_api(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
+    query_str: Option<&str>,
     headers: &HashMap<String, String>,
     body: &[u8],
     ctx: &ServerContext,
@@ -758,6 +781,7 @@ async fn handle_ui_api(
                 "runtime_mode": "local_tauri",
                 "capabilities": {
                     "scene_http_api": true,
+                    "diary_http_api": true,
                     "user_background_upload": true,
                     "video_background_upload": true,
                     "scene_layout_persistence": true,
@@ -1140,6 +1164,135 @@ async fn handle_ui_api(
         }
     }
 
+    if method == "GET" && path == "/api/v1/diary/posts" {
+        let params = parse_query_params(query_str);
+        let include_retracted = params
+            .get("include_retracted")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(stage_core::store::DEFAULT_DIARY_LIMIT);
+        let offset = params
+            .get("offset")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let diary_q = DiaryQuery {
+            participant_id: params
+                .get("participant_id")
+                .or_else(|| params.get("speaker"))
+                .cloned(),
+            keyword: params.get("q").cloned(),
+            emotion: params.get("emotion").cloned(),
+            date_from: params.get("date_from").cloned(),
+            date_to: params.get("date_to").cloned(),
+            include_retracted,
+            limit,
+            offset,
+        };
+        let res = ctx.store.query_diary_posts(&diary_q);
+        write_json_response_with_cors(
+            stream,
+            200,
+            "OK",
+            &serde_json::to_value(&res).unwrap_or_else(|_| json!({})),
+            cors_origin.as_deref(),
+        )
+        .await;
+        return;
+    }
+
+    if method == "POST" {
+        if let Some(rest) = path.strip_prefix("/api/v1/threads/") {
+            if let Some((thread_id, post_rest)) = rest.split_once("/posts/") {
+                if let Some(raw_post_id) = post_rest.strip_suffix("/retract") {
+                    if !thread_id.is_empty()
+                        && !thread_id.contains('/')
+                        && !raw_post_id.is_empty()
+                        && !raw_post_id.contains('/')
+                    {
+                        let post_id = percent_decode_basic(raw_post_id);
+                        let parsed: Value = match serde_json::from_slice(body) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                write_json_response_with_cors(
+                                    stream,
+                                    400,
+                                    "Bad Request",
+                                    &json!({ "error": format!("JSON 解析エラー: {}", e) }),
+                                    cors_origin.as_deref(),
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        let actor = parsed
+                            .get("actor_participant_id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim())
+                            .unwrap_or("");
+                        if actor.is_empty() {
+                            write_json_response_with_cors(
+                                stream,
+                                400,
+                                "Bad Request",
+                                &json!({ "error": "actor_participant_id が必要です" }),
+                                cors_origin.as_deref(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let reason = parsed.get("reason").and_then(|v| v.as_str());
+                        match ctx.store.append_ui_post_retracted(
+                            thread_id,
+                            Some(&post_id),
+                            None,
+                            actor,
+                            reason,
+                        ) {
+                            Ok((rec, newly_written)) => {
+                                if newly_written {
+                                    (ctx.sink)(McpServerEvent::PostRetracted(rec.clone()));
+                                }
+                                write_json_response_with_cors(
+                                    stream,
+                                    200,
+                                    "OK",
+                                    &json!({
+                                        "record": rec,
+                                        "newly_retracted": newly_written,
+                                        "placeholder": stage_core::store::RETRACTED_POST_PLACEHOLDER,
+                                    }),
+                                    cors_origin.as_deref(),
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                let (code, status_txt) = if err.starts_with("FORBIDDEN:") {
+                                    (403, "Forbidden")
+                                } else if err.contains("not found") {
+                                    (404, "Not Found")
+                                } else {
+                                    (400, "Bad Request")
+                                };
+                                write_json_response_with_cors(
+                                    stream,
+                                    code,
+                                    status_txt,
+                                    &json!({ "error": err }),
+                                    cors_origin.as_deref(),
+                                )
+                                .await;
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     write_json_response_with_cors(
         stream,
         404,
@@ -1159,10 +1312,13 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
         }
     };
 
-    let path = target.split('?').next().unwrap_or("/");
+    let (path, query_str) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target.as_str(), None),
+    };
 
     if path.starts_with("/api/v1/") {
-        handle_ui_api(&mut stream, &method, path, &headers, &body, &ctx).await;
+        handle_ui_api(&mut stream, &method, path, query_str, &headers, &body, &ctx).await;
         return;
     }
 
@@ -2884,6 +3040,125 @@ mod tests {
         .await;
         assert_eq!(code_sl_del, 200);
         assert_eq!(sl_del_json["removed"], true);
+
+        // 9h. Issue #8 観察日記 HTTP API（トークン分離・横断検索・UI撤回の403権限境界）
+        let p_local = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[happy] 観察日記のローカル投稿テストだよ".to_string(),
+                raw_text: "[happy] 観察日記のローカル投稿テストだよ".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        // MCP 参加者トークンで観察日記 API を叩くと 401 拒否
+        let (code_diary_unauth, _) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/diary/posts?emotion=happy",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_diary_unauth, 401);
+
+        // UI 専用トークンで検索成功（感情フィルタ）
+        let (code_diary_ok, diary_json) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/diary/posts?participant_id=p_mio&emotion=happy",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_diary_ok, 200);
+        assert_eq!(diary_json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(diary_json["items"][0]["can_retract_from_ui"], true);
+
+        // 他人の投稿撤回（ヤマトがミオの投稿を撤回しようとする）は 403
+        let retract_local_path = format!(
+            "/api/v1/threads/{}/posts/{}/retract",
+            meta.thread_id, p_local.post_id
+        );
+        let (code_forbid_other, _) = raw_http_call(
+            port,
+            "POST",
+            &retract_local_path,
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            Some(&json!({ "actor_participant_id": "p_yamato" })),
+        )
+        .await;
+        assert_eq!(code_forbid_other, 403);
+
+        // 外部 MCP 参加者の投稿（step 6 の ok_post）は UI から撤回すると 403
+        let ext_post_id = ok_post["result"]["structuredContent"]["post_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let retract_ext_path = format!(
+            "/api/v1/threads/{}/posts/{}/retract",
+            meta.thread_id, ext_post_id
+        );
+        let (code_forbid_ext, _) = raw_http_call(
+            port,
+            "POST",
+            &retract_ext_path,
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            Some(&json!({ "actor_participant_id": participant_id })),
+        )
+        .await;
+        assert_eq!(code_forbid_ext, 403);
+
+        // 本人のローカル投稿撤回は 200 OK
+        let (code_retract_ok, retract_ok_json) = raw_http_call(
+            port,
+            "POST",
+            &retract_local_path,
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            Some(&json!({ "actor_participant_id": "p_mio", "reason": "UIテスト撤回" })),
+        )
+        .await;
+        assert_eq!(code_retract_ok, 200);
+        assert_eq!(retract_ok_json["newly_retracted"], true);
+
+        // include_retracted=true でプレースホルダと理由のみ返り、元本文は漏れない
+        let (code_diary_ret, diary_ret_json) = raw_http_call(
+            port,
+            "GET",
+            "/api/v1/diary/posts?participant_id=p_mio&include_retracted=true",
+            &host,
+            Some("http://127.0.0.1:1420"),
+            Some(&ui_tok),
+            None,
+        )
+        .await;
+        assert_eq!(code_diary_ret, 200);
+        let ret_item = &diary_ret_json["items"][0];
+        assert_eq!(ret_item["retracted"], true);
+        assert_eq!(ret_item["retracted_reason"], "UIテスト撤回");
+        assert!(!ret_item["body"].as_str().unwrap().contains("ローカル投稿テスト"));
 
         // 10. シャットダウンで mcp_server.json が削除される
         handle.shutdown();

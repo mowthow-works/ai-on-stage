@@ -262,6 +262,7 @@ export interface StageCapabilitiesResponse {
   runtime_mode: string;
   capabilities: {
     scene_http_api: boolean;
+    diary_http_api?: boolean;
     user_background_upload: boolean;
     video_background_upload?: boolean;
     scene_layout_persistence?: boolean;
@@ -281,6 +282,60 @@ export interface StageCapabilitiesResponse {
 export interface UiBridgeInfo {
   api_base_url: string;
   ui_auth_token: string;
+}
+
+export interface DiaryPostItem {
+  thread_id: string;
+  thread_title: string;
+  post_id: string;
+  res_no: number;
+  seq: number;
+  speaker: string;
+  speaker_name: string;
+  body: string;
+  emotion_tags: string[];
+  source_kind: string;
+  is_demo: boolean;
+  retracted: boolean;
+  retracted_at?: string | null;
+  retracted_reason?: string | null;
+  created_at: string;
+  can_retract_from_ui: boolean;
+}
+
+export interface DiaryParticipantSummary {
+  participant_id: string;
+  display_name: string;
+  active_post_count: number;
+  retracted_post_count: number;
+  can_retract_from_ui: boolean;
+}
+
+export interface DiaryQueryParams {
+  participant_id?: string;
+  q?: string;
+  emotion?: string;
+  date_from?: string;
+  date_to?: string;
+  include_retracted?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface DiarySearchResponse {
+  items: DiaryPostItem[];
+  participants: DiaryParticipantSummary[];
+  total_matched: number;
+  total_active: number;
+  total_retracted: number;
+  scanned_threads: number;
+  has_more: boolean;
+}
+
+export interface DiaryRetractResponse {
+  record: PostRetractedRecord;
+  newly_retracted: boolean;
+  placeholder: string;
 }
 
 export interface SpeechConfig {

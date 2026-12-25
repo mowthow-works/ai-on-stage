@@ -33,6 +33,19 @@ pub struct ThreadMeta {
 }
 
 pub const RETRACTED_POST_PLACEHOLDER: &str = "（この投稿は本人により取り消されました）";
+pub const MAX_DIARY_SCAN_THREADS: usize = 200;
+pub const DEFAULT_DIARY_LIMIT: usize = 50;
+pub const MAX_DIARY_LIMIT: usize = 200;
+
+/// UI（観察日記）からローカル主体として撤回を許可する `source_kind` 判定。
+/// 外部 AI / マスコット本人の投稿（`mascot_mcp` / `mcp_board` / `mcp_pull` 等）は
+/// 本人 MCP（`board_retract_post`）からのみ撤回可能とし、UI からは fail-closed で拒否する。
+pub fn is_ui_retractable_source_kind(source_kind: &str) -> bool {
+    matches!(
+        source_kind.trim().to_ascii_lowercase().as_str(),
+        "" | "direct" | "local_demo"
+    )
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PostRecord {
@@ -260,6 +273,58 @@ pub struct SearchHit {
     pub speaker_name: String,
     pub snippet: String,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DiaryQuery {
+    pub participant_id: Option<String>,
+    pub keyword: Option<String>,
+    pub emotion: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub include_retracted: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DiaryPostItem {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub post_id: String,
+    pub res_no: u32,
+    pub seq: u64,
+    pub speaker: String,
+    pub speaker_name: String,
+    pub body: String,
+    pub emotion_tags: Vec<String>,
+    pub source_kind: String,
+    pub is_demo: bool,
+    pub retracted: bool,
+    pub retracted_at: Option<String>,
+    pub retracted_reason: Option<String>,
+    pub created_at: String,
+    pub can_retract_from_ui: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DiaryParticipantSummary {
+    pub participant_id: String,
+    pub display_name: String,
+    pub active_post_count: usize,
+    pub retracted_post_count: usize,
+    pub can_retract_from_ui: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DiarySearchResponse {
+    pub items: Vec<DiaryPostItem>,
+    pub participants: Vec<DiaryParticipantSummary>,
+    pub total_matched: usize,
+    pub total_active: usize,
+    pub total_retracted: usize,
+    pub scanned_threads: usize,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -825,6 +890,32 @@ impl ConversationStore {
         retracted_by: &str,
         reason: Option<&str>,
     ) -> Result<(PostRetractedRecord, bool), String> {
+        self.append_post_retracted_inner(thread_id, post_id, res_no, retracted_by, reason, false)
+    }
+
+    /// UI（観察日記）からの論理撤回。
+    /// 本人一致（`speaker == actor`）に加え、ローカル主体の投稿（`direct` / `local_demo`）のみ許可し、
+    /// 外部 AI / マスコット本人の投稿は fail-closed（`FORBIDDEN`）で拒否する。
+    pub fn append_ui_post_retracted(
+        &self,
+        thread_id: &str,
+        post_id: Option<&str>,
+        res_no: Option<u32>,
+        retracted_by: &str,
+        reason: Option<&str>,
+    ) -> Result<(PostRetractedRecord, bool), String> {
+        self.append_post_retracted_inner(thread_id, post_id, res_no, retracted_by, reason, true)
+    }
+
+    fn append_post_retracted_inner(
+        &self,
+        thread_id: &str,
+        post_id: Option<&str>,
+        res_no: Option<u32>,
+        retracted_by: &str,
+        reason: Option<&str>,
+        require_ui_local_source: bool,
+    ) -> Result<(PostRetractedRecord, bool), String> {
         let actor = retracted_by.trim();
         if actor.is_empty() {
             return Err("retracted_by is required".to_string());
@@ -856,7 +947,7 @@ impl ConversationStore {
         let reader = BufReader::new(file);
 
         let mut max_seq: u64 = 0;
-        let mut found_post: Option<(String, u32, String)> = None;
+        let mut found_post: Option<(String, u32, String, String)> = None;
         let mut existing_retraction: Option<PostRetractedRecord> = None;
 
         for line_res in reader.lines() {
@@ -865,7 +956,7 @@ impl ConversationStore {
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            let Ok(val) = serde_json::from_value::<Value>(serde_json::from_str(trimmed).unwrap_or(Value::Null)) else {
                 continue;
             };
             if let Some(s) = val.get("seq").and_then(|v| v.as_u64()) {
@@ -885,10 +976,15 @@ impl ConversationStore {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let sk = val
+                    .get("source_kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let matches_pid = target_pid_opt.map(|tp| tp == pid).unwrap_or(false);
                 let matches_res = res_no.map(|tr| tr == rn).unwrap_or(false);
                 if matches_pid || matches_res {
-                    found_post = Some((pid, rn, sp));
+                    found_post = Some((pid, rn, sp, sk));
                 }
             } else if ev_type == "post_retracted" {
                 if let Ok(rec) = serde_json::from_value::<PostRetractedRecord>(val) {
@@ -901,11 +997,17 @@ impl ConversationStore {
             }
         }
 
-        let Some((resolved_pid, resolved_res_no, speaker)) = found_post else {
+        let Some((resolved_pid, resolved_res_no, speaker, source_kind)) = found_post else {
             return Err("post not found".to_string());
         };
         if speaker != actor {
             return Err("FORBIDDEN: 自分の投稿のみ取り消せます".to_string());
+        }
+        if require_ui_local_source && !is_ui_retractable_source_kind(&source_kind) {
+            return Err(
+                "FORBIDDEN: 外部AI・マスコット本人の投稿は本人MCP(board_retract_post)からのみ取り消せます"
+                    .to_string(),
+            );
         }
         if let Some(existing) = existing_retraction {
             return Ok((existing, false));
@@ -1455,6 +1557,214 @@ impl ConversationStore {
         }
         hits
     }
+
+    /// 観察日記 UI 向け：スレッド横断で投稿一覧・絞り込み検索を行う（Issue #8）。
+    /// - 撤回済み投稿は `load_thread` 時点で既に本文秘匿（`RETRACTED_POST_PLACEHOLDER`）・`raw_text` 空・
+    ///   `emotion_tags` 空となっており、`include_retracted=true` でも元本文は絶対に漏れない。
+    pub fn query_diary_posts(&self, query: &DiaryQuery) -> DiarySearchResponse {
+        let threads: Vec<ThreadSummary> = self
+            .list_threads(None)
+            .into_iter()
+            .take(MAX_DIARY_SCAN_THREADS)
+            .collect();
+        let scanned_threads = threads.len();
+
+        let filter_participant = query
+            .participant_id
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let filter_keyword = query
+            .keyword
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let filter_emotion = query
+            .emotion
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let filter_from = query
+            .date_from
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-');
+        let filter_to = query
+            .date_to
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-');
+
+        let mut participant_map: HashMap<String, DiaryParticipantSummary> = HashMap::new();
+        let mut matched: Vec<DiaryPostItem> = Vec::new();
+        let mut total_active: usize = 0;
+        let mut total_retracted: usize = 0;
+
+        for summary in &threads {
+            let Ok(detail) = self.load_thread(&summary.thread_id) else {
+                continue;
+            };
+            let thread_title = detail.meta.title.clone();
+            for p in detail.posts {
+                let ui_retractable = is_ui_retractable_source_kind(&p.source_kind);
+                let p_entry = participant_map
+                    .entry(p.speaker.clone())
+                    .or_insert_with(|| DiaryParticipantSummary {
+                        participant_id: p.speaker.clone(),
+                        display_name: if p.speaker_name.trim().is_empty() {
+                            p.speaker.clone()
+                        } else {
+                            p.speaker_name.clone()
+                        },
+                        active_post_count: 0,
+                        retracted_post_count: 0,
+                        can_retract_from_ui: ui_retractable,
+                    });
+                if !p.speaker_name.trim().is_empty() {
+                    p_entry.display_name = p.speaker_name.clone();
+                }
+                if ui_retractable {
+                    p_entry.can_retract_from_ui = true;
+                }
+                if p.retracted {
+                    p_entry.retracted_post_count += 1;
+                } else {
+                    p_entry.active_post_count += 1;
+                }
+
+                // 参加者絞り込み
+                if let Some(pid) = filter_participant {
+                    if p.speaker != pid {
+                        continue;
+                    }
+                }
+                // 期間絞り込み（RFC3339 先頭 YYYY-MM-DD の辞書順比較）
+                let post_date = p.created_at.get(0..10).unwrap_or("");
+                if let Some(df) = filter_from {
+                    if post_date.len() < 10 || post_date < df {
+                        continue;
+                    }
+                }
+                if let Some(dt) = filter_to {
+                    if post_date.len() < 10 || post_date > dt {
+                        continue;
+                    }
+                }
+                // 感情タグ絞り込み（撤回済み投稿は emotion_tags が空のため感情検索に一致しない）
+                if let Some(ref emo) = filter_emotion {
+                    if emo == "neutral" {
+                        // タグ無し（既定 neutral）または明示 neutral タグを持つ未撤回投稿
+                        if p.retracted
+                            || (!p.emotion_tags.is_empty()
+                                && !p
+                                    .emotion_tags
+                                    .iter()
+                                    .any(|t| t.eq_ignore_ascii_case("neutral")))
+                        {
+                            continue;
+                        }
+                    } else if !p
+                        .emotion_tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(emo))
+                    {
+                        continue;
+                    }
+                }
+                // キーワード絞り込み（撤回済み投稿はプレースホルダ・タイトル・発言者・post_id のみ照合し元本文は照合不能）
+                if let Some(ref kw) = filter_keyword {
+                    let in_body = p.body.to_ascii_lowercase().contains(kw);
+                    let in_title = thread_title.to_ascii_lowercase().contains(kw);
+                    let in_speaker = p.speaker_name.to_ascii_lowercase().contains(kw);
+                    let in_pid = p.post_id.to_ascii_lowercase().contains(kw);
+                    let in_reason = p
+                        .retracted_reason
+                        .as_deref()
+                        .map(|r| r.to_ascii_lowercase().contains(kw))
+                        .unwrap_or(false);
+                    if !(in_body || in_title || in_speaker || in_pid || in_reason) {
+                        continue;
+                    }
+                }
+
+                if p.retracted {
+                    total_retracted += 1;
+                    if !query.include_retracted {
+                        continue;
+                    }
+                } else {
+                    total_active += 1;
+                }
+
+                matched.push(DiaryPostItem {
+                    thread_id: p.thread_id,
+                    thread_title: thread_title.clone(),
+                    post_id: p.post_id,
+                    res_no: p.res_no,
+                    seq: p.seq,
+                    speaker: p.speaker,
+                    speaker_name: p.speaker_name,
+                    body: if p.retracted {
+                        RETRACTED_POST_PLACEHOLDER.to_string()
+                    } else {
+                        p.body
+                    },
+                    emotion_tags: if p.retracted {
+                        Vec::new()
+                    } else {
+                        p.emotion_tags
+                    },
+                    source_kind: p.source_kind,
+                    is_demo: p.is_demo,
+                    retracted: p.retracted,
+                    retracted_at: p.retracted_at,
+                    retracted_reason: p.retracted_reason,
+                    created_at: p.created_at,
+                    can_retract_from_ui: ui_retractable && !p.retracted,
+                });
+            }
+        }
+
+        // 新しい投稿が先頭になるよう決定論的にソート
+        matched.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.thread_id.cmp(&a.thread_id))
+                .then_with(|| b.res_no.cmp(&a.res_no))
+        });
+
+        let total_matched = matched.len();
+        let limit = if query.limit == 0 {
+            DEFAULT_DIARY_LIMIT
+        } else {
+            query.limit.clamp(1, MAX_DIARY_LIMIT)
+        };
+        let offset = query.offset.min(total_matched);
+        let end = (offset + limit).min(total_matched);
+        let has_more = end < total_matched;
+        let items = matched[offset..end].to_vec();
+
+        let mut participants: Vec<DiaryParticipantSummary> = participant_map.into_values().collect();
+        participants.sort_by(|a, b| {
+            b.can_retract_from_ui
+                .cmp(&a.can_retract_from_ui)
+                .then_with(|| {
+                    (b.active_post_count + b.retracted_post_count)
+                        .cmp(&(a.active_post_count + a.retracted_post_count))
+                })
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+
+        DiarySearchResponse {
+            items,
+            participants,
+            total_matched,
+            total_active,
+            total_retracted,
+            scanned_threads,
+            has_more,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1957,6 +2267,162 @@ mod tests {
         let raw_jsonl = fs::read_to_string(store.thread_file_path(&meta.thread_id).unwrap()).unwrap();
         assert!(raw_jsonl.contains("\"type\":\"post\""));
         assert!(raw_jsonl.contains("\"type\":\"post_retracted\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diary_queries_across_threads_and_enforces_ui_retract_ownership_boundary() {
+        let dir = temp_dir("diary");
+        let store = ConversationStore::new(dir.clone());
+
+        let m1 = store
+            .create_thread("朝の雑談", "stage_relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        let m2 = store
+            .create_thread("夜の振り返り", "stage_relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+
+        let p_mio_1 = store
+            .append_post(NewPostInput {
+                thread_id: m1.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[happy] コーヒーがおいしい朝だね！".to_string(),
+                raw_text: "[happy] コーヒーがおいしい朝だね！".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        let p_lucky = store
+            .append_post(NewPostInput {
+                thread_id: m1.thread_id.clone(),
+                speaker: "m_lucky".to_string(),
+                speaker_name: "ラッキー".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[serious] 外部マスコット本人の発言だよ。".to_string(),
+                raw_text: "[serious] 外部マスコット本人の発言だよ。".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "mcp_board_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mascot_mcp".to_string(),
+            })
+            .unwrap();
+
+        let _p_mio_2 = store
+            .append_post(NewPostInput {
+                thread_id: m2.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[gentle] 紅茶でほっと一息つこう。".to_string(),
+                raw_text: "[gentle] 紅茶でほっと一息つこう。".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        // UI から他人のローカル投稿撤回は FORBIDDEN
+        let err_other = store
+            .append_ui_post_retracted(&m1.thread_id, Some(&p_mio_1.post_id), None, "p_yamato", None)
+            .unwrap_err();
+        assert!(err_other.contains("FORBIDDEN"));
+
+        // UI から外部マスコット本人の投稿撤回は actor 名が一致しても FORBIDDEN
+        let err_ext = store
+            .append_ui_post_retracted(&m1.thread_id, Some(&p_lucky.post_id), None, "m_lucky", None)
+            .unwrap_err();
+        assert!(err_ext.contains("FORBIDDEN"));
+
+        // 本人のローカル投稿のみ UI から撤回可能
+        let (ret, newly) = store
+            .append_ui_post_retracted(
+                &m1.thread_id,
+                Some(&p_mio_1.post_id),
+                None,
+                "p_mio",
+                Some("言い間違いのため"),
+            )
+            .unwrap();
+        assert!(newly);
+        assert_eq!(ret.retracted_by, "p_mio");
+
+        // 既定（include_retracted=false）では未撤回のみ、スレッド横断で 2 件（ラッキー + ミオ2件目）
+        let res_active = store.query_diary_posts(&DiaryQuery::default());
+        assert_eq!(res_active.scanned_threads, 2);
+        assert_eq!(res_active.total_active, 2);
+        assert_eq!(res_active.total_retracted, 1);
+        assert_eq!(res_active.items.len(), 2);
+        assert!(res_active.items.iter().all(|i| !i.retracted));
+
+        // 撤回済み表示 ON でも元本文「コーヒー」は絶対に返らず、プレースホルダ＋理由メタのみ
+        let res_all = store.query_diary_posts(&DiaryQuery {
+            participant_id: Some("p_mio".to_string()),
+            include_retracted: true,
+            ..Default::default()
+        });
+        assert_eq!(res_all.items.len(), 2);
+        let retracted_item = res_all.items.iter().find(|i| i.retracted).unwrap();
+        assert_eq!(retracted_item.body, RETRACTED_POST_PLACEHOLDER);
+        assert!(!retracted_item.body.contains("コーヒー"));
+        assert!(retracted_item.emotion_tags.is_empty());
+        assert_eq!(retracted_item.retracted_reason.as_deref(), Some("言い間違いのため"));
+        assert!(!retracted_item.can_retract_from_ui);
+
+        // 撤回済み元本文キーワード「コーヒー」では検索ヒットしないこと
+        let res_kw_secret = store.query_diary_posts(&DiaryQuery {
+            keyword: Some("コーヒー".to_string()),
+            include_retracted: true,
+            ..Default::default()
+        });
+        assert!(res_kw_secret.items.is_empty());
+
+        // 感情タグ絞り込み（gentle → ミオ2件目のみ、serious → ラッキーのみ）
+        let res_gentle = store.query_diary_posts(&DiaryQuery {
+            emotion: Some("gentle".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res_gentle.items.len(), 1);
+        assert!(res_gentle.items[0].body.contains("紅茶"));
+
+        // 期間絞り込み（今日の日付範囲ではヒット、未来日では 0 件）
+        let today = &p_mio_1.created_at[0..10];
+        let res_today = store.query_diary_posts(&DiaryQuery {
+            date_from: Some(today.to_string()),
+            date_to: Some(today.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(res_today.items.len(), 2);
+
+        let res_future = store.query_diary_posts(&DiaryQuery {
+            date_from: Some("2099-01-01".to_string()),
+            ..Default::default()
+        });
+        assert!(res_future.items.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

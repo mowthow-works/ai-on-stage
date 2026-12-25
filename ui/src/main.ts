@@ -4,6 +4,15 @@ import { ChibiSpeechPlayer } from "./audio/player";
 import { AvatarCutoutManager } from "./avatar/cutout";
 import { DEFAULT_SCENE_STATE, probeVideoPlayability, StageClient } from "./client/stageClient";
 import {
+  canRetractDiaryItem,
+  computeDiaryDateRange,
+  formatDiaryDateTime,
+  formatDiarySourceLabel,
+  formatDiarySummaryText,
+  type DiaryDatePreset,
+  type DiaryViewMode,
+} from "./diary/helpers";
+import {
   computeExternalJoinSummary,
   formatCapabilityApprovalSummary,
   formatOwnerLabelChip,
@@ -53,6 +62,9 @@ import type {
   CastDisplayMode,
   CastLayoutPreset,
   CastPlacement,
+  DiaryParticipantSummary,
+  DiaryPostItem,
+  DiarySearchResponse,
   DimOverride,
   ExportHtmlSummary,
   ImportedStageManifest,
@@ -178,6 +190,22 @@ interface UiState {
   activeSpeechDisplay: ActiveSpeechDisplay | null;
   scenePersistTimer: number | null;
   resizeTimer: number | null;
+  diary: {
+    open: boolean;
+    mode: DiaryViewMode;
+    actorId: string;
+    participantFilter: string;
+    keyword: string;
+    emotion: string;
+    datePreset: DiaryDatePreset;
+    dateFrom: string;
+    dateTo: string;
+    includeRetracted: boolean;
+    loading: boolean;
+    lastResponse: DiarySearchResponse | null;
+    pendingRetract: DiaryPostItem | null;
+    searchTimer: number | null;
+  };
 }
 
 const APPROVAL_DISMISS_COOLDOWN_MS = 60_000;
@@ -286,6 +314,22 @@ const state: UiState = {
   activeSpeechDisplay: null,
   scenePersistTimer: null,
   resizeTimer: null,
+  diary: {
+    open: false,
+    mode: "mine",
+    actorId: "p_mio",
+    participantFilter: "all",
+    keyword: "",
+    emotion: "all",
+    datePreset: "all",
+    dateFrom: "",
+    dateTo: "",
+    includeRetracted: false,
+    loading: false,
+    lastResponse: null,
+    pendingRetract: null,
+    searchTimer: null,
+  },
 };
 
 const els = {
@@ -333,6 +377,7 @@ const els = {
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
   btnReplayToggle: document.getElementById("btn-replay-toggle") as HTMLButtonElement,
   btnExportHtml: document.getElementById("btn-export-html") as HTMLButtonElement,
+  btnOpenDiary: document.getElementById("btn-open-diary") as HTMLButtonElement,
   btnToggleEdit: document.getElementById("btn-toggle-edit") as HTMLButtonElement,
   btnToggleLog: document.getElementById("btn-toggle-log") as HTMLButtonElement,
   btnToggleImmersive: document.getElementById("btn-toggle-immersive") as HTMLButtonElement,
@@ -420,6 +465,29 @@ const els = {
   btnSubmitPost: document.getElementById("btn-submit-post") as HTMLButtonElement,
   simulateTtsFail: document.getElementById("simulate-tts-fail") as HTMLInputElement,
   footerThreadId: document.getElementById("footer-thread-id") as HTMLElement,
+  diaryModal: document.getElementById("diary-modal") as HTMLElement,
+  btnCloseDiary: document.getElementById("btn-close-diary") as HTMLButtonElement,
+  diaryModeGroup: document.getElementById("diary-mode-group") as HTMLElement,
+  diaryActorWrap: document.getElementById("diary-actor-wrap") as HTMLElement,
+  diaryActorSelect: document.getElementById("diary-actor-select") as HTMLSelectElement,
+  diaryIncludeRetracted: document.getElementById("diary-include-retracted") as HTMLInputElement,
+  diarySearchInput: document.getElementById("diary-search-input") as HTMLInputElement,
+  diaryParticipantSelect: document.getElementById("diary-participant-select") as HTMLSelectElement,
+  diaryEmotionSelect: document.getElementById("diary-emotion-select") as HTMLSelectElement,
+  diaryDatePresetGroup: document.getElementById("diary-date-preset-group") as HTMLElement,
+  diaryDateFrom: document.getElementById("diary-date-from") as HTMLInputElement,
+  diaryDateTo: document.getElementById("diary-date-to") as HTMLInputElement,
+  btnDiaryRefresh: document.getElementById("btn-diary-refresh") as HTMLButtonElement,
+  diaryRetractConfirm: document.getElementById("diary-retract-confirm") as HTMLElement,
+  diaryRetractTargetMeta: document.getElementById("diary-retract-target-meta") as HTMLElement,
+  diaryRetractExcerpt: document.getElementById("diary-retract-excerpt") as HTMLElement,
+  diaryRetractReason: document.getElementById("diary-retract-reason") as HTMLInputElement,
+  btnDiaryRetractExecute: document.getElementById("btn-diary-retract-execute") as HTMLButtonElement,
+  btnDiaryRetractCancel: document.getElementById("btn-diary-retract-cancel") as HTMLButtonElement,
+  diaryRetractError: document.getElementById("diary-retract-error") as HTMLElement,
+  diarySummaryText: document.getElementById("diary-summary-text") as HTMLElement,
+  diaryNotice: document.getElementById("diary-notice") as HTMLElement,
+  diaryList: document.getElementById("diary-list") as HTMLElement,
 };
 
 const EMOTION_IDLE_RESET_MS = 1200;
@@ -2582,6 +2650,244 @@ async function exportCurrentThreadHtml(): Promise<void> {
   }
 }
 
+function showDiaryNotice(msg: string | null): void {
+  if (!msg) {
+    els.diaryNotice.textContent = "";
+    els.diaryNotice.classList.add("hidden");
+  } else {
+    els.diaryNotice.textContent = msg;
+    els.diaryNotice.classList.remove("hidden");
+  }
+}
+
+function setDiaryPendingRetract(item: DiaryPostItem | null): void {
+  state.diary.pendingRetract = item;
+  els.diaryRetractError.textContent = "";
+  els.diaryRetractError.classList.add("hidden");
+  if (!item) {
+    els.diaryRetractConfirm.classList.add("hidden");
+    els.diaryRetractReason.value = "";
+    return;
+  }
+  els.diaryRetractTargetMeta.textContent = `スレッド「${item.thread_title}」 / #${item.res_no} (${item.speaker_name})`;
+  els.diaryRetractExcerpt.textContent = item.body;
+  els.diaryRetractReason.value = "";
+  els.diaryRetractConfirm.classList.remove("hidden");
+  els.diaryRetractReason.focus();
+}
+
+function syncDiaryModeUi(): void {
+  const isMine = state.diary.mode === "mine";
+  const tabBtns = els.diaryModeGroup.querySelectorAll<HTMLButtonElement>("[data-diary-mode]");
+  for (const btn of tabBtns) {
+    const active = btn.dataset.diaryMode === state.diary.mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  els.diaryActorWrap.classList.toggle("hidden", !isMine);
+  els.diaryParticipantSelect.classList.toggle("hidden", isMine);
+
+  const presetBtns = els.diaryDatePresetGroup.querySelectorAll<HTMLButtonElement>("[data-diary-date]");
+  for (const btn of presetBtns) {
+    btn.classList.toggle("active", btn.dataset.diaryDate === state.diary.datePreset);
+  }
+  els.diaryDateFrom.value = state.diary.dateFrom;
+  els.diaryDateTo.value = state.diary.dateTo;
+  els.diaryIncludeRetracted.checked = state.diary.includeRetracted;
+}
+
+function populateDiaryParticipantSelectors(summaries: DiaryParticipantSummary[]): void {
+  const localMap = new Map<string, string>();
+  for (const p of state.participants) {
+    if (p.client_kind === "local_demo" || p.client_kind === "human") {
+      localMap.set(p.participant_id, p.display_name);
+    }
+  }
+  for (const s of summaries) {
+    if (s.can_retract_from_ui) {
+      localMap.set(s.participant_id, s.display_name);
+    }
+  }
+  const localIds = [...localMap.keys()];
+  if (localIds.length > 0 && !localMap.has(state.diary.actorId)) {
+    state.diary.actorId = localIds[0];
+  }
+  els.diaryActorSelect.innerHTML = "";
+  for (const [pid, name] of localMap.entries()) {
+    const summary = summaries.find((s) => s.participant_id === pid);
+    const cnt = summary ? ` (${summary.active_post_count}件)` : "";
+    const opt = document.createElement("option");
+    opt.value = pid;
+    opt.textContent = `${name}${cnt}`;
+    if (pid === state.diary.actorId) opt.selected = true;
+    els.diaryActorSelect.appendChild(opt);
+  }
+
+  const prevFilter = state.diary.participantFilter;
+  els.diaryParticipantSelect.innerHTML = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = "参加者: すべて";
+  els.diaryParticipantSelect.appendChild(allOpt);
+  for (const s of summaries) {
+    const opt = document.createElement("option");
+    opt.value = s.participant_id;
+    const total = s.active_post_count + s.retracted_post_count;
+    opt.textContent = `${s.display_name} (${total}件)`;
+    if (s.participant_id === prevFilter) opt.selected = true;
+    els.diaryParticipantSelect.appendChild(opt);
+  }
+  if (
+    prevFilter !== "all" &&
+    !summaries.some((s) => s.participant_id === prevFilter)
+  ) {
+    state.diary.participantFilter = "all";
+    els.diaryParticipantSelect.value = "all";
+  }
+}
+
+function renderDiaryList(res: DiarySearchResponse): void {
+  els.diarySummaryText.textContent = formatDiarySummaryText(
+    res,
+    state.diary.includeRetracted,
+  );
+  els.diaryList.innerHTML = "";
+  if (res.items.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "diary-empty";
+    empty.textContent =
+      state.diary.mode === "mine"
+        ? "条件に一致する自分の投稿がありません（期間・キーワード・操作主体を確認してください）"
+        : "条件に一致する投稿がありません";
+    els.diaryList.appendChild(empty);
+    return;
+  }
+
+  for (const item of res.items) {
+    const card = document.createElement("article");
+    card.className = `diary-item${item.retracted ? " is-retracted" : ""}`;
+    card.dataset.threadId = item.thread_id;
+    card.dataset.postId = item.post_id;
+    card.dataset.resNo = String(item.res_no);
+
+    const canRetract = canRetractDiaryItem(
+      item,
+      state.diary.mode,
+      state.diary.actorId,
+    );
+    const sourceLabel = formatDiarySourceLabel(item.source_kind, item.is_demo);
+    const tagsHtml = item.emotion_tags
+      .map((t) => `<span class="emotion-badge">[${escapeHtml(t)}]</span>`)
+      .join("");
+    const retractMetaHtml = item.retracted
+      ? `<div class="diary-item-retract-meta">撤回時刻: ${escapeHtml(
+          formatDiaryDateTime(item.retracted_at || ""),
+        )}${
+          item.retracted_reason
+            ? ` / 理由: ${escapeHtml(item.retracted_reason)}`
+            : ""
+        }</div>`
+      : "";
+    const retractBtnHtml = canRetract
+      ? `<button type="button" class="btn-mini" data-diary-retract-thread="${escapeHtml(item.thread_id)}" data-diary-retract-post="${escapeHtml(item.post_id)}" title="追記専用イベント(post_retracted)で自分の投稿を論理撤回します">🗑 撤回…</button>`
+      : !item.retracted && !item.can_retract_from_ui
+        ? `<span class="diary-owner-hint" title="外部AI・マスコット本人の投稿は本人のMCP(board_retract_post)からのみ撤回できます">🔒 本人MCP限定</span>`
+        : "";
+
+    card.innerHTML = `
+      <div class="diary-item-head">
+        <span class="diary-item-speaker">${escapeHtml(item.speaker_name)}</span>
+        <span class="diary-item-thread">${escapeHtml(item.thread_title)} #${item.res_no}</span>
+        <span class="diary-item-source">${escapeHtml(sourceLabel)}</span>
+        <span class="diary-item-time">${escapeHtml(formatDiaryDateTime(item.created_at))}</span>
+      </div>
+      <div class="diary-item-body">${escapeHtml(item.body)}</div>
+      ${retractMetaHtml}
+      <div class="diary-item-foot">
+        <div class="diary-item-tags">${tagsHtml}</div>
+        <div class="diary-item-actions">
+          ${retractBtnHtml}
+          <button type="button" class="btn-mini" data-diary-jump-thread="${escapeHtml(item.thread_id)}" data-diary-jump-res="${item.res_no}">スレッドを開く</button>
+        </div>
+      </div>
+    `;
+    els.diaryList.appendChild(card);
+  }
+}
+
+async function refreshDiaryPosts(): Promise<void> {
+  if (!state.stageClient) {
+    els.diarySummaryText.textContent = "HTTP UI ブリッジ未接続のため読み込めません";
+    return;
+  }
+  state.diary.loading = true;
+  els.diarySummaryText.textContent = "検索中…";
+  try {
+    const participantId =
+      state.diary.mode === "mine"
+        ? state.diary.actorId
+        : state.diary.participantFilter;
+    const res = await state.stageClient.queryDiaryPosts({
+      participant_id: participantId,
+      q: state.diary.keyword,
+      emotion: state.diary.emotion,
+      date_from: state.diary.dateFrom,
+      date_to: state.diary.dateTo,
+      include_retracted: state.diary.includeRetracted,
+      limit: 100,
+    });
+    state.diary.lastResponse = res;
+    populateDiaryParticipantSelectors(res.participants);
+    if (
+      state.diary.mode === "mine" &&
+      state.diary.actorId !== participantId &&
+      state.diary.actorId
+    ) {
+      const res2 = await state.stageClient.queryDiaryPosts({
+        participant_id: state.diary.actorId,
+        q: state.diary.keyword,
+        emotion: state.diary.emotion,
+        date_from: state.diary.dateFrom,
+        date_to: state.diary.dateTo,
+        include_retracted: state.diary.includeRetracted,
+        limit: 100,
+      });
+      state.diary.lastResponse = res2;
+      renderDiaryList(res2);
+      return;
+    }
+    renderDiaryList(res);
+  } catch (err) {
+    els.diarySummaryText.textContent = `観察日記の読み込みエラー: ${String(err)}`;
+  } finally {
+    state.diary.loading = false;
+  }
+}
+
+function openDiaryModal(): void {
+  state.diary.open = true;
+  showDiaryNotice(null);
+  setDiaryPendingRetract(null);
+  const curSpeaker = els.speakerSelect.value;
+  const curParticipant = state.participants.find((p) => p.participant_id === curSpeaker);
+  if (
+    curParticipant &&
+    (curParticipant.client_kind === "local_demo" || curParticipant.client_kind === "human")
+  ) {
+    state.diary.actorId = curParticipant.participant_id;
+  }
+  syncDiaryModeUi();
+  els.diaryModal.classList.remove("hidden");
+  void refreshDiaryPosts();
+}
+
+function closeDiaryModal(): void {
+  state.diary.open = false;
+  setDiaryPendingRetract(null);
+  showDiaryNotice(null);
+  els.diaryModal.classList.add("hidden");
+}
+
 async function startRelayForCurrentThread(): Promise<void> {
   if (!state.currentThread) return;
   if (state.replay.active) exitReplayMode();
@@ -3061,6 +3367,150 @@ function bindEvents(): void {
 
   els.btnExportHtml.addEventListener("click", () => {
     void exportCurrentThreadHtml();
+  });
+
+  els.btnOpenDiary.addEventListener("click", () => {
+    openDiaryModal();
+  });
+
+  els.btnCloseDiary.addEventListener("click", () => {
+    closeDiaryModal();
+  });
+
+  els.diaryModal.addEventListener("click", (ev) => {
+    if (ev.target === els.diaryModal) {
+      closeDiaryModal();
+    }
+  });
+
+  els.diaryModeGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-diary-mode]");
+    const mode = btn?.dataset.diaryMode as DiaryViewMode | undefined;
+    if (!mode || mode === state.diary.mode) return;
+    state.diary.mode = mode;
+    setDiaryPendingRetract(null);
+    syncDiaryModeUi();
+    void refreshDiaryPosts();
+  });
+
+  els.diaryActorSelect.addEventListener("change", () => {
+    state.diary.actorId = els.diaryActorSelect.value;
+    setDiaryPendingRetract(null);
+    void refreshDiaryPosts();
+  });
+
+  els.diaryParticipantSelect.addEventListener("change", () => {
+    state.diary.participantFilter = els.diaryParticipantSelect.value;
+    void refreshDiaryPosts();
+  });
+
+  els.diaryEmotionSelect.addEventListener("change", () => {
+    state.diary.emotion = els.diaryEmotionSelect.value;
+    void refreshDiaryPosts();
+  });
+
+  els.diaryIncludeRetracted.addEventListener("change", () => {
+    state.diary.includeRetracted = els.diaryIncludeRetracted.checked;
+    void refreshDiaryPosts();
+  });
+
+  els.diaryDatePresetGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-diary-date]");
+    const preset = btn?.dataset.diaryDate as DiaryDatePreset | undefined;
+    if (!preset) return;
+    state.diary.datePreset = preset;
+    const range = computeDiaryDateRange(preset);
+    state.diary.dateFrom = range.dateFrom;
+    state.diary.dateTo = range.dateTo;
+    syncDiaryModeUi();
+    void refreshDiaryPosts();
+  });
+
+  const onManualDateChange = () => {
+    state.diary.dateFrom = els.diaryDateFrom.value;
+    state.diary.dateTo = els.diaryDateTo.value;
+    state.diary.datePreset =
+      !state.diary.dateFrom && !state.diary.dateTo ? "all" : "custom";
+    syncDiaryModeUi();
+    void refreshDiaryPosts();
+  };
+  els.diaryDateFrom.addEventListener("change", onManualDateChange);
+  els.diaryDateTo.addEventListener("change", onManualDateChange);
+
+  els.diarySearchInput.addEventListener("input", () => {
+    state.diary.keyword = els.diarySearchInput.value;
+    if (state.diary.searchTimer !== null) {
+      window.clearTimeout(state.diary.searchTimer);
+    }
+    state.diary.searchTimer = window.setTimeout(() => {
+      state.diary.searchTimer = null;
+      void refreshDiaryPosts();
+    }, 180);
+  });
+
+  els.btnDiaryRefresh.addEventListener("click", () => {
+    showDiaryNotice(null);
+    void refreshDiaryPosts();
+  });
+
+  els.btnDiaryRetractCancel.addEventListener("click", () => {
+    setDiaryPendingRetract(null);
+  });
+
+  els.btnDiaryRetractExecute.addEventListener("click", async () => {
+    const target = state.diary.pendingRetract;
+    if (!target || !state.stageClient) return;
+    els.btnDiaryRetractExecute.disabled = true;
+    els.diaryRetractError.classList.add("hidden");
+    try {
+      await state.stageClient.retractDiaryPost(
+        target.thread_id,
+        target.post_id,
+        state.diary.actorId,
+        els.diaryRetractReason.value,
+      );
+      setDiaryPendingRetract(null);
+      showDiaryNotice(
+        `#${target.res_no} を論理撤回しました（JSONL 過去行は非破壊・振り返り再生と HTML 書き出しから除外済み）`,
+      );
+      await refreshDiaryPosts();
+    } catch (err) {
+      els.diaryRetractError.textContent = String(err);
+      els.diaryRetractError.classList.remove("hidden");
+    } finally {
+      els.btnDiaryRetractExecute.disabled = false;
+    }
+  });
+
+  els.diaryList.addEventListener("click", async (ev) => {
+    const targetEl = ev.target as HTMLElement;
+    const retractBtn = targetEl.closest<HTMLButtonElement>("[data-diary-retract-post]");
+    if (retractBtn) {
+      const tid = retractBtn.dataset.diaryRetractThread;
+      const pid = retractBtn.dataset.diaryRetractPost;
+      const item = state.diary.lastResponse?.items.find(
+        (i) => i.thread_id === tid && i.post_id === pid,
+      );
+      if (item) {
+        setDiaryPendingRetract(item);
+      }
+      return;
+    }
+    const jumpBtn = targetEl.closest<HTMLButtonElement>("[data-diary-jump-thread]");
+    if (jumpBtn) {
+      const tid = jumpBtn.dataset.diaryJumpThread;
+      const resNo = Number(jumpBtn.dataset.diaryJumpRes || "0");
+      if (!tid) return;
+      closeDiaryModal();
+      setLogDrawerOpen(true);
+      await selectThread(tid);
+      if (resNo > 0) {
+        const resEl = els.resList.querySelector<HTMLElement>(
+          `.res-item[data-res-no="${resNo}"]`,
+        );
+        resEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
   });
 
   els.btnReplayPlayPause.addEventListener("click", () => {
@@ -3656,9 +4106,16 @@ function bindEvents(): void {
   });
 
   window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && state.immersiveMode) {
-      ev.preventDefault();
-      setImmersiveMode(false, false);
+    if (ev.key === "Escape") {
+      if (state.diary.open) {
+        ev.preventDefault();
+        closeDiaryModal();
+        return;
+      }
+      if (state.immersiveMode) {
+        ev.preventDefault();
+        setImmersiveMode(false, false);
+      }
     }
   });
 
@@ -3800,10 +4257,17 @@ async function subscribeTauriEvents(): Promise<void> {
         target.body = RETRACTED_POST_PLACEHOLDER;
         target.raw_text = "";
         target.emotion_tags = [];
+        if (state.activeSpeechDisplay?.postId === target.post_id) {
+          state.activeSpeechDisplay = null;
+          renderSpeechDisplay();
+        }
         renderThreadDetail();
       }
     }
     void refreshThreads();
+    if (state.diary.open) {
+      void refreshDiaryPosts();
+    }
   });
 
   await listen<RelayRuntimeStatus>("stage:relay_status", (ev) => {

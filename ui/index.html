@@ -153,6 +153,7 @@
         <button type="button" class="btn-secondary" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
         <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled>🎞 振り返り再生</button>
         <button type="button" class="btn-secondary" id="btn-export-html" disabled>📄 HTML書き出し</button>
+        <button type="button" class="btn-secondary" id="btn-open-diary" aria-haspopup="dialog" title="スレッド横断の自分の投稿一覧・検索・撤回管理（リレーを止めずに開けます）">📓 観察日記</button>
         <button type="button" class="btn-secondary" id="btn-toggle-edit" aria-pressed="false">✏️ 場面編集</button>
         <button type="button" class="btn-secondary" id="btn-toggle-log" aria-pressed="true">📋 ログ</button>
         <button type="button" class="btn-secondary" id="btn-toggle-immersive" aria-pressed="false" title="会話中の没入ステージ表示を切替">🎭 没入</button>
@@ -365,6 +366,95 @@
       </div>
     </form>
   </main>
+
+  <div class="diary-modal-backdrop hidden" id="diary-modal" role="dialog" aria-modal="true" aria-labelledby="diary-modal-title">
+    <div class="diary-modal">
+      <div class="diary-modal-header">
+        <div>
+          <h2 id="diary-modal-title">📓 観察日記（投稿一覧・検索・撤回管理）</h2>
+          <p class="diary-modal-sub">追記専用 JSONL を横断検索します。UI からは自分のローカル投稿のみ論理撤回でき、外部 AI・他者の投稿は撤回できません。</p>
+        </div>
+        <button type="button" class="btn-mini" id="btn-close-diary" title="観察日記を閉じる">× 閉じる</button>
+      </div>
+
+      <div class="diary-mode-bar">
+        <div class="seg-group" id="diary-mode-group" role="tablist" aria-label="観察日記の表示切替">
+          <button type="button" class="seg-btn active" id="diary-tab-mine" data-diary-mode="mine" role="tab" aria-selected="true">✍ 自分の投稿（管理）</button>
+          <button type="button" class="seg-btn" id="diary-tab-all" data-diary-mode="all" role="tab" aria-selected="false">👀 全参加者の観察（閲覧）</button>
+        </div>
+        <label class="diary-actor-picker" id="diary-actor-wrap">
+          <span>操作主体（自分）</span>
+          <select id="diary-actor-select"></select>
+        </label>
+        <label class="toggle-inline diary-retracted-toggle">
+          <input type="checkbox" id="diary-include-retracted">
+          <span>撤回済みを表示（プレースホルダ＋時刻・理由のみ）</span>
+        </label>
+      </div>
+
+      <div class="diary-filter-bar">
+        <input
+          type="search"
+          id="diary-search-input"
+          class="diary-search-input"
+          placeholder="キーワードで検索（本文・スレッド名・発言者）…"
+          maxlength="120"
+        >
+        <select id="diary-participant-select" class="diary-select" aria-label="参加者で絞り込み">
+          <option value="all">参加者: すべて</option>
+        </select>
+        <select id="diary-emotion-select" class="diary-select" aria-label="感情タグで絞り込み">
+          <option value="all">感情: すべて</option>
+          <option value="happy">happy（嬉しい）</option>
+          <option value="gentle">gentle（穏やか）</option>
+          <option value="serious">serious（真剣）</option>
+          <option value="surprised">surprised（驚き）</option>
+          <option value="sad">sad（悲しみ）</option>
+          <option value="neutral">neutral（通常）</option>
+        </select>
+        <div class="seg-group" id="diary-date-preset-group" role="group" aria-label="期間プリセット">
+          <button type="button" class="seg-btn active" data-diary-date="all">全期間</button>
+          <button type="button" class="seg-btn" data-diary-date="today">今日</button>
+          <button type="button" class="seg-btn" data-diary-date="7d">7日間</button>
+          <button type="button" class="seg-btn" data-diary-date="30d">30日間</button>
+        </div>
+        <div class="diary-date-inputs">
+          <input type="date" id="diary-date-from" aria-label="開始日">
+          <span>〜</span>
+          <input type="date" id="diary-date-to" aria-label="終了日">
+        </div>
+        <button type="button" class="btn-mini" id="btn-diary-refresh">🔄 再読込</button>
+      </div>
+
+      <div class="diary-retract-confirm hidden" id="diary-retract-confirm" role="alertdialog" aria-labelledby="diary-retract-title">
+        <div class="diary-retract-head">
+          <strong id="diary-retract-title">⚠ この投稿を論理撤回しますか？</strong>
+          <span class="diary-retract-meta" id="diary-retract-target-meta"></span>
+        </div>
+        <div class="diary-retract-excerpt" id="diary-retract-excerpt"></div>
+        <div class="diary-retract-note">※ JSONL の過去行は壊さず <code>post_retracted</code> イベントを追記します（<code>res_no</code> 非消費）。振り返り再生・静的 HTML 書き出しからは即座に除外されます。</div>
+        <div class="diary-retract-controls">
+          <input
+            type="text"
+            id="diary-retract-reason"
+            class="diary-reason-input"
+            placeholder="撤回理由（任意・最大120文字）"
+            maxlength="120"
+          >
+          <button type="button" class="btn-stop" id="btn-diary-retract-execute">🗑 撤回を実行</button>
+          <button type="button" class="btn-mini" id="btn-diary-retract-cancel">キャンセル</button>
+        </div>
+        <div class="form-error hidden" id="diary-retract-error" role="alert"></div>
+      </div>
+
+      <div class="diary-summary-bar">
+        <span id="diary-summary-text">読み込み中…</span>
+        <span class="diary-notice hidden" id="diary-notice"></span>
+      </div>
+
+      <div class="diary-list" id="diary-list"></div>
+    </div>
+  </div>
 
   <script type="module" src="/src/main.ts"></script>
 </body>
