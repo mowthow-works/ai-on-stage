@@ -1,4 +1,5 @@
 import type {
+  CastDisplayMode,
   CastLayoutPreset,
   CastPlacement,
   LogPanelLayout,
@@ -33,6 +34,31 @@ export function sceneKeyFromState(
   return `${scene.background_kind}:${scene.background_id}`;
 }
 
+export function normalizeCastDisplayMode(raw?: string | null): CastDisplayMode {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "bust") return "bust";
+  if (lower === "circle") return "circle";
+  return "auto";
+}
+
+/**
+ * 実際の描画形式（住人表示 `bust` / 円形アイコン `circle`）を決定する。
+ * - 立ち絵なし参加者は常に `circle`（デモ参加者等が崩れない）
+ * - 切り抜き不適合（過剰透過・複雑写真背景など）の場合は安全フォールバックで `circle`
+ * - 立ち絵あり＆切り抜き適合時は `auto` / `bust` → `bust`、`circle` → `circle`
+ */
+export function resolveEffectiveCastDisplayMode(
+  requestedMode: CastDisplayMode | undefined,
+  hasAvatarSprites: boolean,
+  cutoutUnsuitable = false,
+): "bust" | "circle" {
+  if (!hasAvatarSprites) return "circle";
+  const normalized = normalizeCastDisplayMode(requestedMode);
+  if (normalized === "circle") return "circle";
+  if (cutoutUnsuitable) return "circle";
+  return "bust";
+}
+
 export function clampCastPlacement(p: CastPlacement): CastPlacement {
   return {
     participant_id: p.participant_id,
@@ -41,6 +67,7 @@ export function clampCastPlacement(p: CastPlacement): CastPlacement {
     y_pct: round3(clamp(p.y_pct, 0.24, 0.96)),
     scale: round3(clamp(p.scale, 0.65, 1.8)),
     z_index: Math.round(clamp(p.z_index, 1, 20)),
+    display_mode: normalizeCastDisplayMode(p.display_mode),
   };
 }
 
@@ -100,18 +127,10 @@ export function resolveCastPlacements(
   scene: Pick<SceneState, "layout_preset" | "cast_placements">,
 ): CastPlacement[] {
   if (participants.length === 0) return [];
-  if (scene.layout_preset !== "custom") {
-    return computeAutoCastPlacements(
-      participants,
-      scene.layout_preset === "auto_spotlight" ? "auto_spotlight" : "auto_even",
-    );
-  }
-
-  const autoFallback = computeAutoCastPlacements(participants, "auto_even");
   const saved = scene.cast_placements ?? [];
   const usedSavedIndices = new Set<number>();
 
-  return participants.map((p, idx) => {
+  const findSavedFor = (p: Pick<Participant, "participant_id" | "display_name">): CastPlacement | null => {
     let matchIdx = saved.findIndex(
       (s, si) => !usedSavedIndices.has(si) && s.participant_id === p.participant_id,
     );
@@ -126,7 +145,30 @@ export function resolveCastPlacements(
     }
     if (matchIdx >= 0) {
       usedSavedIndices.add(matchIdx);
-      const s = saved[matchIdx];
+      return saved[matchIdx];
+    }
+    return null;
+  };
+
+  if (scene.layout_preset !== "custom") {
+    const autoList = computeAutoCastPlacements(
+      participants,
+      scene.layout_preset === "auto_spotlight" ? "auto_spotlight" : "auto_even",
+    );
+    return autoList.map((base, idx) => {
+      const matched = findSavedFor(participants[idx]);
+      return clampCastPlacement({
+        ...base,
+        display_mode: matched ? matched.display_mode : "auto",
+      });
+    });
+  }
+
+  const autoFallback = computeAutoCastPlacements(participants, "auto_even");
+
+  return participants.map((p, idx) => {
+    const s = findSavedFor(p);
+    if (s) {
       return clampCastPlacement({
         participant_id: p.participant_id,
         display_name_hint: p.display_name,
@@ -134,6 +176,7 @@ export function resolveCastPlacements(
         y_pct: s.y_pct,
         scale: s.scale,
         z_index: s.z_index,
+        display_mode: s.display_mode,
       });
     }
     return autoFallback[idx];

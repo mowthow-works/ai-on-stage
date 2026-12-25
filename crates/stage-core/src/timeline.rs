@@ -691,6 +691,7 @@ mod tests {
                     y_pct: 0.90,
                     scale: 1.2,
                     z_index: 4,
+                    display_mode: "bust".to_string(),
                 }],
                 log_layout: crate::scene_layouts::LogPanelLayout {
                     mode: "floating".to_string(),

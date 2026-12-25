@@ -32,6 +32,20 @@ fn default_z_index() -> i32 {
     1
 }
 
+pub const DEFAULT_DISPLAY_MODE: &str = "auto";
+
+fn default_display_mode() -> String {
+    DEFAULT_DISPLAY_MODE.to_string()
+}
+
+pub fn normalize_display_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bust" => "bust".to_string(),
+        "circle" => "circle".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
 /// ステージ上の住人 1 人分の自由配置データ（足元中央アンカー）。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CastPlacement {
@@ -44,6 +58,8 @@ pub struct CastPlacement {
     pub scale: f32,
     #[serde(default = "default_z_index")]
     pub z_index: i32,
+    #[serde(default = "default_display_mode")]
+    pub display_mode: String,
 }
 
 impl CastPlacement {
@@ -68,6 +84,7 @@ impl CastPlacement {
         self.y_pct = round3(if self.y_pct.is_finite() { self.y_pct } else { 0.92 }.clamp(0.24, 0.96));
         self.scale = round3(if self.scale.is_finite() { self.scale } else { 1.0 }.clamp(0.65, 1.80));
         self.z_index = self.z_index.clamp(1, 20);
+        self.display_mode = normalize_display_mode(&self.display_mode);
         Some(self)
     }
 }
@@ -432,14 +449,26 @@ mod tests {
                 blur_override: "light".to_string(),
                 speech_display_mode: "bubble".to_string(),
                 layout_preset: "custom".to_string(),
-                cast_placements: vec![CastPlacement {
-                    participant_id: "p_mio".to_string(),
-                    display_name_hint: Some("ミオ".to_string()),
-                    x_pct: -0.5,
-                    y_pct: 1.5,
-                    scale: 5.0,
-                    z_index: 99,
-                }],
+                cast_placements: vec![
+                    CastPlacement {
+                        participant_id: "p_mio".to_string(),
+                        display_name_hint: Some("ミオ".to_string()),
+                        x_pct: -0.5,
+                        y_pct: 1.5,
+                        scale: 5.0,
+                        z_index: 99,
+                        display_mode: "invalid_mode".to_string(),
+                    },
+                    CastPlacement {
+                        participant_id: "p_lucky".to_string(),
+                        display_name_hint: Some("ラッキー".to_string()),
+                        x_pct: 0.72,
+                        y_pct: 0.92,
+                        scale: 1.1,
+                        z_index: 5,
+                        display_mode: "bust".to_string(),
+                    },
+                ],
                 log_layout: LogPanelLayout {
                     mode: "floating".to_string(),
                     open: true,
@@ -457,7 +486,16 @@ mod tests {
         assert_eq!(saved.cast_placements[0].y_pct, 0.96);
         assert_eq!(saved.cast_placements[0].scale, 1.8);
         assert_eq!(saved.cast_placements[0].z_index, 20);
+        assert_eq!(saved.cast_placements[0].display_mode, "auto");
+        assert_eq!(saved.cast_placements[1].display_mode, "bust");
         assert!(saved.log_layout.float_x_pct + saved.log_layout.float_w_pct <= 0.981);
+
+        // 旧JSON（display_mode フィールド省略）の後方互換デシリアライズ確認
+        let legacy: CastPlacement = serde_json::from_str(
+            r#"{"participant_id":"p_old","x_pct":0.5,"y_pct":0.9,"scale":1.0,"z_index":2}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.display_mode, "auto");
 
         // 再生成（アプリ再起動相当）でも場面別にそのまま読み戻せる
         let reloaded_store = SceneLayoutStore::new(path.clone());

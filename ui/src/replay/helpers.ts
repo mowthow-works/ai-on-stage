@@ -20,18 +20,18 @@ export function mouthStateFromLevel(level: number): "closed" | "half" | "open" {
   return "closed";
 }
 
-/** 感情名と発話レベルに最も合うキャッシュ済み立ち絵 data URL をフォールバック付きで解決する。 */
-export function resolveAvatarSpriteUrl(
+/** 感情名と発話レベルに最も合うキャッシュ済み立ち絵エントリをフォールバック付きで解決する。 */
+export function resolveAvatarSpriteEntry(
   sprites: AvatarSpriteDataUrl[],
   emotion: string,
   level: number,
-): string | null {
+): AvatarSpriteDataUrl | null {
   if (!sprites || sprites.length === 0) return null;
   const emo = (emotion || "neutral").trim().toLowerCase() || "neutral";
   const mouth = mouthStateFromLevel(level);
 
   const find = (e: string, m: string) =>
-    sprites.find((s) => s.emotion === e && s.mouth === m)?.data_url ?? null;
+    sprites.find((s) => s.emotion === e && s.mouth === m) ?? null;
 
   return (
     find(emo, mouth) ??
@@ -40,9 +40,18 @@ export function resolveAvatarSpriteUrl(
     find("neutral", mouth) ??
     (mouth === "half" ? find("neutral", "open") : null) ??
     find("neutral", "closed") ??
-    sprites[0]?.data_url ??
+    sprites[0] ??
     null
   );
+}
+
+/** 感情名と発話レベルに最も合うキャッシュ済み立ち絵 data URL をフォールバック付きで解決する。 */
+export function resolveAvatarSpriteUrl(
+  sprites: AvatarSpriteDataUrl[],
+  emotion: string,
+  level: number,
+): string | null {
+  return resolveAvatarSpriteEntry(sprites, emotion, level)?.data_url ?? null;
 }
 
 /** 指定時刻 `ms` に該当するキューインデックスを返す（ギャップ中は null）。 */
