@@ -13,6 +13,13 @@ import {
   type DiaryViewMode,
 } from "./diary/helpers";
 import {
+  filterManualComposerParticipants,
+  HUMAN_HOST_DISPLAY_NAME,
+  HUMAN_HOST_PARTICIPANT_ID,
+  resolveComposerUiConfig,
+  resolveThreadMetaDisplay,
+} from "./stage/releaseMode";
+import {
   computeExternalJoinSummary,
   formatCapabilityApprovalSummary,
   formatOwnerLabelChip,
@@ -160,6 +167,7 @@ interface UiState {
   pendingCapApproval: CapabilityApprovalRequestEvent | null;
   dismissedApprovals: Map<string, number>;
   demoRunning: boolean;
+  demoMode: boolean;
   lipSyncLevels: Record<string, number>;
   participantEmotions: Record<string, string>;
   avatarSprites: Map<string, { revision: string; sprites: AvatarSpriteDataUrl[] }>;
@@ -261,6 +269,7 @@ const state: UiState = {
   pendingCapApproval: null,
   dismissedApprovals: new Map(),
   demoRunning: false,
+  demoMode: false,
   lipSyncLevels: {},
   participantEmotions: {},
   avatarSprites: new Map(),
@@ -317,7 +326,7 @@ const state: UiState = {
   diary: {
     open: false,
     mode: "mine",
-    actorId: "p_mio",
+    actorId: HUMAN_HOST_PARTICIPANT_ID,
     participantFilter: "all",
     keyword: "",
     emotion: "all",
@@ -334,6 +343,7 @@ const state: UiState = {
 
 const els = {
   sidebar: document.getElementById("sidebar") as HTMLElement,
+  demoModeBadge: document.getElementById("demo-mode-badge") as HTMLElement,
   btnToggleSidebar: document.getElementById("btn-toggle-sidebar") as HTMLButtonElement,
   speechGlobalToggle: document.getElementById("speech-global-toggle") as HTMLInputElement,
   participantList: document.getElementById("participant-list") as HTMLElement,
@@ -460,9 +470,12 @@ const els = {
   stageSubtitleTag: document.getElementById("stage-subtitle-tag") as HTMLElement,
   stageSubtitleText: document.getElementById("stage-subtitle-text") as HTMLElement,
   postForm: document.getElementById("post-form") as HTMLFormElement,
+  humanSpeakerBadge: document.getElementById("human-speaker-badge") as HTMLElement,
+  speakerSelectWrap: document.getElementById("speaker-select-wrap") as HTMLElement,
   speakerSelect: document.getElementById("speaker-select") as HTMLSelectElement,
   postBodyInput: document.getElementById("post-body-input") as HTMLInputElement,
   btnSubmitPost: document.getElementById("btn-submit-post") as HTMLButtonElement,
+  composerSub: document.getElementById("composer-sub") as HTMLElement,
   simulateTtsFail: document.getElementById("simulate-tts-fail") as HTMLInputElement,
   footerThreadId: document.getElementById("footer-thread-id") as HTMLElement,
   diaryModal: document.getElementById("diary-modal") as HTMLElement,
@@ -1605,9 +1618,31 @@ function renderCapabilityApprovalBanner(): void {
   els.capApprovalBanner.classList.remove("hidden");
 }
 
+function applyDemoModeUi(): void {
+  const cfg = resolveComposerUiConfig(state.demoMode);
+  els.demoModeBadge.classList.toggle("hidden", !state.demoMode);
+  els.btnDemoDialogue.classList.toggle("hidden", !state.demoMode);
+  els.speakerSelectWrap.classList.toggle("hidden", !cfg.showSpeakerSelect);
+  els.humanSpeakerBadge.classList.toggle("hidden", !cfg.showHumanBadge);
+  els.composerSub.classList.toggle("hidden", !cfg.showDevSubRow);
+  els.postBodyInput.placeholder = cfg.placeholder;
+  els.btnSubmitPost.textContent = cfg.submitLabel;
+  if (!state.demoMode) {
+    els.simulateTtsFail.checked = false;
+    speechPlayer.setSimulateNextFailure(false);
+  }
+}
+
 function renderParticipantsSidebar(): void {
   els.speechGlobalToggle.checked = state.speechConfig.enabled;
   els.participantList.innerHTML = "";
+
+  if (state.participants.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "participant-empty-note";
+    empty.textContent = "まだ参加者がいません。下の案内から AI やマスコットを招待してください。";
+    els.participantList.appendChild(empty);
+  }
 
   for (const p of state.participants) {
     const row = document.createElement("div");
@@ -1693,11 +1728,14 @@ function renderParticipantsSidebar(): void {
 
   renderMcpCard();
 
-  // 発言者セレクト同期
+  // 発言者セレクト同期（--demo 起動時のみ表示。外部 AI なりすまし防止のため人間＋local_demo のみ許可）
   const prevSpeaker = els.speakerSelect.value;
   els.speakerSelect.innerHTML = "";
-  for (const p of state.participants) {
-    if (!p.permissions.can_post) continue;
+  const humanOpt = document.createElement("option");
+  humanOpt.value = HUMAN_HOST_PARTICIPANT_ID;
+  humanOpt.textContent = `${HUMAN_HOST_DISPLAY_NAME}（司会・読み上げなし）`;
+  els.speakerSelect.appendChild(humanOpt);
+  for (const p of filterManualComposerParticipants(state.participants)) {
     const opt = document.createElement("option");
     opt.value = p.participant_id;
     opt.textContent = `${p.display_name}（声: ${p.manifest.voice_id || "mio"}）`;
@@ -1708,6 +1746,10 @@ function renderParticipantsSidebar(): void {
     Array.from(els.speakerSelect.options).some((o) => o.value === prevSpeaker)
   ) {
     els.speakerSelect.value = prevSpeaker;
+  } else if (state.demoMode && els.speakerSelect.options.length > 1) {
+    els.speakerSelect.value = els.speakerSelect.options[1].value;
+  } else {
+    els.speakerSelect.value = HUMAN_HOST_PARTICIPANT_ID;
   }
 
   // リレー先攻セレクト同期
@@ -1881,6 +1923,28 @@ function renderStage(): void {
     seenIds.add(p.participant_id);
     effective.push(p);
   }
+  if (effective.length === 0) {
+    if (state.renderedStageKey !== "__empty_onboarding__") {
+      state.renderedStageKey = "__empty_onboarding__";
+      els.stageGrid.innerHTML = `
+        <div class="stage-empty-guide" id="stage-empty-guide" role="status">
+          <div class="stage-empty-title">🎭 舞台へ AI を迎えましょう</div>
+          <div class="stage-empty-step primary">
+            <span class="stage-empty-badge">おすすめ</span>
+            <div>
+              <strong>左の「🔌 AIを舞台へ招待（MCP一本化）」から「📋 参加指示文をコピー」</strong>して、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
+            </div>
+          </div>
+          <div class="stage-empty-step secondary">
+            補足：すでに起動している Desktop Mascot を直接つなぐ場合は、左の<strong>「⚙ 上級者向け（手動接続・マスコットMCP設定）」</strong>から接続してください。
+          </div>
+        </div>
+      `;
+    }
+    renderSpeechDisplay();
+    return;
+  }
+
   const key = effective
     .map((p) => {
       const spriteEntry = state.avatarSprites.get(p.participant_id);
@@ -2082,6 +2146,7 @@ function renderThreadDetail(): void {
     els.threadTitle.textContent =
       "スレッドを選択するか、左のフォームから新しいスレッドを立ててください";
     els.threadMetaLine.textContent = "";
+    els.threadMetaLine.title = "";
     els.resList.innerHTML = "";
     els.footerThreadId.textContent = "";
     els.stopBanner.classList.add("hidden");
@@ -2089,8 +2154,16 @@ function renderThreadDetail(): void {
   }
 
   els.threadTitle.textContent = detail.meta.title;
-  els.threadMetaLine.textContent = `スレッドID: ${detail.meta.thread_id} / レス ${detail.posts.length} 件 / presence記録 ${detail.presence_events.length} 件（レス番号非消費）`;
-  els.footerThreadId.textContent = `JSONL: ${detail.meta.thread_id}.jsonl`;
+  const metaDisplay = resolveThreadMetaDisplay(
+    detail.meta.thread_id,
+    detail.posts.length,
+    detail.presence_events.length,
+  );
+  els.threadMetaLine.textContent = metaDisplay.text;
+  els.threadMetaLine.title = metaDisplay.tooltip;
+  els.footerThreadId.textContent = state.demoMode
+    ? `JSONL: ${detail.meta.thread_id}.jsonl`
+    : "";
 
   els.resList.innerHTML = "";
   const participantMap = new Map(state.participants.map((p) => [p.participant_id, p]));
@@ -2698,6 +2771,8 @@ function syncDiaryModeUi(): void {
 
 function populateDiaryParticipantSelectors(summaries: DiaryParticipantSummary[]): void {
   const localMap = new Map<string, string>();
+  // 通常モードでも自分の司会コメント（p_human: あなた）を常時閲覧・撤回できるよう先頭に含める
+  localMap.set(HUMAN_HOST_PARTICIPANT_ID, HUMAN_HOST_DISPLAY_NAME);
   for (const p of state.participants) {
     if (p.client_kind === "local_demo" || p.client_kind === "human") {
       localMap.set(p.participant_id, p.display_name);
@@ -2868,13 +2943,21 @@ function openDiaryModal(): void {
   state.diary.open = true;
   showDiaryNotice(null);
   setDiaryPendingRetract(null);
-  const curSpeaker = els.speakerSelect.value;
-  const curParticipant = state.participants.find((p) => p.participant_id === curSpeaker);
-  if (
-    curParticipant &&
-    (curParticipant.client_kind === "local_demo" || curParticipant.client_kind === "human")
-  ) {
-    state.diary.actorId = curParticipant.participant_id;
+  if (!state.demoMode) {
+    state.diary.actorId = HUMAN_HOST_PARTICIPANT_ID;
+  } else {
+    const curSpeaker = els.speakerSelect.value;
+    if (curSpeaker === HUMAN_HOST_PARTICIPANT_ID) {
+      state.diary.actorId = HUMAN_HOST_PARTICIPANT_ID;
+    } else {
+      const curParticipant = state.participants.find((p) => p.participant_id === curSpeaker);
+      if (
+        curParticipant &&
+        (curParticipant.client_kind === "local_demo" || curParticipant.client_kind === "human")
+      ) {
+        state.diary.actorId = curParticipant.participant_id;
+      }
+    }
   }
   syncDiaryModeUi();
   els.diaryModal.classList.remove("hidden");
@@ -3322,8 +3405,9 @@ function bindEvents(): void {
     if (!state.currentThread) return;
     const body = els.postBodyInput.value.trim();
     if (!body) return;
-    const speakerId = els.speakerSelect.value;
-    if (!speakerId) return;
+    const speakerId = state.demoMode
+      ? els.speakerSelect.value || HUMAN_HOST_PARTICIPANT_ID
+      : HUMAN_HOST_PARTICIPANT_ID;
 
     els.postBodyInput.value = "";
     try {
@@ -4406,8 +4490,10 @@ async function bootstrap(): Promise<void> {
     }
   }
   state.demoRunning = init.demo_running;
+  state.demoMode = Boolean(init.demo_mode);
+  applyDemoModeUi();
 
-  els.dataDirNote.textContent = `JSONL正本保存先: ${state.dataDir}`;
+  els.dataDirNote.textContent = state.dataDir;
   if (window.innerWidth <= 960) {
     els.sidebar.classList.add("collapsed");
   }

@@ -7,6 +7,13 @@ import {
   formatDiarySummaryText,
 } from "../../ui/src/diary/helpers";
 import {
+  filterManualComposerParticipants,
+  HUMAN_HOST_DISPLAY_NAME,
+  HUMAN_HOST_PARTICIPANT_ID,
+  resolveComposerUiConfig,
+  resolveThreadMetaDisplay,
+} from "../../ui/src/stage/releaseMode";
+import {
   formatPartialFallbackReason,
   runSentencePlaybackPipeline,
   summarizeSegmentError,
@@ -751,5 +758,42 @@ describe("Issue #8 observation diary helpers (date presets, retract guard, summa
       true,
     );
     expect(shown).toContain("うち撤回済 2件表示中");
+  });
+});
+
+describe("Issue #12 release mode cleanup (--demo toggle, human host composer, thread meta)", () => {
+  it("hides demo/dev controls in normal mode and enables them only when demoMode=true", () => {
+    const normal = resolveComposerUiConfig(false);
+    expect(normal.showSpeakerSelect).toBe(false);
+    expect(normal.showHumanBadge).toBe(true);
+    expect(normal.showDevSubRow).toBe(false);
+    expect(normal.placeholder).toContain("AIの自動返信は行いません");
+    expect(normal.submitLabel).toBe("コメントを記録");
+
+    const demo = resolveComposerUiConfig(true);
+    expect(demo.showSpeakerSelect).toBe(true);
+    expect(demo.showHumanBadge).toBe(false);
+    expect(demo.showDevSubRow).toBe(true);
+    expect(demo.submitLabel).toBe("投稿＆読み上げ");
+  });
+
+  it("excludes external AI/mascot participants from manual composer to prevent impersonation", () => {
+    const participants: any[] = [
+      { participant_id: "p_mio", client_kind: "local_demo", permissions: { can_post: true } },
+      { participant_id: "m_lucky", client_kind: "mascot", permissions: { can_post: true } },
+      { participant_id: "p_agent", client_kind: "agent", permissions: { can_post: true } },
+    ];
+    const allowed = filterManualComposerParticipants(participants);
+    expect(allowed.map((p) => p.participant_id)).toEqual(["p_mio"]);
+    expect(HUMAN_HOST_PARTICIPANT_ID).toBe("p_human");
+    expect(HUMAN_HOST_DISPLAY_NAME).toBe("あなた");
+  });
+
+  it("formats thread meta concisely and moves internal IDs to tooltip", () => {
+    const meta = resolveThreadMetaDisplay("conv_20261225_001", 12, 4);
+    expect(meta.text).toBe("レス 12 件");
+    expect(meta.text).not.toContain("conv_20261225_001");
+    expect(meta.tooltip).toContain("conv_20261225_001");
+    expect(meta.tooltip).toContain("presence記録 4 件");
   });
 });

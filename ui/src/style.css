@@ -2152,6 +2152,125 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   color: #94a3b8;
 }
 
+/* リリース向け整理・--demo バッジ・空ステージ案内・人間司会欄（Issue #12） */
+.side-brand-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.demo-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid #f59e0b;
+}
+
+.data-dir-details {
+  font-size: 11px;
+  color: var(--text-sub);
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+.data-dir-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+}
+
+.data-dir-details .data-dir-note {
+  margin-top: 4px;
+  word-break: break-all;
+  font-family: Consolas, monospace;
+  font-size: 10.5px;
+}
+
+.participant-empty-note {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  background: #f8fafc;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 8px 10px;
+  line-height: 1.5;
+}
+
+.human-speaker-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #7dd3fc;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.stage-empty-guide {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(460px, calc(100% - 32px));
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 16px;
+  padding: 20px 22px;
+  color: #f8fafc;
+  box-shadow: 0 18px 40px rgba(2, 6, 23, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 6;
+}
+
+.stage-empty-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.stage-empty-step.primary {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background: rgba(37, 99, 235, 0.22);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.stage-empty-badge {
+  flex-shrink: 0;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  margin-top: 2px;
+}
+
+.stage-empty-step.secondary {
+  font-size: 12px;
+  color: #cbd5e1;
+  line-height: 1.55;
+}
+
 /* 狭幅レスポンシブ：左ペイン畳み込み＆キャラサイズ最適化 */
 @media (max-width: 960px) {
   .sidebar {

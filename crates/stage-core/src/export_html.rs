@@ -907,4 +907,110 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn human_host_post_renders_consistently_in_timeline_html_and_diary_retract() {
+        let (store, base, _) = temp_dirs();
+        let meta = store
+            .create_thread(
+                "人間司会の一貫性テスト",
+                "stage_relay",
+                vec![],
+                HashMap::new(),
+                3,
+                json!({}),
+            )
+            .unwrap();
+
+        let p_keep = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_human".to_string(),
+                speaker_name: "あなた".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "司会からの案内コメントだよ".to_string(),
+                raw_text: "司会からの案内コメントだよ".to_string(),
+                voice_snapshot: json!({ "engine": "none", "voice_id": "" }),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        let p_retract = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_human".to_string(),
+                speaker_name: "あなた".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "撤回する司会メモ SECRET_HUMAN_999".to_string(),
+                raw_text: "撤回する司会メモ SECRET_HUMAN_999".to_string(),
+                voice_snapshot: json!({ "engine": "none", "voice_id": "" }),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        // 他者(p_mio)による p_human 投稿の撤回は FORBIDDEN
+        let err = store
+            .append_ui_post_retracted(
+                &meta.thread_id,
+                Some(&p_retract.post_id),
+                None,
+                "p_mio",
+                None,
+            )
+            .unwrap_err();
+        assert!(err.starts_with("FORBIDDEN:"));
+
+        // 本人(p_human)による撤回は成功
+        let (_, newly) = store
+            .append_ui_post_retracted(
+                &meta.thread_id,
+                Some(&p_retract.post_id),
+                None,
+                "p_human",
+                Some("言い直し"),
+            )
+            .unwrap();
+        assert!(newly);
+
+        let mut visual_meta = HashMap::new();
+        visual_meta.insert(
+            "p_human".to_string(),
+            ParticipantVisualMeta {
+                accent_color: "#0ea5e9".to_string(),
+                voice_id: String::new(),
+                avatar_label: "あ".to_string(),
+            },
+        );
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        let timeline = build_replay_timeline(&detail, &visual_meta);
+        assert_eq!(timeline.cues.len(), 1);
+        assert_eq!(timeline.cues[0].post_id, p_keep.post_id);
+        assert_eq!(timeline.cues[0].speaker_name, "あなた");
+        assert_eq!(timeline.participants[0].display_name, "あなた");
+        assert_eq!(timeline.participants[0].accent_color, "#0ea5e9");
+
+        let rendered = render_static_html(&detail, &visual_meta).unwrap();
+        assert!(rendered.html.contains("あなた"));
+        assert!(rendered.html.contains("司会からの案内コメントだよ"));
+        assert!(!rendered.html.contains("SECRET_HUMAN_999"));
+        assert!(!rendered.html.contains("言い直し"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
