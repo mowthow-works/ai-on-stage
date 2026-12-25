@@ -1,4 +1,9 @@
 import { computeLipSyncEnvelope } from "./envelope";
+import {
+  formatPartialFallbackReason,
+  normalizeDispatchSegments,
+  runSentencePlaybackPipeline,
+} from "./sentencePipeline";
 import type {
   RenderedMascotSpeech,
   SpeechCancelPayload,
@@ -9,6 +14,13 @@ import type { WorkerRequest, WorkerResponse } from "./tts.worker";
 export interface SpeechPlayerCallbacks {
   onEngineStatus: (phase: "idle" | "loading" | "ready" | "error", detail: string) => void;
   onLipSyncLevel: (speakerId: string | null, level: number) => void;
+  onSegmentEmotionChange?: (
+    speakerId: string,
+    emotion: string,
+    segmentIndex: number,
+    segmentCount: number,
+  ) => void;
+  onSpeechEnd?: (speakerId: string, cancelled: boolean) => void;
   onRenderMascotSpeech?: (
     speakerId: string,
     text: string,
@@ -42,6 +54,7 @@ export class ChibiSpeechPlayer {
   private activeSource: AudioBufferSourceNode | null = null;
   private activeSpeechId: string | null = null;
   private activeSpeakerId: string | null = null;
+  private dispatchSeq = 0;
   private rafId: number | null = null;
   private progressTimer: number | null = null;
   private pending = new Map<string, PendingSynth>();
@@ -117,6 +130,7 @@ export class ChibiSpeechPlayer {
 
   public async handleDispatch(payload: SpeechDispatchPayload): Promise<void> {
     this.stopLocalPlaybackOnly();
+    const mySeq = ++this.dispatchSeq;
     this.activeSpeechId = payload.speech_id;
     this.activeSpeakerId = payload.speaker;
 
@@ -125,131 +139,187 @@ export class ChibiSpeechPlayer {
       this.simulateNextFailure = false;
     }
 
+    const isCancelled = () =>
+      this.dispatchSeq !== mySeq || this.activeSpeechId !== payload.speech_id;
+
+    const segments = normalizeDispatchSegments(payload);
+    if (segments.length === 0) {
+      if (!isCancelled()) {
+        this.activeSpeechId = null;
+        this.activeSpeakerId = null;
+        await this.callbacks.onReportResult(
+          payload.speech_id,
+          "skipped",
+          null,
+          "読み上げ対象セグメントが空のため省略しました",
+        );
+        this.callbacks.onSpeechEnd?.(payload.speaker, false);
+      }
+      return;
+    }
+
     try {
       await this.callbacks.onReportProgress(payload.speech_id, "synth_started");
-
-      let buffer: AudioBuffer | null = null;
-      let envelope: number[] = [];
-      let durationMs = 0;
-
-      // マスコット専用音声レンダリング対応時は優先実行し、失敗・タイムアウト時は chibi-tts へ自動フォールバック
-      if (
-        payload.engine === "mascot_render" &&
-        !shouldFail &&
-        this.callbacks.onRenderMascotSpeech
-      ) {
-        try {
-          const rendered = await this.callbacks.onRenderMascotSpeech(
-            payload.speaker,
-            payload.text,
-            payload.emotion || "neutral",
-          );
-          if (this.activeSpeechId !== payload.speech_id) {
-            return;
-          }
-          const ctx = this.ensureAudioContext();
-          if (ctx.state === "suspended") {
-            await ctx.resume();
-          }
-          const rawBin = window.atob(rendered.audio_base64);
-          const bytes = new Uint8Array(rawBin.length);
-          for (let i = 0; i < rawBin.length; i += 1) {
-            bytes[i] = rawBin.charCodeAt(i);
-          }
-          buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
-          durationMs = rendered.duration_ms ?? Math.round(buffer.duration * 1000);
-          envelope =
-            rendered.lip_sync_envelope && rendered.lip_sync_envelope.length > 0
-              ? rendered.lip_sync_envelope
-              : computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate, 20);
-        } catch {
-          // 失敗時は止めずに chibi-tts へフォールバック
-          buffer = null;
-        }
-      }
 
       const ctx = this.ensureAudioContext();
       if (ctx.state === "suspended") {
         await ctx.resume();
       }
+      if (isCancelled()) return;
 
-      if (!buffer) {
-        const synth = await this.requestSynthesize(
-          payload.speech_id,
-          payload.text,
-          payload.voice_id,
-          shouldFail,
-        );
-        if (this.activeSpeechId !== payload.speech_id) {
-          return;
-        }
-        buffer = ctx.createBuffer(1, synth.audio.length, synth.sampleRate);
-        buffer.copyToChannel(new Float32Array(synth.audio), 0);
-        envelope = synth.envelope;
-        durationMs = synth.durationMs;
-      }
+      const preferMascot = Boolean(
+        payload.engine === "mascot_render" &&
+          !shouldFail &&
+          this.callbacks.onRenderMascotSpeech,
+      );
 
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(ctx.destination);
-      this.activeSource = source;
-
-      const startedAt = ctx.currentTime;
-      await this.callbacks.onReportProgress(payload.speech_id, "first_audio");
-
-      await new Promise<void>((resolve) => {
-        let finished = false;
-        const finish = () => {
-          if (finished) return;
-          finished = true;
-          this.stopAnimationTimers();
-          this.callbacks.onLipSyncLevel(null, 0);
-          resolve();
-        };
-
-        source.onended = () => {
-          finish();
-        };
-
-        this.progressTimer = window.setInterval(() => {
-          if (this.activeSpeechId === payload.speech_id) {
-            void this.callbacks.onReportProgress(payload.speech_id, "playing");
+      const result = await runSentencePlaybackPipeline<AudioBuffer>({
+        segments,
+        preferMascot,
+        isCancelled,
+        synthesizeMascot: this.callbacks.onRenderMascotSpeech
+          ? async (seg) => {
+              const rendered = await this.callbacks.onRenderMascotSpeech!(
+                payload.speaker,
+                seg.text,
+                seg.emotion || "neutral",
+              );
+              const rawBin = window.atob(rendered.audio_base64);
+              const bytes = new Uint8Array(rawBin.length);
+              for (let i = 0; i < rawBin.length; i += 1) {
+                bytes[i] = rawBin.charCodeAt(i);
+              }
+              const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+              const durationMs = rendered.duration_ms ?? Math.round(buffer.duration * 1000);
+              const envelope =
+                rendered.lip_sync_envelope && rendered.lip_sync_envelope.length > 0
+                  ? rendered.lip_sync_envelope
+                  : computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate, 20);
+              return { buffer, envelope, durationMs };
+            }
+          : undefined,
+        synthesizeChibi: async (seg) => {
+          const reqId = `${payload.speech_id}_seg_${seg.index}_${mySeq}`;
+          const synth = await this.requestSynthesize(
+            reqId,
+            seg.text,
+            payload.voice_id,
+            shouldFail,
+          );
+          const buffer = ctx.createBuffer(1, synth.audio.length, synth.sampleRate);
+          buffer.copyToChannel(new Float32Array(synth.audio), 0);
+          return {
+            buffer,
+            envelope: synth.envelope,
+            durationMs: synth.durationMs,
+          };
+        },
+        onSegmentStart: (seg, idx, total) => {
+          if (isCancelled()) return;
+          this.callbacks.onSegmentEmotionChange?.(
+            payload.speaker,
+            seg.emotion || "neutral",
+            idx,
+            total,
+          );
+        },
+        playSegment: async (prepared, isFirstAudio) => {
+          if (isCancelled()) return;
+          if (ctx.state === "suspended") {
+            await ctx.resume();
           }
-        }, 2000);
+          if (isCancelled()) return;
 
-        const tickLipSync = () => {
-          if (finished || this.activeSpeechId !== payload.speech_id) {
+          const source = ctx.createBufferSource();
+          source.buffer = prepared.buffer;
+          source.connect(ctx.destination);
+          this.activeSource = source;
+
+          const startedAt = ctx.currentTime;
+          await this.callbacks.onReportProgress(
+            payload.speech_id,
+            isFirstAudio ? "first_audio" : "playing",
+          );
+          if (isCancelled()) {
+            this.stopLocalPlaybackOnly();
             return;
           }
-          const elapsedMs = Math.max(0, (ctx.currentTime - startedAt) * 1000);
-          const idx = Math.floor(elapsedMs / 20);
-          const level = idx >= 0 && idx < envelope.length ? envelope[idx] : 0;
-          this.callbacks.onLipSyncLevel(payload.speaker, level);
-          this.rafId = window.requestAnimationFrame(tickLipSync);
-        };
 
-        source.start(0);
-        this.rafId = window.requestAnimationFrame(tickLipSync);
+          await new Promise<void>((resolve) => {
+            let finished = false;
+            const finish = () => {
+              if (finished) return;
+              finished = true;
+              this.stopAnimationTimers();
+              if (this.activeSource === source) {
+                this.activeSource = null;
+              }
+              this.callbacks.onLipSyncLevel(null, 0);
+              resolve();
+            };
+
+            source.onended = () => {
+              finish();
+            };
+
+            this.progressTimer = window.setInterval(() => {
+              if (!isCancelled()) {
+                void this.callbacks.onReportProgress(payload.speech_id, "playing");
+              }
+            }, 2000);
+
+            const tickLipSync = () => {
+              if (finished || isCancelled()) {
+                finish();
+                return;
+              }
+              const elapsedMs = Math.max(0, (ctx.currentTime - startedAt) * 1000);
+              const idx = Math.floor(elapsedMs / 20);
+              const level =
+                idx >= 0 && idx < prepared.envelope.length ? prepared.envelope[idx] : 0;
+              this.callbacks.onLipSyncLevel(payload.speaker, level);
+              this.rafId = window.requestAnimationFrame(tickLipSync);
+            };
+
+            source.start(0);
+            this.rafId = window.requestAnimationFrame(tickLipSync);
+          });
+        },
       });
 
-      if (this.activeSpeechId === payload.speech_id) {
+      if (!isCancelled()) {
         this.activeSpeechId = null;
         this.activeSpeakerId = null;
         this.activeSource = null;
-        await this.callbacks.onReportResult(
-          payload.speech_id,
-          "completed",
-          durationMs,
-          null,
-        );
+        if (result.allFailedError) {
+          await this.callbacks.onReportResult(
+            payload.speech_id,
+            "error",
+            null,
+            result.allFailedError,
+          );
+        } else {
+          const partialReason = formatPartialFallbackReason(
+            segments.length,
+            result.fallbackNotes,
+          );
+          await this.callbacks.onReportResult(
+            payload.speech_id,
+            "completed",
+            result.totalDurationMs,
+            partialReason,
+          );
+        }
+        this.callbacks.onSpeechEnd?.(payload.speaker, false);
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      if (this.activeSpeechId === payload.speech_id) {
+      if (!isCancelled()) {
         this.activeSpeechId = null;
         this.activeSpeakerId = null;
         this.stopLocalPlaybackOnly();
         await this.callbacks.onReportResult(payload.speech_id, "error", null, detail);
+        this.callbacks.onSpeechEnd?.(payload.speaker, false);
       }
     }
   }
@@ -258,17 +328,24 @@ export class ChibiSpeechPlayer {
     if (payload.speech_id && this.activeSpeechId && payload.speech_id !== this.activeSpeechId) {
       return;
     }
+    this.dispatchSeq += 1;
     const cancellingId = this.activeSpeechId;
+    const cancellingSpeaker = this.activeSpeakerId;
     this.activeSpeechId = null;
     this.activeSpeakerId = null;
     if (cancellingId) {
-      const slot = this.pending.get(cancellingId);
-      if (slot) {
-        this.pending.delete(cancellingId);
-        slot.reject(new Error(payload.reason || "cancelled"));
+      // 現行文・先読み文すべての pending 合成を即座に破棄
+      for (const [reqId, slot] of this.pending.entries()) {
+        if (reqId === cancellingId || reqId.startsWith(`${cancellingId}_seg_`)) {
+          this.pending.delete(reqId);
+          slot.reject(new Error(payload.reason || "cancelled"));
+        }
       }
     }
     this.stopLocalPlaybackOnly();
+    if (cancellingSpeaker) {
+      this.callbacks.onSpeechEnd?.(cancellingSpeaker, true);
+    }
   }
 
   /**
