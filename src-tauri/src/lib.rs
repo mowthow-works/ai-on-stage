@@ -33,7 +33,8 @@ use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedSta
 use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
 use stage_participants::turn_hub::PullTurnHub;
 use stage_participants::{
-    Participant, ParticipantManifest, ParticipantPermissions, ParticipantRegistry, PresenceState,
+    ClientKind, Participant, ParticipantManifest, ParticipantPermissions, ParticipantRegistry,
+    PresenceState,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,6 +46,18 @@ pub struct ActiveMascotLease {
     pub lease_id: String,
     pub stop_tx: watch::Sender<bool>,
     pub adapter: MascotMcpAdapter,
+}
+
+pub const HUMAN_HOST_PARTICIPANT_ID: &str = "p_human";
+pub const HUMAN_HOST_DISPLAY_NAME: &str = "あなた";
+
+/// 起動引数に `--demo` が明示指定されているか判定する（開発ビルドでも既定 OFF）。
+pub fn parse_demo_mode_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|a| a.as_ref() == "--demo")
 }
 
 pub struct AppState {
@@ -61,6 +74,7 @@ pub struct AppState {
     pub mcp_handle: Arc<Mutex<Option<McpServerHandle>>>,
     pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_demo_thread_id: Arc<Mutex<Option<String>>>,
+    pub demo_mode: bool,
 }
 
 async fn start_stage_participation_lease(
@@ -272,6 +286,7 @@ pub struct InitialStateResponse {
     pub mascot_adapters: Vec<MascotAdapterPublicInfo>,
     pub active_mascot_leases: Vec<String>,
     pub demo_running: bool,
+    pub demo_mode: bool,
 }
 
 #[derive(Deserialize)]
@@ -481,6 +496,7 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse,
         mascot_adapters,
         active_mascot_leases,
         demo_running,
+        demo_mode: state.demo_mode,
     })
 }
 
@@ -1381,6 +1397,15 @@ fn collect_participant_visual_meta(
     registry: &Arc<Mutex<ParticipantRegistry>>,
 ) -> HashMap<String, ParticipantVisualMeta> {
     let mut map = HashMap::new();
+    // 人間司会（p_human: あなた）の表示メタを補完し、振り返り再生・静的HTMLで表示名と色が一貫するようにする
+    map.insert(
+        HUMAN_HOST_PARTICIPANT_ID.to_string(),
+        ParticipantVisualMeta {
+            accent_color: "#0ea5e9".to_string(),
+            voice_id: String::new(),
+            avatar_label: "あ".to_string(),
+        },
+    );
     if let Ok(reg) = registry.lock() {
         for p in reg.list() {
             map.insert(
@@ -1538,6 +1563,53 @@ fn submit_post(
     state: State<'_, AppState>,
     payload: SubmitPostPayload,
 ) -> Result<PostRecord, String> {
+    if payload.speaker_id == HUMAN_HOST_PARTICIPANT_ID {
+        let post = state.store.append_post(NewPostInput {
+            thread_id: payload.thread_id.clone(),
+            speaker: HUMAN_HOST_PARTICIPANT_ID.to_string(),
+            speaker_name: HUMAN_HOST_DISPLAY_NAME.to_string(),
+            target: payload.mentions.first().cloned(),
+            reply_to_post_id: payload.reply_to_post_id,
+            mentions: payload.mentions,
+            body: payload.body.clone(),
+            raw_text: payload.body,
+            voice_snapshot: json!({ "engine": "none", "voice_id": "" }),
+            speech_enabled: false,
+            prefix_decision: "direct_post".to_string(),
+            detected_first_line: String::new(),
+            round: 1,
+            idempotency_key: None,
+            is_demo: false,
+            source_kind: "direct".to_string(),
+        })?;
+        let _ = app.emit("stage:post_added", &post);
+        return Ok(post);
+    }
+
+    if !state.demo_mode {
+        return Err(
+            "FORBIDDEN: 通常モードでは他参加者名での手動投稿はできません（あなた（司会）として投稿してください）"
+                .to_string(),
+        );
+    }
+
+    // --demo 起動時でも外部 AI・マスコット名でのなりすまし投稿は禁止し、ローカルデモ参加者のみ許可
+    {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let Some(p) = reg.get(&payload.speaker_id) else {
+            return Err(format!("参加者が見つかりません: {}", payload.speaker_id));
+        };
+        if p.client_kind != ClientKind::LocalDemo {
+            return Err(
+                "FORBIDDEN: 外部 AI・マスコット名での手動投稿はできません（なりすまし防止）"
+                    .to_string(),
+            );
+        }
+    }
+
     post_and_enqueue(
         &app,
         &state.store,
@@ -1558,6 +1630,9 @@ fn start_demo_dialogue(
     thread_id: String,
     topic: String,
 ) -> Result<(), String> {
+    if !state.demo_mode {
+        return Err("デモ掛け合いは --demo オプション起動時のみ利用できます".to_string());
+    }
     if state.relay.is_running() {
         return Err("リレー会話が進行中です。停止してから実行してください。".to_string());
     }
@@ -1810,12 +1885,21 @@ fn report_speech_result(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let demo_mode = parse_demo_mode_flag(std::env::args().skip(1));
     let app = tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let store = ConversationStore::new(default_threads_dir());
             let avatar_cache = AvatarCacheStore::new(default_avatar_cache_dir());
-            let mut reg_init = ParticipantRegistry::with_m1_default_duo();
-            let mut adp_init = AdapterStore::with_m1_demo_duo();
+            let mut reg_init = if demo_mode {
+                ParticipantRegistry::with_m1_default_duo()
+            } else {
+                ParticipantRegistry::new()
+            };
+            let mut adp_init = if demo_mode {
+                AdapterStore::with_m1_demo_duo()
+            } else {
+                AdapterStore::new()
+            };
 
             // ユーザーが明示的にローカル保存したマスコット接続（persist_token=true）を復元
             for cfg in AdapterStore::load_persisted_configs(&default_adapters_path()) {
@@ -1960,6 +2044,7 @@ pub fn run() {
                     turn_hub: Some(turn_hub),
                     presence_ttl_secs: 30,
                     pacer_config: RatePacerConfig::production(),
+                    demo_mode,
                 },
                 Arc::new(move |ev: McpServerEvent| match ev {
                     McpServerEvent::ParticipantUpdated(p) => {
@@ -2046,6 +2131,7 @@ pub fn run() {
                 mcp_handle: Arc::new(Mutex::new(mcp_started)),
                 demo_stop_tx: Arc::new(Mutex::new(None)),
                 active_demo_thread_id: Arc::new(Mutex::new(None)),
+                demo_mode,
             });
             Ok(())
         })
@@ -2118,4 +2204,29 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_demo_mode_flag_requires_exact_demo_arg() {
+        assert!(!parse_demo_mode_flag::<Vec<&str>, _>(vec![]));
+        assert!(!parse_demo_mode_flag(["--dev", "--demo=false", "demo"]));
+        assert!(parse_demo_mode_flag(["--demo"]));
+        assert!(parse_demo_mode_flag(["--other", "--demo"]));
+    }
+
+    #[test]
+    fn collect_participant_visual_meta_always_includes_human_host_fallback() {
+        let reg = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let meta = collect_participant_visual_meta(&reg);
+        let human = meta
+            .get(HUMAN_HOST_PARTICIPANT_ID)
+            .expect("p_human visual meta must exist even with 0 registered participants");
+        assert_eq!(human.avatar_label, "あ");
+        assert_eq!(human.accent_color, "#0ea5e9");
+        assert!(human.voice_id.is_empty());
+    }
 }

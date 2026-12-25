@@ -260,6 +260,7 @@ export interface BackgroundItem {
 export interface StageCapabilitiesResponse {
   schema_version: number;
   runtime_mode: string;
+  demo_mode?: boolean;
   capabilities: {
     scene_http_api: boolean;
     diary_http_api?: boolean;
@@ -479,6 +480,7 @@ export interface InitialStateResponse {
   mascot_adapters: MascotAdapterPublicInfo[];
   active_mascot_leases?: string[];
   demo_running: boolean;
+  demo_mode?: boolean;
 }
 
 export interface TimelineParticipant {

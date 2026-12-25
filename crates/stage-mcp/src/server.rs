@@ -128,6 +128,7 @@ pub struct McpServerConfig {
     pub turn_hub: Option<PullTurnHub>,
     pub presence_ttl_secs: i64,
     pub pacer_config: RatePacerConfig,
+    pub demo_mode: bool,
 }
 
 impl Default for McpServerConfig {
@@ -142,6 +143,7 @@ impl Default for McpServerConfig {
             turn_hub: None,
             presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
             pacer_config: RatePacerConfig::production(),
+            demo_mode: false,
         }
     }
 }
@@ -222,6 +224,7 @@ struct ServerContext {
     turn_hub: PullTurnHub,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
+    demo_mode: bool,
     sink: McpEventSink,
 }
 
@@ -339,6 +342,7 @@ pub async fn start_mcp_http_server(
         turn_hub,
         pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
         pacer_config: config.pacer_config,
+        demo_mode: config.demo_mode,
         sink: Arc::clone(&sink),
     };
 
@@ -779,6 +783,7 @@ async fn handle_ui_api(
             &json!({
                 "schema_version": 2,
                 "runtime_mode": "local_tauri",
+                "demo_mode": ctx.demo_mode,
                 "capabilities": {
                     "scene_http_api": true,
                     "diary_http_api": true,
@@ -2521,6 +2526,7 @@ mod tests {
                     window: Duration::from_secs(60),
                     max_per_window: 2,
                 },
+                demo_mode: false,
             },
             Arc::new(move |ev| {
                 ev_clone.lock().unwrap().push(ev);
@@ -3192,6 +3198,7 @@ mod tests {
                 turn_hub: Some(turn_hub.clone()),
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
+                demo_mode: false,
             },
             Arc::new(move |ev| {
                 ev_clone.lock().unwrap().push(ev);

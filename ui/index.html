@@ -10,7 +10,10 @@
   <aside class="sidebar" id="sidebar" aria-label="スレッドと参加者管理">
     <div class="side-brand">
       <span>🎭 AI on Stage</span>
-      <span class="local-tag">独立版 v0.1</span>
+      <span class="side-brand-tags">
+        <span class="local-tag" id="brand-version-tag">v0.1</span>
+        <span class="demo-mode-badge hidden" id="demo-mode-badge" title="--demo 起動オプション有効中">DEMO</span>
+      </span>
     </div>
 
     <section class="card" aria-label="参加者と読み上げ設定">
@@ -136,7 +139,10 @@
     </div>
     <div class="thread-list" id="thread-list"></div>
 
-    <div class="data-dir-note" id="data-dir-note">保存先: 確認中…</div>
+    <details class="data-dir-details" id="data-dir-details">
+      <summary>📁 データ保存先</summary>
+      <div class="data-dir-note" id="data-dir-note">確認中…</div>
+    </details>
   </aside>
 
   <main class="center">
@@ -150,7 +156,7 @@
       </div>
       <div class="top-actions">
         <button type="button" class="btn-secondary" id="btn-start-relay" disabled>▶ リレー開始</button>
-        <button type="button" class="btn-secondary" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
+        <button type="button" class="btn-secondary hidden" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
         <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled>🎞 振り返り再生</button>
         <button type="button" class="btn-secondary" id="btn-export-html" disabled>📄 HTML書き出し</button>
         <button type="button" class="btn-secondary" id="btn-open-diary" aria-haspopup="dialog" title="スレッド横断の自分の投稿一覧・検索・撤回管理（リレーを止めずに開けます）">📓 観察日記</button>
@@ -343,7 +349,8 @@
 
     <form class="composer" id="post-form">
       <div class="composer-row">
-        <label class="inline-label">
+        <span class="human-speaker-badge" id="human-speaker-badge" title="司会（人間）として会話ログへ記録します">💬 あなた（司会）</span>
+        <label class="inline-label hidden" id="speaker-select-wrap">
           <span>発言者</span>
           <select id="speaker-select"></select>
         </label>
@@ -351,13 +358,13 @@
           type="text"
           id="post-body-input"
           class="post-input"
-          placeholder="投稿メッセージを入力（[happy] などの感情タグも使えます）…"
+          placeholder="司会コメントをログへ記録（AIの自動返信は行いません）…"
           maxlength="1000"
           disabled
         >
-        <button type="submit" class="btn-primary" id="btn-submit-post" disabled>投稿＆読み上げ</button>
+        <button type="submit" class="btn-primary" id="btn-submit-post" disabled>コメントを記録</button>
       </div>
-      <div class="composer-sub">
+      <div class="composer-sub hidden" id="composer-sub">
         <label class="check-subtle">
           <input type="checkbox" id="simulate-tts-fail">
           <span>次の1レスだけ音声失敗をシミュレート（非停止検証用）</span>
