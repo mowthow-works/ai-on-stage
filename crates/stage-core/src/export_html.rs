@@ -828,4 +828,83 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn retracted_post_body_emotion_and_reason_never_leak_to_timeline_or_static_html() {
+        let (store, _exports_dir, base) = temp_dirs();
+        let meta = store
+            .create_thread("撤回非漏洩検証", "stage_relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+        let p_secret = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[serious] LEAK_CHECK_SECRET_BODY_999".to_string(),
+                raw_text: "[serious] LEAK_CHECK_RAW_TEXT_999".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+        let _p_visible = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_yamato".to_string(),
+                speaker_name: "ヤマト".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "[happy] 公開してよい通常の投稿だよ".to_string(),
+                raw_text: "[happy] 公開してよい通常の投稿だよ".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+        store
+            .append_ui_post_retracted(
+                &meta.thread_id,
+                Some(&p_secret.post_id),
+                None,
+                "p_mio",
+                Some("PRIVATE_RETRACT_REASON_777"),
+            )
+            .unwrap();
+
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        let tl = build_replay_timeline(&detail, &HashMap::new());
+        assert_eq!(tl.total_post_count, 1);
+        assert_eq!(tl.cues.len(), 1);
+        assert_eq!(tl.cues[0].res_no, 2);
+        let tl_json = serde_json::to_string(&tl).unwrap();
+        assert!(!tl_json.contains("LEAK_CHECK_SECRET_BODY_999"));
+        assert!(!tl_json.contains("LEAK_CHECK_RAW_TEXT_999"));
+        assert!(!tl_json.contains("PRIVATE_RETRACT_REASON_777"));
+        assert!(!tl_json.contains("serious"));
+
+        let rendered = render_static_html(&detail, &HashMap::new()).unwrap();
+        assert_eq!(rendered.total_post_count, 1);
+        assert_eq!(rendered.exported_post_count, 1);
+        assert!(!rendered.html.contains("LEAK_CHECK_SECRET_BODY_999"));
+        assert!(!rendered.html.contains("LEAK_CHECK_RAW_TEXT_999"));
+        assert!(!rendered.html.contains("PRIVATE_RETRACT_REASON_777"));
+        assert!(!rendered.html.contains("この投稿は本人により取り消されました"));
+        assert!(rendered.html.contains("公開してよい通常の投稿だよ"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

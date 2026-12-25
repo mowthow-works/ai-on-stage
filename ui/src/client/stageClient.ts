@@ -2,6 +2,9 @@ import { DEFAULT_LOG_PANEL_LAYOUT } from "../scene/layout";
 import type {
   BackgroundItem,
   BackgroundKind,
+  DiaryQueryParams,
+  DiaryRetractResponse,
+  DiarySearchResponse,
   SavedSceneLayout,
   SceneChangedRecord,
   SceneState,
@@ -424,6 +427,72 @@ export class StageClient {
       }
       cache.delete(oldestKey);
     }
+  }
+
+  async queryDiaryPosts(params: DiaryQueryParams): Promise<DiarySearchResponse> {
+    const qs = new URLSearchParams();
+    if (params.participant_id && params.participant_id !== "all") {
+      qs.set("participant_id", params.participant_id);
+    }
+    if (params.q && params.q.trim()) {
+      qs.set("q", params.q.trim());
+    }
+    if (params.emotion && params.emotion !== "all") {
+      qs.set("emotion", params.emotion);
+    }
+    if (params.date_from) {
+      qs.set("date_from", params.date_from);
+    }
+    if (params.date_to) {
+      qs.set("date_to", params.date_to);
+    }
+    if (params.include_retracted) {
+      qs.set("include_retracted", "true");
+    }
+    if (typeof params.limit === "number" && params.limit > 0) {
+      qs.set("limit", String(params.limit));
+    }
+    if (typeof params.offset === "number" && params.offset > 0) {
+      qs.set("offset", String(params.offset));
+    }
+    const querySuffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await fetch(`${this.apiBaseUrl}/api/v1/diary/posts${querySuffix}`, {
+      method: "GET",
+      headers: this.authHeaders(),
+    });
+    const json = (await res.json().catch(() => ({}))) as DiarySearchResponse & {
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(json.error || `観察日記の取得に失敗しました (HTTP ${res.status})`);
+    }
+    return json;
+  }
+
+  async retractDiaryPost(
+    threadId: string,
+    postId: string,
+    actorParticipantId: string,
+    reason?: string,
+  ): Promise<DiaryRetractResponse> {
+    const res = await fetch(
+      `${this.apiBaseUrl}/api/v1/threads/${encodeURIComponent(threadId)}/posts/${encodeURIComponent(postId)}/retract`,
+      {
+        method: "POST",
+        headers: this.authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          actor_participant_id: actorParticipantId,
+          reason: reason?.trim() ? reason.trim() : null,
+        }),
+      },
+    );
+    const json = (await res.json().catch(() => ({}))) as DiaryRetractResponse & {
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(json.error || `投稿の撤回に失敗しました (HTTP ${res.status})`);
+    }
+    return json;
   }
 
   dispose(): void {

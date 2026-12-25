@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { computeLipSyncEnvelope } from "../../ui/src/audio/envelope";
 import { processAvatarRgbaCutout } from "../../ui/src/avatar/cutout";
 import {
+  canRetractDiaryItem,
+  computeDiaryDateRange,
+  formatDiarySummaryText,
+} from "../../ui/src/diary/helpers";
+import {
   formatPartialFallbackReason,
   runSentencePlaybackPipeline,
   summarizeSegmentError,
@@ -699,5 +704,52 @@ describe("Issue #10 resident bust display & safe background cutout", () => {
     // 立ち絵なし（デモ等）は常にcircle
     expect(resolveEffectiveCastDisplayMode("bust", false, false)).toBe("circle");
     expect(resolveEffectiveCastDisplayMode("auto", false, false)).toBe("circle");
+  });
+});
+
+describe("Issue #8 observation diary helpers (date presets, retract guard, summary)", () => {
+  it("computes local date ranges for all/today/7d/30d presets accurately", () => {
+    const fixedNow = new Date(2026, 11, 25, 12, 0, 0); // 2026-12-25
+    expect(computeDiaryDateRange("all", fixedNow)).toEqual({ dateFrom: "", dateTo: "" });
+    expect(computeDiaryDateRange("today", fixedNow)).toEqual({
+      dateFrom: "2026-12-25",
+      dateTo: "2026-12-25",
+    });
+    expect(computeDiaryDateRange("7d", fixedNow)).toEqual({
+      dateFrom: "2026-12-19",
+      dateTo: "2026-12-25",
+    });
+    expect(computeDiaryDateRange("30d", fixedNow)).toEqual({
+      dateFrom: "2026-11-26",
+      dateTo: "2026-12-25",
+    });
+  });
+
+  it("allows retract button ONLY for own un-retracted local posts in mine mode", () => {
+    const ownLocal = { speaker: "p_mio", retracted: false, can_retract_from_ui: true };
+    const ownRetracted = { speaker: "p_mio", retracted: true, can_retract_from_ui: false };
+    const otherLocal = { speaker: "p_yamato", retracted: false, can_retract_from_ui: true };
+    const externalMascot = { speaker: "m_lucky", retracted: false, can_retract_from_ui: false };
+
+    expect(canRetractDiaryItem(ownLocal, "mine", "p_mio")).toBe(true);
+    expect(canRetractDiaryItem(ownLocal, "all", "p_mio")).toBe(false);
+    expect(canRetractDiaryItem(ownRetracted, "mine", "p_mio")).toBe(false);
+    expect(canRetractDiaryItem(otherLocal, "mine", "p_mio")).toBe(false);
+    expect(canRetractDiaryItem(externalMascot, "mine", "m_lucky")).toBe(false);
+  });
+
+  it("formats diary summary accurately with retracted visibility state", () => {
+    const hidden = formatDiarySummaryText(
+      { total_matched: 5, total_active: 5, total_retracted: 2, scanned_threads: 3 },
+      false,
+    );
+    expect(hidden).toContain("該当 5件");
+    expect(hidden).toContain("撤回済 2件は非表示");
+
+    const shown = formatDiarySummaryText(
+      { total_matched: 7, total_active: 5, total_retracted: 2, scanned_threads: 3 },
+      true,
+    );
+    expect(shown).toContain("うち撤回済 2件表示中");
   });
 });
