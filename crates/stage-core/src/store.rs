@@ -1752,6 +1752,7 @@ mod tests {
                     y_pct: 0.90,
                     scale: 1.15,
                     z_index: 3,
+                    display_mode: "circle".to_string(),
                 }],
                 log_layout: crate::scene_layouts::LogPanelLayout {
                     mode: "dock_left".to_string(),
@@ -1785,6 +1786,7 @@ mod tests {
                     y_pct: 0.90,
                     scale: 1.15,
                     z_index: 3,
+                    display_mode: "circle".to_string(),
                 }],
                 log_layout: crate::scene_layouts::LogPanelLayout {
                     mode: "dock_left".to_string(),

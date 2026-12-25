@@ -185,6 +185,7 @@ export type DimOverride = "auto" | "light" | "strong" | "off";
 export type BlurOverride = "off" | "light" | "strong";
 export type SpeechDisplayMode = "bubble" | "subtitle";
 export type CastLayoutPreset = "auto_even" | "auto_spotlight" | "custom";
+export type CastDisplayMode = "auto" | "bust" | "circle";
 export type LogPanelMode = "dock_right" | "dock_left" | "dock_bottom" | "floating";
 export type LogDrawerPlacement = "right" | "bottom";
 
@@ -195,6 +196,7 @@ export interface CastPlacement {
   y_pct: number;
   scale: number;
   z_index: number;
+  display_mode?: CastDisplayMode;
 }
 
 export interface LogPanelLayout {

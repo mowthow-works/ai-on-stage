@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
+import { AvatarCutoutManager } from "./avatar/cutout";
 import { DEFAULT_SCENE_STATE, probeVideoPlayability, StageClient } from "./client/stageClient";
 import {
   computeExternalJoinSummary,
@@ -13,7 +14,7 @@ import {
   findActiveCueIndex,
   findSeekTargetCueIndex,
   formatReplayTime,
-  resolveAvatarSpriteUrl,
+  resolveAvatarSpriteEntry,
   resolveSceneAtMs,
   sampleLipSyncLevel,
 } from "./replay/helpers";
@@ -24,7 +25,9 @@ import {
   clampLogPanelLayout,
   DEFAULT_LOG_PANEL_LAYOUT,
   detectLogDockZone,
+  normalizeCastDisplayMode,
   resolveCastPlacements,
+  resolveEffectiveCastDisplayMode,
   round3,
   sceneKeyFromState,
   snapPctToGrid,
@@ -47,6 +50,7 @@ import type {
   BackgroundKind,
   BlurOverride,
   CapabilityApprovalRequestEvent,
+  CastDisplayMode,
   CastLayoutPreset,
   CastPlacement,
   DimOverride,
@@ -355,6 +359,7 @@ const els = {
   btnCastScaleUp: document.getElementById("btn-cast-scale-up") as HTMLButtonElement,
   btnCastZDown: document.getElementById("btn-cast-z-down") as HTMLButtonElement,
   btnCastZUp: document.getElementById("btn-cast-z-up") as HTMLButtonElement,
+  castDisplayModeGroup: document.getElementById("cast-display-mode-group") as HTMLElement,
   sceneLogModeGroup: document.getElementById("scene-log-mode-group") as HTMLElement,
   btnSceneReset: document.getElementById("btn-scene-reset") as HTMLButtonElement,
   sceneEditError: document.getElementById("scene-edit-error") as HTMLElement,
@@ -419,6 +424,7 @@ const els = {
 
 const EMOTION_IDLE_RESET_MS = 1200;
 const emotionResetTimers = new Map<string, number>();
+const avatarCutoutManager = new AvatarCutoutManager();
 
 function clearEmotionResetTimer(speakerId: string): void {
   const existing = emotionResetTimers.get(speakerId);
@@ -727,6 +733,75 @@ function releaseStageBgVideo(): void {
   }
 }
 
+function resolveParticipantSpriteDisplay(
+  participantId: string,
+  requestedMode?: CastDisplayMode,
+): {
+  effectiveMode: "bust" | "circle";
+  spriteUrl: string | null;
+  hasSprites: boolean;
+  cutoutUnsuitable: boolean;
+} {
+  const entry = state.avatarSprites.get(participantId);
+  if (!entry || entry.sprites.length === 0) {
+    return {
+      effectiveMode: "circle",
+      spriteUrl: null,
+      hasSprites: false,
+      cutoutUnsuitable: false,
+    };
+  }
+  const level = state.lipSyncLevels[participantId] ?? 0;
+  const emo = state.participantEmotions[participantId] ?? "neutral";
+  const sprite = resolveAvatarSpriteEntry(entry.sprites, emo, level);
+  if (!sprite) {
+    return {
+      effectiveMode: "circle",
+      spriteUrl: null,
+      hasSprites: false,
+      cutoutUnsuitable: false,
+    };
+  }
+  const normalizedReq = normalizeCastDisplayMode(requestedMode);
+  if (normalizedReq === "circle") {
+    return {
+      effectiveMode: "circle",
+      spriteUrl: sprite.data_url,
+      hasSprites: true,
+      cutoutUnsuitable: false,
+    };
+  }
+
+  const cached = avatarCutoutManager.ensureCutout(
+    participantId,
+    entry.revision,
+    sprite.emotion,
+    sprite.mouth,
+    sprite.data_url,
+    () => {
+      applyCastPlacementsToDom();
+      updateMouthSvgs();
+    },
+  );
+  if (!cached) {
+    // 初回 1 枚目の切り抜き計算中（~15ms）は白い四角のチラつきを避けるため一時的に円形を維持
+    return {
+      effectiveMode: "circle",
+      spriteUrl: sprite.data_url,
+      hasSprites: true,
+      cutoutUnsuitable: false,
+    };
+  }
+  const unsuitable = cached.status === "unsuitable_opaque";
+  const effectiveMode = resolveEffectiveCastDisplayMode(normalizedReq, true, unsuitable);
+  return {
+    effectiveMode,
+    spriteUrl: effectiveMode === "bust" ? cached.url : sprite.data_url,
+    hasSprites: true,
+    cutoutUnsuitable: unsuitable,
+  };
+}
+
 function applyCastPlacementsToDom(): void {
   const effective = getEffectiveStageParticipants();
   const seen = new Set<string>();
@@ -754,6 +829,16 @@ function applyCastPlacementsToDom(): void {
       card.style.setProperty("--cast-scale", String(pl.scale));
       card.style.setProperty("--cast-z", String(pl.z_index));
     }
+    const reqMode = normalizeCastDisplayMode(pl?.display_mode);
+    const displayInfo = resolveParticipantSpriteDisplay(pid, reqMode);
+    card.dataset.requestedDisplayMode = reqMode;
+    card.dataset.displayMode = displayInfo.effectiveMode;
+    card.classList.toggle("mode-bust", displayInfo.effectiveMode === "bust");
+    card.classList.toggle("mode-circle", displayInfo.effectiveMode === "circle");
+    const img = card.querySelector<HTMLImageElement>(".avatar-sprite-img");
+    if (img && displayInfo.spriteUrl && img.src !== displayInfo.spriteUrl) {
+      img.src = displayInfo.spriteUrl;
+    }
     card.classList.toggle("is-selected", Boolean(state.editMode && state.selectedCastId === pid));
   }
 
@@ -761,9 +846,33 @@ function applyCastPlacementsToDom(): void {
   const selParticipant = unique.find((p) => p.participant_id === selPid);
   const selPlacement = selPid ? pMap.get(selPid) : null;
   if (selParticipant && selPlacement) {
-    els.selectedCastName.textContent = `選択: ${selParticipant.display_name} (${Math.round(selPlacement.scale * 100)}% / Z:${selPlacement.z_index})`;
+    const reqMode = normalizeCastDisplayMode(selPlacement.display_mode);
+    const selDisplay = resolveParticipantSpriteDisplay(selParticipant.participant_id, reqMode);
+    const modeTag = selDisplay.effectiveMode === "bust" ? "住人" : "円形";
+    els.selectedCastName.textContent = `選択: ${selParticipant.display_name} (${modeTag} / ${Math.round(selPlacement.scale * 100)}% / Z:${selPlacement.z_index})`;
+
+    const modeBtns = els.castDisplayModeGroup.querySelectorAll<HTMLButtonElement>("[data-cast-display-mode]");
+    for (const btn of modeBtns) {
+      const m = btn.dataset.castDisplayMode as CastDisplayMode | undefined;
+      btn.classList.toggle("active", m === reqMode);
+      if (m === "bust") {
+        btn.disabled = !selDisplay.hasSprites || selDisplay.cutoutUnsuitable;
+        btn.title = !selDisplay.hasSprites
+          ? "立ち絵なし参加者は円形固定です"
+          : selDisplay.cutoutUnsuitable
+            ? "この画像は自動切り抜き不適合のため円形表示に固定されています"
+            : "円形から飛び出した上半身住人表示（足元影付き）";
+      } else {
+        btn.disabled = false;
+      }
+    }
   } else {
     els.selectedCastName.textContent = "選択: なし";
+    const modeBtns = els.castDisplayModeGroup.querySelectorAll<HTMLButtonElement>("[data-cast-display-mode]");
+    for (const btn of modeBtns) {
+      btn.classList.toggle("active", btn.dataset.castDisplayMode === "auto");
+      btn.disabled = true;
+    }
   }
 }
 
@@ -1069,6 +1178,26 @@ function mutateSelectedCast(mutator: (p: CastPlacement) => CastPlacement): void 
   );
   updateLiveScene({
     layout_preset: "custom",
+    cast_placements: nextPlacements,
+  });
+}
+
+function mutateSelectedCastDisplayMode(mode: CastDisplayMode): void {
+  if (state.replay.active) return;
+  const current = getCurrentResolvedCastPlacements();
+  if (current.length === 0) return;
+  const targetId =
+    state.selectedCastId && current.some((c) => c.participant_id === state.selectedCastId)
+      ? state.selectedCastId
+      : current[0].participant_id;
+  state.selectedCastId = targetId;
+  const nextPlacements = current.map((p) =>
+    p.participant_id === targetId
+      ? clampCastPlacement({ ...p, display_mode: normalizeCastDisplayMode(mode) })
+      : p,
+  );
+  // 自動配置プリセット（等分・スポット）を崩さずに表示形式だけを保存・記録する
+  updateLiveScene({
     cast_placements: nextPlacements,
   });
 }
@@ -1621,6 +1750,7 @@ function updateStageStatusOnly(): void {
 
 async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
   if (!p.manifest.has_avatar_sprites) {
+    avatarCutoutManager.clearParticipant(p.participant_id);
     if (state.avatarSprites.delete(p.participant_id)) {
       state.renderedStageKey = "";
       renderStage();
@@ -1636,9 +1766,38 @@ async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
     const sprites = await invoke<AvatarSpriteDataUrl[]>("get_participant_avatars", {
       participantId: p.participant_id,
     });
+    avatarCutoutManager.clearParticipant(p.participant_id);
     state.avatarSprites.set(p.participant_id, { revision: rev, sprites });
     state.renderedStageKey = "";
     renderStage();
+    if (sprites.length > 0) {
+      const currentEmo = state.participantEmotions[p.participant_id] ?? "neutral";
+      const currentLevel = state.lipSyncLevels[p.participant_id] ?? 0;
+      const firstSprite = resolveAvatarSpriteEntry(sprites, currentEmo, currentLevel);
+      if (firstSprite) {
+        // 表示中の 1 枚を最優先で切り抜き、残りの感情・口パクフレームは裏で 1 枚ずつ温める
+        avatarCutoutManager.ensureCutout(
+          p.participant_id,
+          rev,
+          firstSprite.emotion,
+          firstSprite.mouth,
+          firstSprite.data_url,
+          () => {
+            applyCastPlacementsToDom();
+            updateMouthSvgs();
+          },
+        );
+      }
+      avatarCutoutManager.scheduleBackgroundWarmup(
+        p.participant_id,
+        rev,
+        sprites,
+        currentEmo,
+        () => {
+          updateMouthSvgs();
+        },
+      );
+    }
   } catch {
     // キャッシュ取得失敗時は SVG フォールバックを維持
   }
@@ -1672,17 +1831,13 @@ function renderStage(): void {
   for (const p of effective) {
     const { text: statusLabel, isSpeaking } = getStageStatusText(p);
     const card = document.createElement("div");
-    card.className = `stage-card${isSpeaking ? " speaking" : ""}`;
+    card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}`;
     card.style.setProperty("--card-accent", p.manifest.accent_color || "#38bdf8");
     card.dataset.participantId = p.participant_id;
+    card.dataset.displayMode = "circle";
 
-    const spriteEntry = state.avatarSprites.get(p.participant_id);
-    const level = state.lipSyncLevels[p.participant_id] ?? 0;
-    const emo = state.participantEmotions[p.participant_id] ?? "neutral";
-    const spriteUrl =
-      spriteEntry && spriteEntry.sprites.length > 0
-        ? resolveAvatarSpriteUrl(spriteEntry.sprites, emo, level)
-        : null;
+    const displayInfo = resolveParticipantSpriteDisplay(p.participant_id, "auto");
+    const spriteUrl = displayInfo.spriteUrl;
 
     const avatarInnerHtml = spriteUrl
       ? `<img class="avatar-sprite-img" data-sprite-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(spriteUrl)}" alt="${escapeHtml(p.display_name)}">`
@@ -1718,8 +1873,11 @@ function renderStage(): void {
         <div class="char-bubble-text"></div>
       </div>
       <div class="stage-avatar">
-        ${avatarInnerHtml}
+        <div class="stage-avatar-mask">
+          ${avatarInnerHtml}
+        </div>
       </div>
+      <div class="stage-ground-shadow" aria-hidden="true"></div>
       <div class="stage-card-info">
         <div class="stage-card-name">
           <span class="stage-card-dot"></span>
@@ -1772,13 +1930,16 @@ function updateMouthSvgs(): void {
   for (const img of imgs) {
     const pid = img.dataset.spriteFor;
     if (!pid) continue;
-    const entry = state.avatarSprites.get(pid);
-    if (!entry || entry.sprites.length === 0) continue;
-    const level = state.lipSyncLevels[pid] ?? 0;
-    const emo = state.participantEmotions[pid] ?? "neutral";
-    const nextUrl = resolveAvatarSpriteUrl(entry.sprites, emo, level);
-    if (nextUrl && img.src !== nextUrl) {
-      img.src = nextUrl;
+    const card = img.closest<HTMLElement>(".stage-card");
+    const reqMode = normalizeCastDisplayMode(card?.dataset.requestedDisplayMode);
+    const displayInfo = resolveParticipantSpriteDisplay(pid, reqMode);
+    if (card) {
+      card.dataset.displayMode = displayInfo.effectiveMode;
+      card.classList.toggle("mode-bust", displayInfo.effectiveMode === "bust");
+      card.classList.toggle("mode-circle", displayInfo.effectiveMode === "circle");
+    }
+    if (displayInfo.spriteUrl && img.src !== displayInfo.spriteUrl) {
+      img.src = displayInfo.spriteUrl;
     }
   }
 }
@@ -2779,6 +2940,7 @@ function bindEvents(): void {
     if (!pid) return;
     try {
       await invoke("remove_mascot_adapter", { participantId: pid });
+      avatarCutoutManager.clearParticipant(pid);
       state.avatarSprites.delete(pid);
       showNotice("マスコット接続と表示用キャッシュを解除しました");
     } catch (err) {
@@ -3145,6 +3307,14 @@ function bindEvents(): void {
   els.btnCastZUp.addEventListener("click", () =>
     mutateSelectedCast((p) => ({ ...p, z_index: p.z_index + 1 })),
   );
+
+  els.castDisplayModeGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-cast-display-mode]");
+    if (!btn || btn.disabled) return;
+    const mode = btn.dataset.castDisplayMode as CastDisplayMode | undefined;
+    if (!mode) return;
+    mutateSelectedCastDisplayMode(mode);
+  });
 
   els.sceneLogModeGroup.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-log-mode]");

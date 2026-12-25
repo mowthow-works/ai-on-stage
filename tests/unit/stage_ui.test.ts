@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { computeLipSyncEnvelope } from "../../ui/src/audio/envelope";
+import { processAvatarRgbaCutout } from "../../ui/src/avatar/cutout";
 import {
   formatPartialFallbackReason,
   runSentencePlaybackPipeline,
@@ -20,7 +21,9 @@ import {
   computeAutoCastPlacements,
   DEFAULT_LOG_PANEL_LAYOUT,
   detectLogDockZone,
+  normalizeCastDisplayMode,
   resolveCastPlacements,
+  resolveEffectiveCastDisplayMode,
   snapPctToGrid,
 } from "../../ui/src/scene/layout";
 import {
@@ -572,5 +575,129 @@ describe("Issue #9 sentence playback pipeline (TTFA prefetch, partial fallback, 
     expect(summarizeSegmentError(new Error("VOICEVOX engine synthesis failed"))).toBe(
       "VOICEVOX engine synthesis failed",
     );
+  });
+});
+
+describe("Issue #10 resident bust display & safe background cutout", () => {
+  function makeSolidRgba(w: number, h: number, r: number, g: number, b: number, a = 255): Uint8ClampedArray {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      buf[i * 4] = r;
+      buf[i * 4 + 1] = g;
+      buf[i * 4 + 2] = b;
+      buf[i * 4 + 3] = a;
+    }
+    return buf;
+  }
+
+  function fillRect(
+    buf: Uint8ClampedArray,
+    w: number,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    r: number,
+    g: number,
+    b: number,
+    a = 255,
+  ): void {
+    for (let y = y0; y < y1; y += 1) {
+      for (let x = x0; x < x1; x += 1) {
+        const off = (y * w + x) * 4;
+        buf[off] = r;
+        buf[off + 1] = g;
+        buf[off + 2] = b;
+        buf[off + 3] = a;
+      }
+    }
+  }
+
+  it("keeps native transparent PNGs untouched without mutating pixels", () => {
+    const w = 32;
+    const h = 32;
+    const buf = makeSolidRgba(w, h, 0, 0, 0, 0);
+    fillRect(buf, w, 8, 6, 24, 32, 80, 120, 200, 255);
+    const snapshot = new Uint8ClampedArray(buf);
+
+    const res = processAvatarRgbaCutout(buf, w, h);
+    expect(res.status).toBe("native_transparent");
+    expect(buf).toEqual(snapshot);
+  });
+
+  it("cuts out uniform white exterior while preserving enclosed white shirt/eyes inside dark outline", () => {
+    const w = 40;
+    const h = 40;
+    // 白背景のキャラ（外周白、濃い輪郭で囲まれた体、その内側に白いシャツ領域）
+    const buf = makeSolidRgba(w, h, 255, 255, 255, 255);
+    fillRect(buf, w, 10, 8, 30, 40, 30, 42, 70, 255); // 紺ジャケット＆濃い輪郭
+    fillRect(buf, w, 16, 22, 24, 36, 255, 255, 255, 255); // 内側の白いシャツ襟
+
+    const res = processAvatarRgbaCutout(buf, w, h);
+    expect(res.status).toBe("cutout_applied");
+    // 外周の白背景は透過化されている
+    expect(buf[3]).toBe(0); // (0, 0)
+    expect(buf[(5 * w + 38) * 4 + 3]).toBe(0);
+    // 輪郭内の紺色と内側の白いシャツは不透明のまま保護される
+    expect(buf[(12 * w + 20) * 4 + 3]).toBe(255);
+    expect(buf[(28 * w + 20) * 4 + 3]).toBe(255);
+  });
+
+  it("rejects over-transparent flood fill (>85%, e.g. silver hair/white outfit leak) and complex photos safely", () => {
+    const w = 40;
+    const h = 40;
+    // ほぼ全体が白に溶けてしまう極端ケース（透過率 > 85%）
+    const leaky = makeSolidRgba(w, h, 255, 255, 255, 255);
+    fillRect(leaky, w, 18, 18, 22, 22, 40, 40, 40, 255);
+    const leakyBefore = new Uint8ClampedArray(leaky);
+    const resLeaky = processAvatarRgbaCutout(leaky, w, h);
+    expect(resLeaky.status).toBe("unsuitable_opaque");
+    expect(leaky).toEqual(leakyBefore);
+
+    // 外周がランダムな複雑写真背景
+    const photo = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      photo[i * 4] = (i * 53) % 256;
+      photo[i * 4 + 1] = (i * 97) % 256;
+      photo[i * 4 + 2] = (i * 131) % 256;
+      photo[i * 4 + 3] = 255;
+    }
+    const resPhoto = processAvatarRgbaCutout(photo, w, h);
+    expect(resPhoto.status).toBe("unsuitable_opaque");
+  });
+
+  it("preserves per-participant display_mode across auto presets and falls back safely for non-sprite/unsuitable casts", () => {
+    const duo = [
+      { participant_id: "p_mio", display_name: "ミオ" },
+      { participant_id: "p_lucky", display_name: "ラッキー" },
+    ];
+    // 自動配置プリセット（auto_even）のままでも保存済み display_mode は引き継がれる
+    const resolved = resolveCastPlacements(duo, {
+      layout_preset: "auto_even",
+      cast_placements: [
+        {
+          participant_id: "old_lucky_id",
+          display_name_hint: "ラッキー",
+          x_pct: 0.7,
+          y_pct: 0.9,
+          scale: 1.0,
+          z_index: 2,
+          display_mode: "circle",
+        },
+      ],
+    });
+    expect(resolved[0].display_mode).toBe("auto");
+    expect(resolved[1].display_mode).toBe("circle");
+
+    expect(normalizeCastDisplayMode("BUST")).toBe("bust");
+    expect(normalizeCastDisplayMode("unknown")).toBe("auto");
+    // 立ち絵あり→auto/bustでbust、circleでcircle、切り抜き不適合時は安全にcircle
+    expect(resolveEffectiveCastDisplayMode("auto", true, false)).toBe("bust");
+    expect(resolveEffectiveCastDisplayMode("bust", true, false)).toBe("bust");
+    expect(resolveEffectiveCastDisplayMode("circle", true, false)).toBe("circle");
+    expect(resolveEffectiveCastDisplayMode("auto", true, true)).toBe("circle");
+    // 立ち絵なし（デモ等）は常にcircle
+    expect(resolveEffectiveCastDisplayMode("bust", false, false)).toBe("circle");
+    expect(resolveEffectiveCastDisplayMode("auto", false, false)).toBe("circle");
   });
 });
