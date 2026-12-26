@@ -30,7 +30,8 @@ use stage_participants::adapter::{
     DEFAULT_STAGE_LEASE_TTL_SECS, MAX_RENDER_DURATION_SECS, STAGE_LEASE_RENEW_INTERVAL_SECS,
 };
 use stage_participants::avatar_cache::{
-    build_custom_avatar_key, AvatarCacheStore, AvatarSpriteDataUrl, CustomAvatarInfo,
+    build_custom_avatar_key, decode_base64_bounded, AvatarCacheStore, AvatarSpriteDataUrl,
+    CustomAvatarInfo,
 };
 use stage_participants::discovery::{
     normalize_endpoint_key, scan_mascots_discovery_dir, NearbyMascotInfo,
@@ -38,6 +39,12 @@ use stage_participants::discovery::{
 use stage_participants::irodori_cpu::{
     probe_irodori_cpu, render_irodori_speech, IrodoriCpuProbeResult, ParticipantVoicePref,
     VoicePrefsState, VoicePrefsStore,
+};
+use stage_participants::irodori_voice_registry::{
+    cleanup_stale_temp_wavs, convert_and_prepare_reference_voice, inspect_reference_wav,
+    DeleteReferenceVoiceResult, EphemeralCleanupSummary, RegisterReferenceVoiceResult,
+    SystemWslVoiceExecutor, WavInspectionResult, WslIrodoriEnvInfo, WslVoiceExecutor,
+    MAX_REFERENCE_WAV_BYTES, RESTART_REQUIRED_ADD_NOTICE,
 };
 use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedStageManifest};
 use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
@@ -77,6 +84,7 @@ pub struct AppState {
     pub stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
     pub avatar_cache: AvatarCacheStore,
     pub voice_prefs: Arc<Mutex<VoicePrefsStore>>,
+    pub startup_voice_cleanup_notice: Arc<Mutex<Option<String>>>,
     pub exported_html_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub render_speech_limiter: Arc<Semaphore>,
     pub render_pacer: Arc<Mutex<ParticipantRatePacer>>,
@@ -336,6 +344,11 @@ async fn kick_participant(
     state
         .avatar_cache
         .remove_participant_cache(&departed.participant_id);
+    cleanup_participant_ephemeral_voices(
+        &app,
+        &state.voice_prefs,
+        &participant_voice_pref_key(&departed),
+    );
     let mut had_mascot_adapter = false;
     if let Ok(mut adp) = state.adapters.lock() {
         if let Some(m) = adp.get_mascot_adapter(&departed.participant_id) {
@@ -513,6 +526,84 @@ fn participant_voice_pref_key(p: &Participant) -> String {
         ClientKind::LocalDemo => "local_demo",
     };
     build_custom_avatar_key(kind_str, &p.participant_id, &p.display_name)
+}
+
+fn cleanup_participant_ephemeral_voices(
+    app: &AppHandle,
+    voice_prefs: &Arc<Mutex<VoicePrefsStore>>,
+    participant_key: &str,
+) {
+    let (summary, snap_opt) = {
+        let Ok(mut vp) = voice_prefs.lock() else {
+            return;
+        };
+        let summary = vp.cleanup_ephemeral_voices_for_participant(
+            participant_key,
+            &SystemWslVoiceExecutor,
+        );
+        let snap = if !summary.removed_voice_ids.is_empty() || !summary.failed_voice_ids.is_empty()
+        {
+            Some(vp.snapshot())
+        } else {
+            None
+        };
+        (summary, snap)
+    };
+    if let Some(snap) = snap_opt {
+        let _ = app.emit("stage:voice_prefs_updated", &snap);
+    }
+    if let Some(msg) = summary.notice {
+        let _ = app.emit("stage:notice", json!({ "message": msg }));
+    }
+}
+
+fn sync_participants_voice_engine_after_voice_change(
+    app: &AppHandle,
+    registry: &Arc<Mutex<ParticipantRegistry>>,
+    voice_prefs: &Arc<Mutex<VoicePrefsStore>>,
+) {
+    let Ok(vp) = voice_prefs.lock() else {
+        return;
+    };
+    let snap = vp.snapshot();
+    drop(vp);
+
+    let updated_list = {
+        let Ok(mut reg) = registry.lock() else {
+            return;
+        };
+        let current = reg.list();
+        let mut changed = false;
+        for p in current {
+            if p.manifest.voice_engine == "irodori_cpu" {
+                let key = participant_voice_pref_key(&p);
+                let still_irodori = snap
+                    .participants
+                    .get(&key)
+                    .map(|pref| pref.engine == "irodori_cpu")
+                    .unwrap_or(false);
+                if !still_irodori {
+                    let fallback_engine = if p.manifest.supports_render_voice {
+                        "mascot_render".to_string()
+                    } else {
+                        "chibi-tts".to_string()
+                    };
+                    let _ = reg.update_manifest(&p.participant_id, |m| {
+                        m.voice_engine = fallback_engine;
+                    });
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            Some(reg.list())
+        } else {
+            None
+        }
+    };
+    if let Some(list) = updated_list {
+        let _ = app.emit("stage:participants_replaced", &list);
+    }
 }
 
 fn enqueue_post_speech(
@@ -1215,8 +1306,17 @@ async fn remove_mascot_adapter(
         adp.remove(&participant_id);
         let _ = adp.save_persisted_adapters(&default_adapters_path());
     }
-    if let Ok(mut reg) = state.registry.lock() {
-        reg.remove_participant(&participant_id);
+    let removed_participant = state
+        .registry
+        .lock()
+        .ok()
+        .and_then(|mut reg| reg.remove_participant(&participant_id));
+    if let Some(ref departed) = removed_participant {
+        cleanup_participant_ephemeral_voices(
+            &app,
+            &state.voice_prefs,
+            &participant_voice_pref_key(departed),
+        );
     }
     let participants = state
         .registry
@@ -1988,6 +2088,225 @@ async fn render_irodori_cpu_speech(
 }
 
 #[tauri::command]
+async fn get_irodori_wsl_env() -> Result<WslIrodoriEnvInfo, String> {
+    tokio::task::spawn_blocking(|| SystemWslVoiceExecutor.detect_env())
+        .await
+        .map_err(|e| format!("WSL 環境検出タスクの実行に失敗しました: {}", e))
+}
+
+#[tauri::command]
+fn inspect_reference_voice_wav(wav_base64: String) -> Result<WavInspectionResult, String> {
+    let bytes = decode_base64_bounded(&wav_base64, MAX_REFERENCE_WAV_BYTES)?;
+    inspect_reference_wav(&bytes)
+}
+
+#[tauri::command]
+async fn register_irodori_reference_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    participant_id: String,
+    wav_base64: String,
+    retain_on_pc: bool,
+    rights_confirmed: bool,
+) -> Result<RegisterReferenceVoiceResult, String> {
+    let wav_bytes = decode_base64_bounded(&wav_base64, MAX_REFERENCE_WAV_BYTES)?;
+    let (participant_key, display_name, supports_render_voice) = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let p = reg
+            .get(&participant_id)
+            .ok_or_else(|| format!("参加者 {} が見つかりません", participant_id))?;
+        (
+            participant_voice_pref_key(p),
+            p.display_name.clone(),
+            p.manifest.supports_render_voice,
+        )
+    };
+    if supports_render_voice {
+        return Err("マスコット固有音声の参加者には irodori-cpu 参照音声を設定できません".to_string());
+    }
+
+    let temp_dir = std::env::temp_dir().join("aionstage_ref_wav_tmp");
+    let key_clone = participant_key.clone();
+    let label_clone = display_name.clone();
+
+    let (entry, inspection, env) = tokio::task::spawn_blocking(move || {
+        convert_and_prepare_reference_voice(
+            &SystemWslVoiceExecutor,
+            &temp_dir,
+            &wav_bytes,
+            &key_clone,
+            &label_clone,
+            retain_on_pc,
+            rights_confirmed,
+        )
+    })
+    .await
+    .map_err(|e| format!("参照音声変換タスクの実行に失敗しました: {}", e))??;
+
+    let (snapshot, updated_participant) = {
+        let mut vp = state
+            .voice_prefs
+            .lock()
+            .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+        vp.upsert_managed_voice(entry.clone())?;
+        let next_pref = ParticipantVoicePref {
+            engine: "irodori_cpu".to_string(),
+            mode: "reference_voice".to_string(),
+            voice_name: entry.voice_id.clone(),
+            voice_caption: String::new(),
+            model: String::new(),
+            speed: None,
+        };
+        let snap = vp.set_participant_pref(&participant_key, next_pref)?;
+
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let updated = reg
+            .update_manifest(&participant_id, |m| {
+                m.voice_engine = "irodori_cpu".to_string();
+            })
+            .ok();
+        (snap, updated)
+    };
+
+    if let Some(p) = updated_participant {
+        let _ = app.emit("stage:participant_updated", &p);
+    }
+    let _ = app.emit("stage:voice_prefs_updated", &snapshot);
+
+    let bin_disp = if env.binary_path.is_empty() {
+        "~/.local/bin/irodori-cpu".to_string()
+    } else {
+        env.binary_path
+    };
+    Ok(RegisterReferenceVoiceResult {
+        voice: entry,
+        inspection,
+        restart_notice: RESTART_REQUIRED_ADD_NOTICE.to_string(),
+        manual_serve_restart_hint: format!(
+            "{} serve irodori-tts-v5-mf --host 127.0.0.1 --port 8080",
+            bin_disp
+        ),
+    })
+}
+
+#[tauri::command]
+async fn delete_irodori_reference_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    voice_id: String,
+) -> Result<DeleteReferenceVoiceResult, String> {
+    let vp_arc = Arc::clone(&state.voice_prefs);
+    let vid = voice_id.clone();
+    let (res, snap) = tokio::task::spawn_blocking(move || {
+        let mut vp = vp_arc
+            .lock()
+            .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+        let res = vp.delete_managed_voice(&vid, &SystemWslVoiceExecutor)?;
+        Ok::<_, String>((res, vp.snapshot()))
+    })
+    .await
+    .map_err(|e| format!("参照音声削除タスクの実行に失敗しました: {}", e))??;
+
+    sync_participants_voice_engine_after_voice_change(&app, &state.registry, &state.voice_prefs);
+    let _ = app.emit("stage:voice_prefs_updated", &snap);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn cleanup_all_ephemeral_irodori_voices(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EphemeralCleanupSummary, String> {
+    let vp_arc = Arc::clone(&state.voice_prefs);
+    let (summary, snap) = tokio::task::spawn_blocking(move || {
+        let mut vp = vp_arc
+            .lock()
+            .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+        let summary = vp.cleanup_all_ephemeral_voices(&SystemWslVoiceExecutor);
+        Ok::<_, String>((summary, vp.snapshot()))
+    })
+    .await
+    .map_err(|e| format!("一時音声クリーンアップの実行に失敗しました: {}", e))??;
+
+    sync_participants_voice_engine_after_voice_change(&app, &state.registry, &state.voice_prefs);
+    let _ = app.emit("stage:voice_prefs_updated", &snap);
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn preview_irodori_reference_voice(
+    state: State<'_, AppState>,
+    participant_id: String,
+    voice_name: Option<String>,
+) -> Result<RenderedMascotSpeech, String> {
+    let (display_name, key) = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let p = reg
+            .get(&participant_id)
+            .ok_or_else(|| format!("参加者 {} が見つかりません", participant_id))?;
+        (p.display_name.clone(), participant_voice_pref_key(p))
+    };
+
+    let (endpoint_url, global_model, mut pref) = {
+        let vp = state
+            .voice_prefs
+            .lock()
+            .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+        let snap = vp.snapshot();
+        let pref = snap.participants.get(&key).cloned().unwrap_or_default();
+        (snap.irodori_cpu.endpoint_url, snap.irodori_cpu.model, pref)
+    };
+
+    if let Some(vn) = voice_name.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        pref.engine = "irodori_cpu".to_string();
+        pref.mode = "reference_voice".to_string();
+        pref.voice_name = vn.to_string();
+        pref.voice_caption.clear();
+    } else if pref.engine != "irodori_cpu" {
+        return Err("試聴する参照音声が選択されていません".to_string());
+    }
+
+    // Muse 設計: 試聴は自由文の実験場にせず、参加者名＋短い挨拶の固定フレーズとする
+    let fixed_phrase = format!(
+        "こんにちは、{}です。声のテストをしています。",
+        display_name.trim()
+    );
+
+    let _permit = state
+        .render_speech_limiter
+        .acquire()
+        .await
+        .map_err(|_| "render_speech_limiter closed".to_string())?;
+    render_irodori_speech(
+        &endpoint_url,
+        &global_model,
+        &pref,
+        &fixed_phrase,
+        "gentle",
+        45,
+    )
+    .await
+}
+
+#[tauri::command]
+fn take_startup_voice_cleanup_notice(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let mut guard = state
+        .startup_voice_cleanup_notice
+        .lock()
+        .map_err(|_| "startup_voice_cleanup_notice lock poisoned".to_string())?;
+    Ok(guard.take())
+}
+
+#[tauri::command]
 async fn render_mascot_speech(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2414,6 +2733,11 @@ fn set_human_participation(
             adp.remove(HUMAN_HOST_PARTICIPANT_ID);
         }
         if let Some(p) = removed {
+            cleanup_participant_ephemeral_voices(
+                &app,
+                &state.voice_prefs,
+                &participant_voice_pref_key(&p),
+            );
             let _ = app.emit(
                 "stage:participant_left",
                 json!({
@@ -3023,9 +3347,22 @@ pub fn run() {
                 .parent()
                 .map(|p| p.join("voice_prefs.json"))
                 .unwrap_or_else(|| PathBuf::from("voice_prefs.json"));
-            let voice_prefs = Arc::new(Mutex::new(VoicePrefsStore::load_or_default(
-                voice_prefs_path,
-            )));
+            let mut voice_prefs_store = VoicePrefsStore::load_or_default(voice_prefs_path);
+            // クラッシュ等で前回終了せず残った一時 WAV フォルダと一時利用の参照音声を起動時に自動掃除
+            let stale_wav_count =
+                cleanup_stale_temp_wavs(&std::env::temp_dir().join("aionstage_ref_wav_tmp"));
+            let startup_cleanup =
+                voice_prefs_store.cleanup_all_ephemeral_voices(&SystemWslVoiceExecutor);
+            let combined_notice = match (startup_cleanup.notice, stale_wav_count) {
+                (Some(msg), 0) => Some(msg),
+                (Some(msg), n) => Some(format!("{}（残留一時 WAV {} 件も削除しました）", msg, n)),
+                (None, n) if n > 0 => {
+                    Some(format!("前回の残留一時 WAV {} 件を起動時に削除しました。", n))
+                }
+                _ => None,
+            };
+            let startup_voice_cleanup_notice = Arc::new(Mutex::new(combined_notice));
+            let voice_prefs = Arc::new(Mutex::new(voice_prefs_store));
             let relay_speech_cfg = Arc::clone(&speech_config);
             let relay_voice_prefs = Arc::clone(&voice_prefs);
             let relay_audio = Arc::clone(&audio);
@@ -3091,6 +3428,8 @@ pub fn run() {
                         participant_id,
                         display_name,
                     } => {
+                        let key = build_custom_avatar_key("agent", &participant_id, &display_name);
+                        cleanup_participant_ephemeral_voices(&mcp_app, &mcp_voice_prefs, &key);
                         let _ = mcp_app.emit(
                             "stage:participant_left",
                             json!({
@@ -3151,6 +3490,7 @@ pub fn run() {
                 stage_leases,
                 avatar_cache,
                 voice_prefs,
+                startup_voice_cleanup_notice,
                 exported_html_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 render_speech_limiter: Arc::new(Semaphore::new(1)),
                 render_pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
@@ -3192,6 +3532,13 @@ pub fn run() {
             get_participant_voice_pref,
             set_participant_voice_pref,
             render_irodori_cpu_speech,
+            get_irodori_wsl_env,
+            inspect_reference_voice_wav,
+            register_irodori_reference_voice,
+            delete_irodori_reference_voice,
+            cleanup_all_ephemeral_irodori_voices,
+            preview_irodori_reference_voice,
+            take_startup_voice_cleanup_notice,
             render_mascot_speech,
             start_relay_conversation,
             set_human_participation,
@@ -3219,6 +3566,9 @@ pub fn run() {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.relay.request_stop();
                 state.audio.cancel_all("アプリ終了");
+                if let Ok(mut vp) = state.voice_prefs.lock() {
+                    let _ = vp.cleanup_all_ephemeral_voices(&SystemWslVoiceExecutor);
+                }
                 let pending_leaves: Vec<ActiveMascotLease> = state
                     .stage_leases
                     .lock()

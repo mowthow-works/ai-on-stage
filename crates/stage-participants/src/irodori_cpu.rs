@@ -6,6 +6,10 @@
 
 use crate::adapter::{validate_local_endpoint_url, ParsedLocalEndpoint, RenderedMascotSpeech};
 use crate::avatar_cache::encode_base64;
+use crate::irodori_voice_registry::{
+    validate_managed_wsl_voice_path, DeleteReferenceVoiceResult, EphemeralCleanupSummary,
+    ManagedReferenceVoice, WslVoiceExecutor, RESTART_REQUIRED_DELETE_NOTICE,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -93,6 +97,9 @@ pub struct VoicePrefsState {
     pub irodori_cpu: IrodoriCpuGlobalConfig,
     #[serde(default)]
     pub participants: HashMap<String, ParticipantVoicePref>,
+    /// 舞台から登録・管理している参照音声（`.voice.gguf`）のレジストリ（ローカル専用）
+    #[serde(default)]
+    pub managed_voices: Vec<ManagedReferenceVoice>,
 }
 
 fn default_schema_version() -> u32 {
@@ -105,6 +112,7 @@ impl Default for VoicePrefsState {
             schema_version: VOICE_PREFS_SCHEMA_VERSION,
             irodori_cpu: IrodoriCpuGlobalConfig::default(),
             participants: HashMap::new(),
+            managed_voices: Vec::new(),
         }
     }
 }
@@ -608,10 +616,14 @@ pub struct VoicePrefsStore {
 
 impl VoicePrefsStore {
     pub fn load_or_default(path: PathBuf) -> Self {
-        let state = fs::read_to_string(&path)
+        let mut state = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<VoicePrefsState>(&raw).ok())
             .unwrap_or_default();
+        // レジストリ改変対策: 不正パスを含む管理エントリは読み込み時に除外し削除処理へ渡さない
+        state
+            .managed_voices
+            .retain(|v| validate_managed_wsl_voice_path(&v.wsl_voice_path).is_ok());
         Self { path, state }
     }
 
@@ -670,6 +682,136 @@ impl VoicePrefsStore {
         }
         self.save()?;
         Ok(self.state.clone())
+    }
+
+    pub fn list_managed_voices(&self) -> Vec<ManagedReferenceVoice> {
+        self.state.managed_voices.clone()
+    }
+
+    pub fn upsert_managed_voice(
+        &mut self,
+        entry: ManagedReferenceVoice,
+    ) -> Result<VoicePrefsState, String> {
+        self.state
+            .managed_voices
+            .retain(|v| v.voice_id != entry.voice_id);
+        self.state.managed_voices.push(entry);
+        self.save()?;
+        Ok(self.state.clone())
+    }
+
+    /// 指定した管理済み参照音声を舞台から外し、WSL2 上の `.voice.gguf` ファイルも削除する。
+    /// ファイル削除に失敗した場合は、紐付けのみ外したうえで一時削除リトライ対象としてレジストリに残す。
+    pub fn delete_managed_voice(
+        &mut self,
+        voice_id: &str,
+        executor: &dyn WslVoiceExecutor,
+    ) -> Result<DeleteReferenceVoiceResult, String> {
+        let target_id = voice_id.trim();
+        let idx = self
+            .state
+            .managed_voices
+            .iter()
+            .position(|v| v.voice_id == target_id)
+            .ok_or_else(|| format!("管理対象の参照音声が見つかりません: {}", target_id))?;
+        let mut entry = self.state.managed_voices.remove(idx);
+
+        // 1. 参加者との紐付けを即座に外して保存（合成中の参照を先に切る）
+        self.state
+            .participants
+            .retain(|_, pref| pref.voice_name != entry.voice_id);
+        self.save()?;
+
+        // 2. WSL2 上の .voice.gguf ファイルを削除する
+        match executor.delete_voice_file(&entry.wsl_distro, &entry.wsl_voice_path) {
+            Ok(()) => Ok(DeleteReferenceVoiceResult {
+                voice_id: entry.voice_id,
+                file_deleted: true,
+                notice: RESTART_REQUIRED_DELETE_NOTICE.to_string(),
+                warning: None,
+            }),
+            Err(err) => {
+                // ファイル削除失敗時は次回起動時の自動掃除で再試行できるよう retain_on_pc=false で残す
+                entry.retain_on_pc = false;
+                self.state.managed_voices.push(entry.clone());
+                let _ = self.save();
+                Ok(DeleteReferenceVoiceResult {
+                    voice_id: entry.voice_id,
+                    file_deleted: false,
+                    notice: "舞台からは外しましたが、WSL2 側の .voice.gguf 削除に失敗しました。次回起動時に再掃除を試みます（手動削除＋irodori-cpu serve 再起動も推奨）。".to_string(),
+                    warning: Some(err),
+                })
+            }
+        }
+    }
+
+    /// 特定参加者に紐づく一時利用（`retain_on_pc == false`）の声をすべて削除する。
+    pub fn cleanup_ephemeral_voices_for_participant(
+        &mut self,
+        participant_key: &str,
+        executor: &dyn WslVoiceExecutor,
+    ) -> EphemeralCleanupSummary {
+        let target_ids: Vec<String> = self
+            .state
+            .managed_voices
+            .iter()
+            .filter(|v| !v.retain_on_pc && v.participant_key == participant_key)
+            .map(|v| v.voice_id.clone())
+            .collect();
+        self.cleanup_voice_ids(&target_ids, executor, false)
+    }
+
+    /// 一時利用（`retain_on_pc == false`）の声をすべて削除する（終了時・クラッシュ後起動時掃除）。
+    pub fn cleanup_all_ephemeral_voices(
+        &mut self,
+        executor: &dyn WslVoiceExecutor,
+    ) -> EphemeralCleanupSummary {
+        let target_ids: Vec<String> = self
+            .state
+            .managed_voices
+            .iter()
+            .filter(|v| !v.retain_on_pc)
+            .map(|v| v.voice_id.clone())
+            .collect();
+        self.cleanup_voice_ids(&target_ids, executor, true)
+    }
+
+    fn cleanup_voice_ids(
+        &mut self,
+        target_ids: &[String],
+        executor: &dyn WslVoiceExecutor,
+        is_startup_or_global: bool,
+    ) -> EphemeralCleanupSummary {
+        let mut removed_voice_ids = Vec::new();
+        let mut failed_voice_ids = Vec::new();
+
+        for id in target_ids {
+            match self.delete_managed_voice(id, executor) {
+                Ok(res) if res.file_deleted => removed_voice_ids.push(res.voice_id),
+                Ok(res) => failed_voice_ids.push(res.voice_id),
+                Err(_) => failed_voice_ids.push(id.clone()),
+            }
+        }
+
+        let notice = if removed_voice_ids.is_empty() && failed_voice_ids.is_empty() {
+            None
+        } else if is_startup_or_global {
+            Some(format!(
+                "前回の一時的な声 {} 件を削除しました（メモリから完全に消すには irodori-cpu serve を再起動してください）。",
+                removed_voice_ids.len()
+            ))
+        } else {
+            Some(format!(
+                "退室に伴い一時的な声 {} 件を舞台から外し、ファイルを削除しました（メモリから完全に消すには irodori-cpu serve を再起動してください）。",
+                removed_voice_ids.len()
+            ))
+        };
+
+        EphemeralCleanupSummary {
+            removed_voice_ids,
+            failed_voice_ids,
+            notice,
+        }
     }
 
     fn save(&self) -> Result<(), String> {

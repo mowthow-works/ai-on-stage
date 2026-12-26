@@ -525,10 +525,64 @@ export interface ParticipantVoicePref {
   speed?: number | null;
 }
 
+export interface ManagedReferenceVoice {
+  voice_id: string;
+  label: string;
+  participant_key: string;
+  wsl_distro: string;
+  wsl_voice_path: string;
+  retain_on_pc: boolean;
+  registered_at_ms: number;
+  rights_confirmed: boolean;
+  rights_confirmed_at_ms: number;
+  duration_secs: number;
+}
+
+export interface WavInspectionResult {
+  duration_secs: number;
+  sample_rate: number;
+  channels: number;
+  bits_per_sample: number;
+  peak: number;
+  rms: number;
+  clipped_ratio: number;
+  warnings: string[];
+}
+
+export interface WslIrodoriEnvInfo {
+  available: boolean;
+  distro: string;
+  home_dir: string;
+  binary_path: string;
+  voices_dir: string;
+  error?: string | null;
+}
+
+export interface RegisterReferenceVoiceResult {
+  voice: ManagedReferenceVoice;
+  inspection: WavInspectionResult;
+  restart_notice: string;
+  manual_serve_restart_hint: string;
+}
+
+export interface DeleteReferenceVoiceResult {
+  voice_id: string;
+  file_deleted: boolean;
+  notice: string;
+  warning?: string | null;
+}
+
+export interface EphemeralCleanupSummary {
+  removed_voice_ids: string[];
+  failed_voice_ids: string[];
+  notice?: string | null;
+}
+
 export interface VoicePrefsState {
   schema_version: number;
   irodori_cpu: IrodoriCpuGlobalConfig;
   participants: Record<string, ParticipantVoicePref>;
+  managed_voices: ManagedReferenceVoice[];
 }
 
 export interface IrodoriCpuModelInfo {
