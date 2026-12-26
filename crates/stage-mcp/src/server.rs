@@ -256,15 +256,13 @@ fn write_info_atomic(path: &Path, info: &McpServerInfo) -> Result<(), String> {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let body = serde_json::to_string_pretty(info).map_err(|e| format!("serialize error: {}", e))?;
     fs::write(&tmp, body).map_err(|e| format!("write tmp error: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
+    let _ = crate::bridge::restrict_info_file_permissions(&tmp);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename error: {}", e)
-    })
+    })?;
+    let _ = crate::bridge::restrict_info_file_permissions(path);
+    Ok(())
 }
 
 pub fn cleanup_info_if_mine(path: &Path) {

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "ai-on-stage-bridge"
+path = "src/bin/ai-on-stage-bridge.rs"
+
 [dependencies]
 chrono.workspace = true
 getrandom.workspace = true

@@ -469,6 +469,11 @@ export interface RenderedMascotSpeech {
   lip_sync_envelope?: number[] | null;
 }
 
+export interface BridgeSetupInfo {
+  bridge_command_path: string;
+  bridge_available: boolean;
+}
+
 export interface InitialStateResponse {
   data_dir: string;
   threads: ThreadSummary[];
@@ -477,6 +482,7 @@ export interface InitialStateResponse {
   speech_status: SpeechRuntimeStatus;
   relay_status: RelayRuntimeStatus;
   mcp_status?: McpPublicStatus | null;
+  bridge_setup?: BridgeSetupInfo;
   mascot_adapters: MascotAdapterPublicInfo[];
   active_mascot_leases?: string[];
   demo_running: boolean;

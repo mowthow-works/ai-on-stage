@@ -20,6 +20,13 @@ import {
   resolveThreadMetaDisplay,
 } from "./stage/releaseMode";
 import {
+  buildBridgeJoinPrompt,
+  buildClaudeRegisterCommand,
+  buildCodexLaunchCommand,
+  buildCodexRegisterCommand,
+  type InviteToolTab,
+} from "./mcp/bridgeSetup";
+import {
   computeExternalJoinSummary,
   formatCapabilityApprovalSummary,
   formatOwnerLabelChip,
@@ -65,6 +72,7 @@ import type {
   BackgroundItem,
   BackgroundKind,
   BlurOverride,
+  BridgeSetupInfo,
   CapabilityApprovalRequestEvent,
   CastDisplayMode,
   CastLayoutPreset,
@@ -161,6 +169,8 @@ interface UiState {
   speechStatus: SpeechRuntimeStatus;
   relayStatus: RelayRuntimeStatus;
   mcpStatus: McpPublicStatus | null;
+  bridgeSetup: BridgeSetupInfo | null;
+  inviteTab: InviteToolTab;
   mascotAdapters: MascotAdapterPublicInfo[];
   mascotLeaseActive: Record<string, boolean>;
   pendingApproval: PostApprovalRequestEvent | null;
@@ -263,6 +273,8 @@ const state: UiState = {
     max_rounds: 5,
   },
   mcpStatus: null,
+  bridgeSetup: null,
+  inviteTab: "codex",
   mascotAdapters: [],
   mascotLeaseActive: {},
   pendingApproval: null,
@@ -348,6 +360,15 @@ const els = {
   speechGlobalToggle: document.getElementById("speech-global-toggle") as HTMLInputElement,
   participantList: document.getElementById("participant-list") as HTMLElement,
   mcpStatusTag: document.getElementById("mcp-status-tag") as HTMLElement,
+  inviteTabGroup: document.getElementById("invite-tab-group") as HTMLElement,
+  invitePanelCodex: document.getElementById("invite-panel-codex") as HTMLElement,
+  invitePanelClaude: document.getElementById("invite-panel-claude") as HTMLElement,
+  invitePanelHttp: document.getElementById("invite-panel-http") as HTMLElement,
+  btnCopyCodexRegister: document.getElementById("btn-copy-codex-register") as HTMLButtonElement,
+  btnCopyCodexLaunch: document.getElementById("btn-copy-codex-launch") as HTMLButtonElement,
+  btnCopyBridgeJoin: document.getElementById("btn-copy-bridge-join") as HTMLButtonElement,
+  btnCopyClaudeRegister: document.getElementById("btn-copy-claude-register") as HTMLButtonElement,
+  btnCopyClaudeJoin: document.getElementById("btn-copy-claude-join") as HTMLButtonElement,
   mcpEndpointUrl: document.getElementById("mcp-endpoint-url") as HTMLElement,
   mcpTokenMasked: document.getElementById("mcp-token-masked") as HTMLElement,
   btnCopyMcpUrl: document.getElementById("btn-copy-mcp-url") as HTMLButtonElement,
@@ -1503,7 +1524,20 @@ function showCapApprovalError(msg: string | null): void {
   }
 }
 
+function syncInviteTabUi(): void {
+  const tab = state.inviteTab;
+  els.invitePanelCodex.classList.toggle("hidden", tab !== "codex");
+  els.invitePanelClaude.classList.toggle("hidden", tab !== "claude");
+  els.invitePanelHttp.classList.toggle("hidden", tab !== "http");
+  els.inviteTabGroup.querySelectorAll<HTMLButtonElement>("[data-invite-tab]").forEach((btn) => {
+    const active = btn.dataset.inviteTab === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
 function renderMcpCard(): void {
+  syncInviteTabUi();
   const m = state.mcpStatus;
   if (!m || !m.running) {
     els.mcpStatusTag.textContent = "停止";
@@ -3081,6 +3115,81 @@ function bindEvents(): void {
     }
   });
 
+  els.inviteTabGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-invite-tab]");
+    if (!btn) return;
+    const next = btn.dataset.inviteTab as InviteToolTab | undefined;
+    if (next === "codex" || next === "claude" || next === "http") {
+      state.inviteTab = next;
+      syncInviteTabUi();
+    }
+  });
+
+  const resolveBridgePathForCopy = async (): Promise<string> => {
+    if (!state.bridgeSetup) {
+      try {
+        state.bridgeSetup = await invoke<BridgeSetupInfo>("get_bridge_setup_info");
+      } catch {
+        return "ai-on-stage-bridge";
+      }
+    }
+    return state.bridgeSetup?.bridge_command_path || "ai-on-stage-bridge";
+  };
+
+  els.btnCopyCodexRegister.addEventListener("click", async () => {
+    try {
+      const bridgePath = await resolveBridgePathForCopy();
+      const cmd = buildCodexRegisterCommand(bridgePath);
+      await navigator.clipboard.writeText(cmd);
+      els.mcpHint.textContent = state.bridgeSetup?.bridge_available === false
+        ? "初回登録コマンドをコピーしました（トークン非含有・事前に ai-on-stage-bridge をビルドしてください）"
+        : "初回登録コマンドをコピーしました（トークン非含有・初回1回だけ実行してください）";
+    } catch (err) {
+      els.mcpHint.textContent = `コピーエラー: ${String(err)}`;
+    }
+  });
+
+  els.btnCopyCodexLaunch.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(buildCodexLaunchCommand());
+      els.mcpHint.textContent =
+        "舞台用 Codex 起動コマンドをコピーしました（トークン非含有・普段OFF設定時用）";
+    } catch (err) {
+      els.mcpHint.textContent = `コピーエラー: ${String(err)}`;
+    }
+  });
+
+  els.btnCopyBridgeJoin.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(buildBridgeJoinPrompt("Codex"));
+      els.mcpHint.textContent =
+        "Codex 向け参加指示文をコピーしました（トークン非含有・そのまま貼り付けてください）";
+    } catch (err) {
+      els.mcpHint.textContent = `コピーエラー: ${String(err)}`;
+    }
+  });
+
+  els.btnCopyClaudeRegister.addEventListener("click", async () => {
+    try {
+      const bridgePath = await resolveBridgePathForCopy();
+      await navigator.clipboard.writeText(buildClaudeRegisterCommand(bridgePath));
+      els.mcpHint.textContent =
+        "Claude Code 初回登録コマンドをコピーしました（トークン非含有・初回1回だけ実行）";
+    } catch (err) {
+      els.mcpHint.textContent = `コピーエラー: ${String(err)}`;
+    }
+  });
+
+  els.btnCopyClaudeJoin.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(buildBridgeJoinPrompt("Claude"));
+      els.mcpHint.textContent =
+        "Claude Code 向け参加指示文をコピーしました（トークン非含有・そのまま貼り付けてください）";
+    } catch (err) {
+      els.mcpHint.textContent = `コピーエラー: ${String(err)}`;
+    }
+  });
+
   els.btnCopyJoinGuide.addEventListener("click", async () => {
     try {
       const snippet = await invoke<string>("get_join_guide_snippet", { includeToken: true });
@@ -4481,6 +4590,7 @@ async function bootstrap(): Promise<void> {
   state.speechStatus = init.speech_status;
   state.relayStatus = init.relay_status;
   state.mcpStatus = init.mcp_status ?? null;
+  state.bridgeSetup = init.bridge_setup ?? null;
   state.mascotAdapters = init.mascot_adapters;
   const activeLeaseSet = new Set(init.active_mascot_leases ?? []);
   state.mascotLeaseActive = {};
