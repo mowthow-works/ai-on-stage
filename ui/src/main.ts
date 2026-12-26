@@ -245,6 +245,8 @@ interface UiState {
   activeSpeechDisplay: ActiveSpeechDisplay | null;
   scenePersistTimer: number | null;
   resizeTimer: number | null;
+  exportToastTimer: number | null;
+  exportBtnResetTimer: number | null;
   diary: {
     open: boolean;
     mode: DiaryViewMode;
@@ -398,6 +400,8 @@ const state: UiState = {
   activeSpeechDisplay: null,
   scenePersistTimer: null,
   resizeTimer: null,
+  exportToastTimer: null,
+  exportBtnResetTimer: null,
   diary: {
     open: false,
     mode: "mine",
@@ -472,6 +476,7 @@ const els = {
   relayReadyHint: document.getElementById("relay-ready-hint") as HTMLElement,
   formError: document.getElementById("form-error") as HTMLElement,
   joinToastStack: document.getElementById("join-toast-stack") as HTMLElement,
+  exportToastHost: document.getElementById("export-toast-host") as HTMLElement,
   btnRefreshThreads: document.getElementById("btn-refresh-threads") as HTMLButtonElement,
   threadList: document.getElementById("thread-list") as HTMLElement,
   dataDirNote: document.getElementById("data-dir-note") as HTMLElement,
@@ -3399,22 +3404,159 @@ function exitReplayMode(): void {
   renderTopbarStatus();
 }
 
+function formatPrivacySafeExportPath(fullPath: string): string {
+  const parts = fullPath.split(/[\\/]+/).filter((s) => s.length > 0);
+  if (parts.length >= 2) {
+    return `${parts[parts.length - 2]} / ${parts[parts.length - 1]}`;
+  }
+  return parts[0] ?? fullPath;
+}
+
+function dismissExportToast(): void {
+  if (state.exportToastTimer !== null) {
+    window.clearTimeout(state.exportToastTimer);
+    state.exportToastTimer = null;
+  }
+  if (els.exportToastHost) {
+    els.exportToastHost.innerHTML = "";
+  }
+}
+
+function showExportToast(res: ExportHtmlSummary): void {
+  if (!els.exportToastHost) return;
+  dismissExportToast();
+
+  const kb = (res.bytes / 1024).toFixed(1);
+  const safePath = formatPrivacySafeExportPath(res.file_path);
+  const countNote = res.truncated
+    ? `全 ${res.total_post_count} レス中 ${res.exported_post_count} レス（上限適用）`
+    : `全 ${res.exported_post_count} レス`;
+
+  const card = document.createElement("div");
+  card.className = "export-toast";
+  card.setAttribute("role", "status");
+  card.innerHTML = `
+    <div class="export-toast-head">
+      <div class="export-toast-title">✅ 静的HTMLを書き出しました</div>
+      <button type="button" class="btn-mini export-toast-close" data-export-close="1" title="通知を閉じる">×</button>
+    </div>
+    <div class="export-toast-path" title="画面共有配慮のためフォルダ名とファイル名のみ表示しています（フルパスはコピーボタンから取得）">📁 ${escapeHtml(safePath)}</div>
+    <div class="export-toast-meta">${escapeHtml(countNote)} ・ ${escapeHtml(kb)} KB</div>
+    <div class="export-toast-actions">
+      <button type="button" class="btn-mini btn-export-open" data-export-open="1">🌐 ブラウザで開く</button>
+      <button type="button" class="btn-mini btn-export-reveal" data-export-reveal="1">📁 フォルダを開く</button>
+      <button type="button" class="btn-mini btn-export-copy" data-export-copy="1">📋 パスをコピー</button>
+    </div>
+  `;
+
+  let hovered = false;
+
+  const pauseAutoDismiss = (): void => {
+    if (state.exportToastTimer !== null) {
+      window.clearTimeout(state.exportToastTimer);
+      state.exportToastTimer = null;
+    }
+  };
+
+  const scheduleAutoDismiss = (): void => {
+    pauseAutoDismiss();
+    if (hovered || !document.hasFocus()) return;
+    state.exportToastTimer = window.setTimeout(() => {
+      cleanupFocusListeners();
+      dismissExportToast();
+    }, 14_000);
+  };
+
+  const onWindowBlur = (): void => pauseAutoDismiss();
+  const onWindowFocus = (): void => {
+    if (card.isConnected) scheduleAutoDismiss();
+  };
+  const cleanupFocusListeners = (): void => {
+    window.removeEventListener("blur", onWindowBlur);
+    window.removeEventListener("focus", onWindowFocus);
+  };
+  window.addEventListener("blur", onWindowBlur);
+  window.addEventListener("focus", onWindowFocus);
+
+  card.addEventListener("mouseenter", () => {
+    hovered = true;
+    pauseAutoDismiss();
+  });
+  card.addEventListener("mouseleave", () => {
+    hovered = false;
+    scheduleAutoDismiss();
+  });
+
+  card.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target.dataset.exportClose) {
+      cleanupFocusListeners();
+      dismissExportToast();
+      return;
+    }
+    if (target.dataset.exportOpen) {
+      try {
+        await invoke("open_exported_html", { filePath: res.file_path });
+      } catch (err) {
+        showNotice(`ブラウザ表示エラー: ${String(err)}`);
+      }
+      return;
+    }
+    if (target.dataset.exportReveal) {
+      try {
+        await invoke("reveal_exported_html_in_folder", { filePath: res.file_path });
+      } catch (err) {
+        showNotice(`フォルダ表示エラー: ${String(err)}`);
+      }
+      return;
+    }
+    if (target.dataset.exportCopy) {
+      try {
+        await navigator.clipboard.writeText(res.file_path);
+        target.textContent = "✓ コピー済み";
+        window.setTimeout(() => {
+          if (target.isConnected) target.textContent = "📋 パスをコピー";
+        }, 1800);
+      } catch (err) {
+        showNotice(`パスコピーエラー: ${String(err)}`);
+      }
+    }
+  });
+
+  els.exportToastHost.appendChild(card);
+  scheduleAutoDismiss();
+}
+
 async function exportCurrentThreadHtml(): Promise<void> {
   if (!state.currentThread) return;
   showNotice(null);
+  if (state.exportBtnResetTimer !== null) {
+    window.clearTimeout(state.exportBtnResetTimer);
+    state.exportBtnResetTimer = null;
+  }
   els.btnExportHtml.disabled = true;
+  els.btnExportHtml.textContent = "⏳ 書き出し中…";
   try {
     const res = await invoke<ExportHtmlSummary>("export_thread_html", {
       threadId: state.currentThread.meta.thread_id,
     });
     const kb = (res.bytes / 1024).toFixed(1);
+    const safePath = formatPrivacySafeExportPath(res.file_path);
     const truncNote = res.truncated
       ? `（※上限のため全 ${res.total_post_count} レス中 ${res.exported_post_count} レスを表示）`
       : `（全 ${res.exported_post_count} レス）`;
+
+    showExportToast(res);
     showNotice(
-      `📄 静的HTML（無音・自己完結版）を書き出しました ${truncNote} [${kb} KB]: ${res.file_path}`,
+      `📄 静的HTML（無音・自己完結版）を書き出しました ${truncNote} [${kb} KB]: ${safePath}`,
     );
+    els.btnExportHtml.textContent = "✓ 書き出し完了";
+    state.exportBtnResetTimer = window.setTimeout(() => {
+      els.btnExportHtml.textContent = "📄 HTML書き出し";
+      state.exportBtnResetTimer = null;
+    }, 2600);
   } catch (err) {
+    els.btnExportHtml.textContent = "📄 HTML書き出し";
     showNotice(`静的HTML書き出しエラー: ${String(err)}`);
   } finally {
     els.btnExportHtml.disabled = !state.currentThread;
