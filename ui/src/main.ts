@@ -93,6 +93,7 @@ import type {
   CastDisplayMode,
   CastLayoutPreset,
   CastPlacement,
+  NearbyMascotInfo,
   DiaryParticipantSummary,
   DiaryPostItem,
   DiarySearchResponse,
@@ -188,6 +189,8 @@ interface UiState {
   bridgeSetup: BridgeSetupInfo | null;
   inviteTab: InviteToolTab;
   mascotAdapters: MascotAdapterPublicInfo[];
+  nearbyMascots: NearbyMascotInfo[];
+  nearbyMascotsLoading: boolean;
   mascotLeaseActive: Record<string, boolean>;
   pendingApproval: PostApprovalRequestEvent | null;
   pendingCapApproval: CapabilityApprovalRequestEvent | null;
@@ -307,6 +310,8 @@ const state: UiState = {
   bridgeSetup: null,
   inviteTab: "codex",
   mascotAdapters: [],
+  nearbyMascots: [],
+  nearbyMascotsLoading: false,
   mascotLeaseActive: {},
   pendingApproval: null,
   pendingCapApproval: null,
@@ -425,6 +430,9 @@ const els = {
   mascotVoiceSelect: document.getElementById("mascot-voice-select") as HTMLSelectElement,
   mascotTokenInput: document.getElementById("mascot-token-input") as HTMLInputElement,
   mascotPersistToken: document.getElementById("mascot-persist-token") as HTMLInputElement,
+  mascotConnectDetails: document.getElementById("mascot-connect-details") as HTMLDetailsElement,
+  nearbyMascotsList: document.getElementById("nearby-mascots-list") as HTMLElement,
+  btnRefreshNearbyMascots: document.getElementById("btn-refresh-nearby-mascots") as HTMLButtonElement,
   btnConnectMascot: document.getElementById("btn-connect-mascot") as HTMLButtonElement,
   mascotError: document.getElementById("mascot-error") as HTMLElement,
   mascotAdapterList: document.getElementById("mascot-adapter-list") as HTMLElement,
@@ -1620,6 +1628,91 @@ function renderMcpCard(): void {
     parts.push("接続待機中（初回は参照のみ）");
   }
   els.joinStep3Status.textContent = parts.join(" / ");
+}
+
+function openMascotFirstApprovalForm(item: NearbyMascotInfo, reasonMsg?: string): void {
+  els.mascotConnectDetails.open = true;
+  els.mascotNameInput.value = item.display_name;
+  els.mascotUrlInput.value = item.endpoint_url;
+  els.mascotTokenInput.value = "";
+  if (item.kind === "muse" || item.kind === "gemini") {
+    els.mascotPrefixSelect.value = item.kind;
+  } else {
+    els.mascotPrefixSelect.value = "auto";
+  }
+  if (item.voice_id === "mio" || item.voice_id === "yamato") {
+    els.mascotVoiceSelect.value = item.voice_id;
+  }
+  els.mascotPersistToken.checked = true;
+  showMascotError(reasonMsg ?? null);
+  els.mascotConnectDetails.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  els.mascotTokenInput.focus();
+}
+
+function renderNearbyMascots(): void {
+  els.nearbyMascotsList.innerHTML = "";
+  if (state.nearbyMascotsLoading && state.nearbyMascots.length === 0) {
+    els.nearbyMascotsList.innerHTML = `<div class="nearby-mascots-empty">近くのマスコットを検索中…</div>`;
+    return;
+  }
+  if (state.nearbyMascots.length === 0) {
+    els.nearbyMascotsList.innerHTML = `<div class="nearby-mascots-empty">起動中のマスコットが見つかりません。<br>マスコットを起動して「↻ 再検索」を押すか、下の「⚙ 上級者向け」から初回接続してください。</div>`;
+    return;
+  }
+  for (const m of state.nearbyMascots) {
+    const row = document.createElement("div");
+    row.className = `nearby-mascot-item${m.reachable ? " is-reachable" : " is-stopped"}`;
+    const statusHtml = !m.reachable
+      ? `<span class="nearby-status-pill stopped">⚪ 停止中</span>`
+      : m.in_stage
+        ? `<span class="nearby-status-pill active">🟢 舞台参加中</span>`
+        : m.has_saved_token
+          ? `<span class="nearby-status-pill ready">🟢 待機中</span>`
+          : `<span class="nearby-status-pill pending">🟡 初回承認待ち</span>`;
+
+    let actionBtnHtml = "";
+    if (!m.reachable) {
+      actionBtnHtml = `<span class="nearby-muted-hint">未起動</span>`;
+    } else if (m.in_stage && m.saved_participant_id) {
+      actionBtnHtml = `<button type="button" class="btn-mini" data-nearby-release="${escapeHtml(m.saved_participant_id)}">🔓 単体へ戻す</button>`;
+    } else if (m.has_saved_token && m.saved_participant_id) {
+      actionBtnHtml = `<button type="button" class="btn-primary btn-mini" data-nearby-summon="${escapeHtml(m.saved_participant_id)}">🎭 舞台へ呼ぶ</button>`;
+    } else {
+      actionBtnHtml = `<button type="button" class="btn-secondary btn-mini" data-nearby-approve="${escapeHtml(m.endpoint_url)}">🔑 初回接続</button>`;
+    }
+
+    const kindChip = m.kind ? `<span class="cap-chip">${escapeHtml(m.kind)}</span>` : "";
+    row.innerHTML = `
+      <div class="nearby-mascot-meta">
+        <div class="nearby-mascot-title">
+          <strong>${escapeHtml(m.display_name)}</strong>
+          ${kindChip}
+          ${statusHtml}
+        </div>
+        <div class="nearby-mascot-url">${escapeHtml(m.endpoint_url)}</div>
+      </div>
+      <div class="nearby-mascot-actions">
+        ${actionBtnHtml}
+      </div>
+    `;
+    els.nearbyMascotsList.appendChild(row);
+  }
+}
+
+async function refreshNearbyMascots(): Promise<void> {
+  state.nearbyMascotsLoading = true;
+  if (state.nearbyMascots.length === 0) {
+    renderNearbyMascots();
+  }
+  try {
+    const list = await invoke<NearbyMascotInfo[]>("discover_nearby_mascots");
+    state.nearbyMascots = list;
+  } catch {
+    // 検索失敗時は既存表示を維持
+  } finally {
+    state.nearbyMascotsLoading = false;
+    renderNearbyMascots();
+  }
 }
 
 function renderMascotAdapterList(): void {
@@ -3911,6 +4004,77 @@ function bindEvents(): void {
     }
   });
 
+  els.btnRefreshNearbyMascots.addEventListener("click", () => {
+    void refreshNearbyMascots();
+  });
+
+  els.nearbyMascotsList.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+
+    const summonBtn = target.closest<HTMLButtonElement>("[data-nearby-summon]");
+    if (summonBtn) {
+      const pid = summonBtn.dataset.nearbySummon || "";
+      if (!pid) return;
+      summonBtn.disabled = true;
+      summonBtn.textContent = "接続中…";
+      try {
+        const info = await invoke<MascotAdapterPublicInfo>("summon_discovered_mascot", {
+          participantId: pid,
+        });
+        state.mascotLeaseActive[info.participant_id] = true;
+        showNotice(`🎭 ${info.display_name} を舞台へ呼びました！`);
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("AUTH_REQUIRED")) {
+          const item = state.nearbyMascots.find((m) => m.saved_participant_id === pid);
+          if (item) {
+            openMascotFirstApprovalForm(
+              item,
+              "認証トークンが失効しているため、トークンを再入力して承認してください。",
+            );
+          } else {
+            showNotice(`再承認が必要です: ${msg}`);
+          }
+        } else {
+          showNotice(`マスコット呼び出し失敗: ${msg}`);
+        }
+      } finally {
+        await refreshNearbyMascots();
+      }
+      return;
+    }
+
+    const releaseBtn = target.closest<HTMLButtonElement>("[data-nearby-release]");
+    if (releaseBtn) {
+      const pid = releaseBtn.dataset.nearbyRelease || "";
+      if (!pid) return;
+      releaseBtn.disabled = true;
+      try {
+        const name = await invoke<string>("release_mascot_stage_lease", { participantId: pid });
+        state.mascotLeaseActive[pid] = false;
+        showNotice(`🔓 ${name} を単体マスコットへ戻しました`);
+      } catch (err) {
+        showNotice(`単体復帰失敗: ${String(err)}`);
+      } finally {
+        await refreshNearbyMascots();
+      }
+      return;
+    }
+
+    const approveBtn = target.closest<HTMLButtonElement>("[data-nearby-approve]");
+    if (approveBtn) {
+      const ep = approveBtn.dataset.nearbyApprove || "";
+      const item = state.nearbyMascots.find((m) => m.endpoint_url === ep);
+      if (item) {
+        openMascotFirstApprovalForm(
+          item,
+          "※ 発見ファイルの表示名・URLは自己申告です。正しいローカルURLか確認のうえ、初回のみ認証トークンを入力して承認してください（2回目以降はワンクリックで呼べます）。",
+        );
+      }
+    }
+  });
+
   els.mascotAdapterList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
     const releasePid = target.dataset.releaseMascot;
@@ -5162,6 +5326,7 @@ async function subscribeTauriEvents(): Promise<void> {
   await listen<MascotAdapterPublicInfo[]>("stage:mascot_adapters_updated", (ev) => {
     state.mascotAdapters = ev.payload;
     renderMascotAdapterList();
+    void refreshNearbyMascots();
     renderParticipantsSidebar();
     renderStage();
   });
@@ -5172,6 +5337,7 @@ async function subscribeTauriEvents(): Promise<void> {
       const { participant_id, active, reason } = ev.payload;
       state.mascotLeaseActive[participant_id] = active;
       renderMascotAdapterList();
+      void refreshNearbyMascots();
       renderParticipantsSidebar();
       renderStage();
       if (!active && reason !== "user_released_from_stage") {
@@ -5200,6 +5366,7 @@ async function subscribeTauriEvents(): Promise<void> {
         state.pendingKickParticipantId = null;
       }
       removeJoinToast(participant_id);
+      void refreshNearbyMascots();
       if (state.pendingApproval?.participant_id === participant_id) {
         state.pendingApproval = null;
         renderApprovalBanner();
@@ -5446,6 +5613,7 @@ async function bootstrap(): Promise<void> {
 
   renderMcpCard();
   renderMascotAdapterList();
+  void refreshNearbyMascots();
   renderApprovalBanner();
   renderCapabilityApprovalBanner();
   renderParticipantsSidebar();

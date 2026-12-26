@@ -3287,3 +3287,110 @@ textarea.post-input {
     height: 18px;
   }
 }
+
+/* Issue #23: 近くのマスコット（独立セクション・自動発見＆ワンクリック招待） */
+.nearby-mascots-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nearby-mascots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 6px;
+}
+
+.nearby-mascots-empty {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-sub);
+  background: #f8fafc;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.nearby-mascot-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #ffffff;
+}
+
+.nearby-mascot-item.is-stopped {
+  opacity: 0.68;
+  background: #f8fafc;
+}
+
+.nearby-mascot-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.nearby-mascot-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.nearby-mascot-url {
+  font-size: 10.5px;
+  color: var(--text-sub);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nearby-mascot-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nearby-status-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.nearby-status-pill.active {
+  background: #dcfce7;
+  color: #166534;
+  border-color: #86efac;
+}
+
+.nearby-status-pill.ready {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #7dd3fc;
+}
+
+.nearby-status-pill.pending {
+  background: #fef9c3;
+  color: #854d0e;
+  border-color: #fde047;
+}
+
+.nearby-status-pill.stopped {
+  background: #f1f5f9;
+  color: #64748b;
+  border-color: #cbd5e1;
+}
+
+.nearby-muted-hint {
+  font-size: 11px;
+  color: var(--text-sub);
+}

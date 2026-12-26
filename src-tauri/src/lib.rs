@@ -24,11 +24,14 @@ use stage_mcp::server::{
 };
 use stage_mcp::DEFAULT_MCP_PORT;
 use stage_participants::adapter::{
-    AdapterStore, MascotAdapterPublicInfo, MascotMcpAdapter, MascotMcpAdapterConfig,
-    ParticipantAdapter, PullTurnAdapter, RenderedMascotSpeech, DEFAULT_STAGE_LEASE_TTL_SECS,
-    MAX_RENDER_DURATION_SECS, STAGE_LEASE_RENEW_INTERVAL_SECS,
+    validate_local_endpoint_url, AdapterStore, MascotAdapterPublicInfo, MascotMcpAdapter,
+    MascotMcpAdapterConfig, ParticipantAdapter, PullTurnAdapter, RenderedMascotSpeech,
+    DEFAULT_STAGE_LEASE_TTL_SECS, MAX_RENDER_DURATION_SECS, STAGE_LEASE_RENEW_INTERVAL_SECS,
 };
 use stage_participants::avatar_cache::{AvatarCacheStore, AvatarSpriteDataUrl};
+use stage_participants::discovery::{
+    normalize_endpoint_key, scan_mascots_discovery_dir, NearbyMascotInfo,
+};
 use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedStageManifest};
 use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
 use stage_participants::turn_hub::{PullTurnHub, TurnRoutingDirective};
@@ -317,17 +320,23 @@ async fn kick_participant(
         "管理者により舞台から退出されました",
     );
 
-    // マスコットリース・キャッシュ・アダプタもあれば合わせてクリーンアップ
+    // マスコットリース・キャッシュをクリーンアップ。
+    // persist_token=true で保存済みのマスコット設定は「近くのマスコット」からワンクリック再招待できるよう残す
+    // （完全な登録解除は上級者向けの remove_mascot_adapter を使用）。
     release_stage_participation_lease(&state.stage_leases, &departed.participant_id).await;
     state
         .avatar_cache
         .remove_participant_cache(&departed.participant_id);
     let mut had_mascot_adapter = false;
     if let Ok(mut adp) = state.adapters.lock() {
-        had_mascot_adapter = adp.get_mascot_adapter(&departed.participant_id).is_some();
-        adp.remove(&departed.participant_id);
-        if had_mascot_adapter {
-            let _ = adp.save_persisted_adapters(&default_adapters_path());
+        if let Some(m) = adp.get_mascot_adapter(&departed.participant_id) {
+            had_mascot_adapter = true;
+            if !m.config.persist_token {
+                adp.remove(&departed.participant_id);
+                let _ = adp.save_persisted_adapters(&default_adapters_path());
+            }
+        } else {
+            adp.remove(&departed.participant_id);
         }
     }
 
@@ -1196,6 +1205,273 @@ async fn remove_mascot_adapter(
 #[tauri::command]
 fn parse_stage_manifest_text(raw_json: String) -> Result<ImportedStageManifest, String> {
     parse_stage_manifest_json(&raw_json)
+}
+
+fn default_mascots_discovery_dir() -> std::path::PathBuf {
+    default_adapters_path()
+        .parent()
+        .map(|p| p.join("mascots"))
+        .unwrap_or_else(|| std::path::PathBuf::from("mascots"))
+}
+
+async fn check_local_endpoint_reachable(endpoint_url: &str) -> bool {
+    let Ok(parsed) = validate_local_endpoint_url(endpoint_url) else {
+        return false;
+    };
+    let host = if parsed.host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        parsed.host
+    };
+    let addr = if host.contains(':') {
+        format!("[{}]:{}", host, parsed.port)
+    } else {
+        format!("{}:{}", host, parsed.port)
+    };
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+/// `%LOCALAPPDATA%\AIonStage\mascots\*.json` の発見ファイルと既存 `adapters.json` を統合し、
+/// 起動中／登録済みの「近くのマスコット」一覧を返す（発見ファイルから秘密・トークンは一切読まない）。
+#[tauri::command]
+async fn discover_nearby_mascots(
+    state: State<'_, AppState>,
+) -> Result<Vec<NearbyMascotInfo>, String> {
+    let dir = default_mascots_discovery_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let discovered = scan_mascots_discovery_dir(&dir);
+
+    let saved_adapters = state
+        .adapters
+        .lock()
+        .map(|a| a.list_mascot_public_info())
+        .unwrap_or_default();
+    let participants = state
+        .registry
+        .lock()
+        .map(|r| r.list())
+        .unwrap_or_default();
+    let active_leases: std::collections::HashSet<String> = state
+        .stage_leases
+        .lock()
+        .map(|l| l.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut by_endpoint: HashMap<String, NearbyMascotInfo> = HashMap::new();
+
+    for rec in discovered {
+        let key = normalize_endpoint_key(&rec.endpoint_url);
+        by_endpoint.insert(
+            key,
+            NearbyMascotInfo {
+                mascot_id: rec.mascot_id,
+                display_name: rec.display_name,
+                kind: rec.kind,
+                endpoint_url: rec.endpoint_url,
+                pid: rec.pid,
+                updated_at: rec.updated_at,
+                voice_id: rec.voice_id,
+                accent_color: rec.accent_color,
+                supports_stage_profile: rec.supports_stage_profile,
+                supports_render_voice: rec.supports_render_voice,
+                supports_stage_participation: rec.supports_stage_participation,
+                reachable: false,
+                has_saved_token: false,
+                saved_participant_id: None,
+                in_stage: false,
+                lease_active: false,
+                source: "discovery_file".to_string(),
+            },
+        );
+    }
+
+    for saved in saved_adapters {
+        let key = normalize_endpoint_key(&saved.endpoint_url);
+        let p_opt = participants
+            .iter()
+            .find(|p| p.participant_id == saved.participant_id);
+        let in_stage = p_opt
+            .map(|p| {
+                p.presence != PresenceState::Offline
+                    && (p.permissions.can_post || p.permissions.can_relay)
+            })
+            .unwrap_or(false);
+        let lease_active = active_leases.contains(&saved.participant_id);
+
+        if let Some(existing) = by_endpoint.get_mut(&key) {
+            existing.has_saved_token = true;
+            existing.saved_participant_id = Some(saved.participant_id.clone());
+            existing.in_stage = in_stage;
+            existing.lease_active = lease_active;
+            existing.source = "both".to_string();
+            if existing.kind.is_none() {
+                existing.kind = Some(saved.tool_prefix.clone());
+            }
+        } else {
+            by_endpoint.insert(
+                key,
+                NearbyMascotInfo {
+                    mascot_id: saved.participant_id.clone(),
+                    display_name: saved.display_name.clone(),
+                    kind: Some(saved.tool_prefix.clone()),
+                    endpoint_url: saved.endpoint_url.clone(),
+                    pid: None,
+                    updated_at: None,
+                    voice_id: p_opt.map(|p| p.manifest.voice_id.clone()),
+                    accent_color: p_opt.map(|p| p.manifest.accent_color.clone()),
+                    supports_stage_profile: saved.supports_stage_profile,
+                    supports_render_voice: saved.supports_render_voice,
+                    supports_stage_participation: saved.supports_stage_participation,
+                    reachable: false,
+                    has_saved_token: true,
+                    saved_participant_id: Some(saved.participant_id),
+                    in_stage,
+                    lease_active,
+                    source: "saved_adapter".to_string(),
+                },
+            );
+        }
+    }
+
+    let mut list: Vec<NearbyMascotInfo> = by_endpoint.into_values().collect();
+    for item in &mut list {
+        item.reachable = check_local_endpoint_reachable(&item.endpoint_url).await;
+    }
+
+    // 起動中を先頭、続いて舞台参加中・名前順で安定ソート
+    list.sort_by(|a, b| {
+        b.reachable
+            .cmp(&a.reachable)
+            .then_with(|| b.in_stage.cmp(&a.in_stage))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+
+    Ok(list)
+}
+
+/// すでにトークンが保存済み（adapters.json）の近くのマスコットを、ワンクリックで舞台へ呼ぶ／戻す。
+/// 認証失効（401/403）時は `AUTH_REQUIRED:` を返し、UI 側で初回承認フォームへ誘導する。
+#[tauri::command]
+async fn summon_discovered_mascot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> Result<MascotAdapterPublicInfo, String> {
+    let adapter = {
+        let adp = state
+            .adapters
+            .lock()
+            .map_err(|_| "adapters lock poisoned".to_string())?;
+        adp.get_mascot_adapter(&participant_id)
+            .ok_or_else(|| "AUTH_REQUIRED: 保存済みトークンが見つかりません。初回承認を行ってください".to_string())?
+    };
+
+    if let Err(err) = adapter.health_check().await {
+        if err.contains("401") || err.contains("403") || err.contains("Unauthorized") {
+            return Err(format!(
+                "AUTH_REQUIRED: トークンが失効しているため再承認が必要です（{}）",
+                err
+            ));
+        }
+        return Err(format!("マスコットへの接続に失敗しました: {}", err));
+    }
+
+    let mut updated_participant = {
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let p = if reg.get(&participant_id).is_some() {
+            let mut perms = reg
+                .get(&participant_id)
+                .map(|x| x.permissions.clone())
+                .unwrap_or_else(ParticipantPermissions::local_stage_default);
+            perms.can_read = true;
+            perms.can_post = true;
+            perms.can_relay = true;
+            let _ = reg.update_permissions(&participant_id, perms);
+            reg.update_presence(&participant_id, PresenceState::Online)
+                .map_err(|e| format!("presence 更新エラー: {}", e))?
+        } else {
+            let manifest = ParticipantManifest {
+                voice_engine: if adapter.config.supports_render_voice {
+                    "mascot_render".to_string()
+                } else {
+                    "chibi-tts".to_string()
+                },
+                supports_render_voice: adapter.config.supports_render_voice,
+                ..ParticipantManifest::default()
+            };
+            reg.register_mascot_participant(
+                Some(&participant_id),
+                &adapter.config.display_name,
+                manifest,
+            )
+        };
+        p
+    };
+
+    if adapter.config.supports_stage_profile {
+        if let Ok(prof) = adapter.fetch_stage_profile().await {
+            let mut cached_rev: Option<String> = None;
+            if !prof.avatar_sprites.is_empty() {
+                if let Ok(saved) = state.avatar_cache.store_sprites(
+                    &participant_id,
+                    prof.profile_revision.as_deref(),
+                    &prof.avatar_sprites,
+                ) {
+                    cached_rev = Some(saved.revision);
+                }
+            }
+            if let Ok(mut reg) = state.registry.lock() {
+                if let Ok(u) = reg.update_manifest(&participant_id, |m| {
+                    if let Some(ref c) = prof.accent_color {
+                        m.accent_color =
+                            stage_core::timeline::sanitize_hex_color(c, &participant_id);
+                    }
+                    if let Some(ref rev) = cached_rev {
+                        m.avatar_revision = Some(rev.clone());
+                        m.has_avatar_sprites = true;
+                    }
+                }) {
+                    updated_participant = u;
+                }
+            }
+        }
+    }
+
+    if adapter.config.supports_stage_participation {
+        start_stage_participation_lease(
+            app.clone(),
+            Arc::clone(&state.stage_leases),
+            participant_id.clone(),
+            adapter.clone(),
+        )
+        .await;
+    }
+
+    if let Ok(mut scfg) = state.speech_config.lock() {
+        scfg.participants
+            .insert(participant_id.clone(), updated_participant.permissions.tts_enabled);
+    }
+
+    let _ = app.emit("stage:participant_updated", &updated_participant);
+    let _ = app.emit(
+        "stage:mascot_adapters_updated",
+        state
+            .adapters
+            .lock()
+            .map(|a| a.list_mascot_public_info())
+            .unwrap_or_default(),
+    );
+
+    Ok(adapter.config.to_public_info())
 }
 
 #[tauri::command]
@@ -2481,6 +2757,8 @@ pub fn run() {
             reject_participant_capabilities,
             register_mascot_adapter,
             remove_mascot_adapter,
+            discover_nearby_mascots,
+            summon_discovered_mascot,
             kick_participant,
             parse_stage_manifest_text,
             release_mascot_stage_lease,
