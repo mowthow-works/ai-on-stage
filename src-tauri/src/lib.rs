@@ -1399,12 +1399,37 @@ async fn summon_discovered_mascot(
             reg.update_presence(&participant_id, PresenceState::Online)
                 .map_err(|e| format!("presence 更新エラー: {}", e))?
         } else {
+            let cached_manifest = state
+                .avatar_cache
+                .load_manifest(&participant_id)
+                .ok()
+                .flatten();
             let manifest = ParticipantManifest {
+                avatar_label: adapter
+                    .config
+                    .display_name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "M".to_string()),
+                accent_color: adapter.config.accent_color.clone(),
+                voice_id: adapter.config.voice_id.clone(),
                 voice_engine: if adapter.config.supports_render_voice {
                     "mascot_render".to_string()
                 } else {
                     "chibi-tts".to_string()
                 },
+                role_tagline: format!("マスコット MCP 参加者 ({})", adapter.config.tool_prefix),
+                emotions: vec![
+                    "neutral".to_string(),
+                    "happy".to_string(),
+                    "serious".to_string(),
+                ],
+                avatar_revision: cached_manifest.as_ref().map(|m| m.revision.clone()),
+                has_avatar_sprites: cached_manifest
+                    .as_ref()
+                    .map(|m| !m.sprites.is_empty())
+                    .unwrap_or(false),
                 supports_render_voice: adapter.config.supports_render_voice,
                 ..ParticipantManifest::default()
             };
@@ -2480,7 +2505,7 @@ pub fn run() {
         .setup(move |app| {
             let store = ConversationStore::new(default_threads_dir());
             let avatar_cache = AvatarCacheStore::new(default_avatar_cache_dir());
-            let mut reg_init = if demo_mode {
+            let reg_init = if demo_mode {
                 ParticipantRegistry::with_m1_default_duo()
             } else {
                 ParticipantRegistry::new()
@@ -2491,47 +2516,14 @@ pub fn run() {
                 AdapterStore::new()
             };
 
-            // ユーザーが明示的にローカル保存したマスコット接続（persist_token=true）を復元
+            // ユーザーが明示的にローカル保存したマスコット接続（persist_token=true）は
+            // 起動時に自動入場・自動リース取得せず、「近くのマスコット」から人間が呼んだときだけ入場させる（Issue #25）
             for cfg in AdapterStore::load_persisted_configs(&default_adapters_path()) {
                 if let Ok(adapter) = MascotMcpAdapter::new(cfg.clone()) {
-                    let cached_manifest = avatar_cache
-                        .load_manifest(&cfg.participant_id)
-                        .ok()
-                        .flatten();
-                    let manifest = ParticipantManifest {
-                        avatar_label: cfg
-                            .display_name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "M".to_string()),
-                        accent_color: cfg.accent_color.clone(),
-                        voice_id: cfg.voice_id.clone(),
-                        voice_engine: if cfg.supports_render_voice {
-                            "mascot_render".to_string()
-                        } else {
-                            "chibi-tts".to_string()
-                        },
-                        role_tagline: format!("マスコット MCP 参加者 ({})", cfg.tool_prefix),
-                        emotions: vec![
-                            "neutral".to_string(),
-                            "happy".to_string(),
-                            "serious".to_string(),
-                        ],
-                        avatar_revision: cached_manifest.as_ref().map(|m| m.revision.clone()),
-                        has_avatar_sprites: cached_manifest
-                            .as_ref()
-                            .map(|m| !m.sprites.is_empty())
-                            .unwrap_or(false),
-                        supports_render_voice: cfg.supports_render_voice,
-                        ..ParticipantManifest::default()
-                    };
-                    let p = reg_init.register_mascot_participant(
-                        Some(&cfg.participant_id),
-                        &cfg.display_name,
-                        manifest,
+                    adp_init.insert(
+                        cfg.participant_id.clone(),
+                        ParticipantAdapter::MascotMcp(adapter),
                     );
-                    adp_init.insert(p.participant_id, ParticipantAdapter::MascotMcp(adapter));
                 }
             }
 
@@ -2698,34 +2690,6 @@ pub fn run() {
                     verify_mascot_stage_lease_strict(&app_c, &leases_c, &pid, &display_name).await
                 })
             }));
-
-            let leases_for_boot = Arc::clone(&stage_leases);
-            let adapters_for_boot = Arc::clone(&adapters);
-            let app_for_boot = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let mascots: Vec<(String, MascotMcpAdapter)> = adapters_for_boot
-                    .lock()
-                    .map(|adp| {
-                        adp.list_mascot_public_info()
-                            .into_iter()
-                            .filter(|i| i.supports_stage_participation)
-                            .filter_map(|i| match adp.get(&i.participant_id) {
-                                Some(ParticipantAdapter::MascotMcp(m)) => Some((i.participant_id, m)),
-                                _ => None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (pid, m) in mascots {
-                    start_stage_participation_lease(
-                        app_for_boot.clone(),
-                        Arc::clone(&leases_for_boot),
-                        pid,
-                        m,
-                    )
-                    .await;
-                }
-            });
 
             app.manage(AppState {
                 store,
