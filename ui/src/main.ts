@@ -268,8 +268,16 @@ const FALLBACK_PRESET_BACKGROUNDS: BackgroundItem[] = [
     background_id: "preset_cyberspace_video",
     label: "電脳空間（動画・既定）",
     mime: "video/mp4",
-    duration_ms: 15_000,
-    preset_url: "/backgrounds/preset_cyberspace_video.mp4",
+    duration_ms: 12_000,
+    preset_url: "/backgrounds/preset_cyberspace_video.mp4?v=2",
+  },
+  {
+    background_kind: "preset",
+    background_id: "preset_pop_room_video",
+    label: "ポップルーム（動画）",
+    mime: "video/mp4",
+    duration_ms: 20_000,
+    preset_url: "/backgrounds/preset_pop_room_video.mp4",
   },
   {
     background_kind: "preset",
@@ -778,6 +786,7 @@ function extractLatestThreadScene(detail: ThreadDetail | null): SceneState {
 function presetIconFor(bgId: string): string {
   switch (bgId) {
     case "preset_cyberspace_video":
+    case "preset_pop_room_video":
       return "🎬";
     case "preset_stage_dark":
       return "🌌";
