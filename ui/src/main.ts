@@ -13,6 +13,10 @@ import {
   type DiaryViewMode,
 } from "./diary/helpers";
 import {
+  computeVoiceWaveHeights,
+  resolveDefaultAvatar,
+} from "./stage/defaultAvatar";
+import {
   buildJoinPresetPermissions,
   clampRelayMaxRounds,
   DEFAULT_RELAY_MAX_ROUNDS,
@@ -2264,32 +2268,39 @@ function renderStage(): void {
 
   for (const p of effective) {
     const { text: statusLabel, isSpeaking, visualState } = getStageStatusText(p);
+    const displayInfo = resolveParticipantSpriteDisplay(p.participant_id, "auto");
+    const spriteUrl = displayInfo.spriteUrl;
+    const defaultAvatar = resolveDefaultAvatar(p, spriteUrl);
+    const effectiveAccent = defaultAvatar
+      ? defaultAvatar.accentColor
+      : p.manifest.accent_color || "#38bdf8";
+
     const card = document.createElement("div");
-    card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}`;
-    card.style.setProperty("--card-accent", p.manifest.accent_color || "#38bdf8");
+    card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}${defaultAvatar ? " has-default-avatar" : ""}`;
+    card.style.setProperty("--card-accent", effectiveAccent);
+    if (defaultAvatar) {
+      card.style.setProperty("--wave-color", defaultAvatar.waveColor);
+      card.dataset.defaultAvatarKind = defaultAvatar.kind;
+    }
     card.dataset.participantId = p.participant_id;
     card.dataset.displayMode = "circle";
     card.dataset.visualState = visualState;
 
-    const displayInfo = resolveParticipantSpriteDisplay(p.participant_id, "auto");
-    const spriteUrl = displayInfo.spriteUrl;
-
     const avatarInnerHtml = spriteUrl
       ? `<img class="avatar-sprite-img" data-sprite-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(spriteUrl)}" alt="${escapeHtml(p.display_name)}">`
-      : `<svg viewBox="0 0 64 64" aria-hidden="true">
-          <circle cx="32" cy="32" r="28" fill="#1e293b" stroke="${escapeHtml(p.manifest.accent_color || "#38bdf8")}" stroke-width="2.5"></circle>
-          <circle cx="22" cy="26" r="3.2" fill="#f8fafc"></circle>
-          <circle cx="42" cy="26" r="3.2" fill="#f8fafc"></circle>
-          <ellipse
-            class="avatar-mouth"
-            data-mouth-for="${escapeHtml(p.participant_id)}"
-            cx="32"
-            cy="41"
-            rx="7"
-            ry="2"
-            fill="#fb923c"
-          ></ellipse>
-        </svg>`;
+      : `<img class="default-avatar-img" data-default-avatar-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(defaultAvatar!.src)}" alt="${escapeHtml(p.display_name)}">`;
+
+    const voiceWaveHtml = defaultAvatar
+      ? `<div class="stage-voice-wave" data-wave-for="${escapeHtml(p.participant_id)}" aria-hidden="true">
+          <span class="stage-voice-bar"></span>
+          <span class="stage-voice-bar"></span>
+          <span class="stage-voice-bar"></span>
+          <span class="stage-voice-bar"></span>
+          <span class="stage-voice-bar"></span>
+          <span class="stage-voice-bar"></span>
+          <span class="stage-voice-bar"></span>
+        </div>`
+      : "";
 
     const voiceLabel = p.manifest.supports_render_voice
       ? `🎙 専用声（予備: ${p.manifest.voice_id || "mio"}）`
@@ -2301,7 +2312,7 @@ function renderStage(): void {
 
     card.innerHTML = `
       <div class="char-bubble hidden" data-bubble-for="${escapeHtml(p.participant_id)}">
-        <div class="char-bubble-speaker" style="color:${escapeHtml(p.manifest.accent_color || "#fb923c")}">
+        <div class="char-bubble-speaker" style="color:${escapeHtml(effectiveAccent)}">
           <span class="stage-card-dot"></span>
           <span>${escapeHtml(p.display_name)}</span>
         </div>
@@ -2313,6 +2324,7 @@ function renderStage(): void {
           <div class="stage-scanlines" aria-hidden="true"></div>
         </div>
       </div>
+      ${voiceWaveHtml}
       <div class="stage-ground-shadow" aria-hidden="true"></div>
       <div class="stage-card-info">
         <div class="stage-card-name">
@@ -2363,6 +2375,19 @@ function updateMouthSvgs(): void {
     const rx = 6.5 + level * 2.5;
     m.setAttribute("ry", ry.toFixed(1));
     m.setAttribute("rx", rx.toFixed(1));
+  }
+  const waves = els.stageGrid.querySelectorAll<HTMLElement>(".stage-voice-wave");
+  for (const wave of waves) {
+    const pid = wave.dataset.waveFor;
+    const card = wave.closest<HTMLElement>(".stage-card");
+    const isSpeaking = Boolean(card?.classList.contains("speaking"));
+    const level = pid ? state.lipSyncLevels[pid] ?? 0 : 0;
+    const heights = computeVoiceWaveHeights(level, isSpeaking);
+    const bars = wave.querySelectorAll<HTMLElement>(".stage-voice-bar");
+    bars.forEach((bar, idx) => {
+      const h = heights[idx] ?? 0.22;
+      bar.style.setProperty("--bar-scale", String(h));
+    });
   }
   const imgs = els.stageGrid.querySelectorAll<HTMLImageElement>(".avatar-sprite-img");
   for (const img of imgs) {

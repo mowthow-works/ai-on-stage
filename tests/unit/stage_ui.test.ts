@@ -7,6 +7,14 @@ import {
   formatDiarySummaryText,
 } from "../../ui/src/diary/helpers";
 import {
+  computeVoiceWaveHeights,
+  DEFAULT_AI_ACCENT,
+  DEFAULT_AI_AVATAR_URL,
+  DEFAULT_HUMAN_ACCENT,
+  DEFAULT_HUMAN_AVATAR_URL,
+  resolveDefaultAvatar,
+} from "../../ui/src/stage/defaultAvatar";
+import {
   buildJoinPresetPermissions,
   clampRelayMaxRounds,
   DEFAULT_RELAY_MAX_ROUNDS,
@@ -993,5 +1001,44 @@ describe("Issue #16 Phase 1 helpers (5-state avatar visuals, 1-action thread sta
       can_relay: false,
       tts_enabled: true,
     });
+  });
+});
+
+describe("Issue #21 default avatars A/B & voice wave", () => {
+  it("resolves human to A (cyan), AI without image to B (purple), and never overrides custom sprites", () => {
+    const human = resolveDefaultAvatar({ participant_id: "p_human", client_kind: "human" }, null);
+    expect(human).toEqual({
+      kind: "human",
+      src: DEFAULT_HUMAN_AVATAR_URL,
+      accentColor: DEFAULT_HUMAN_ACCENT,
+      waveColor: "#38bdf8",
+    });
+
+    const ai = resolveDefaultAvatar({ participant_id: "p_codex", client_kind: "agent" }, null);
+    expect(ai).toEqual({
+      kind: "ai",
+      src: DEFAULT_AI_AVATAR_URL,
+      accentColor: DEFAULT_AI_ACCENT,
+      waveColor: "#a78bfa",
+    });
+
+    // 自分の絵を持っている参加者は既定アバターで上書きしない
+    expect(
+      resolveDefaultAvatar(
+        { participant_id: "p_muse", client_kind: "mascot" },
+        "data:image/png;base64,AAAA",
+      ),
+    ).toBeNull();
+  });
+
+  it("computes quiet wave heights when idle and dynamic center-peaked heights when speaking", () => {
+    const idle = computeVoiceWaveHeights(0.8, false);
+    expect(idle).toHaveLength(7);
+    expect(idle.every((v) => v === 0.22)).toBe(true);
+
+    const speaking = computeVoiceWaveHeights(0.9, true);
+    expect(speaking).toHaveLength(7);
+    expect(speaking[3]).toBeGreaterThan(speaking[0]);
+    expect(speaking[3]).toBeGreaterThan(0.85);
   });
 });
