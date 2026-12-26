@@ -2090,6 +2090,18 @@ pub fn run() {
                     McpServerEvent::ParticipantUpdated(p) => {
                         let _ = mcp_app.emit("stage:participant_updated", &p);
                     }
+                    McpServerEvent::ParticipantLeft {
+                        participant_id,
+                        display_name,
+                    } => {
+                        let _ = mcp_app.emit(
+                            "stage:participant_left",
+                            json!({
+                                "participant_id": participant_id,
+                                "display_name": display_name,
+                            }),
+                        );
+                    }
                     McpServerEvent::PostAdded { post, participant } => {
                         let _ = mcp_app.emit("stage:post_added", &post);
                         enqueue_post_speech(&mcp_speech_cfg, &mcp_audio, &post, &participant);

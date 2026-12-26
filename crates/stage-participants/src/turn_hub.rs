@@ -394,7 +394,7 @@ impl PullTurnHub {
         }
     }
 
-    /// 特定参加者の待機を停止通知で解除する（権限剥奪・離脱時など）。
+    /// 特定参加者の待機および進行中ターンを停止通知で解除する（権限剥奪・明示退出時など）。
     pub fn cancel_participant(&self, participant_id: &str, reason: &str, detail: &str) {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(waiter) = g.waiters.remove(participant_id) {
@@ -402,6 +402,12 @@ impl PullTurnHub {
                     reason: reason.to_string(),
                     detail: detail.to_string(),
                 });
+            }
+            if let Some(mut turn) = g.pending_turns.remove(participant_id) {
+                let tid = turn.turn_id.clone();
+                turn.used = true;
+                let _ = turn.reply_tx.take();
+                g.record_consumed_turn(tid);
             }
         }
     }

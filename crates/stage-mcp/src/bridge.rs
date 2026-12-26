@@ -1063,14 +1063,14 @@ mod tests {
         assert_eq!(f2, StdioFraming::ContentLength);
         let resp2: Value = serde_json::from_slice(&resp2_bytes).unwrap();
         assert_eq!(resp2["id"], 2);
-        assert_eq!(resp2["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(resp2["result"]["tools"].as_array().unwrap().len(), 11);
         assert!(read_stdio_message(&mut reader).await.unwrap().is_none());
         loop_task.await.unwrap();
 
         // 3. サーバー #1 に接続済みキャッシュを持ったブリッジで、サーバー再起動（新ポート＋新トークン）へ自動追従
         let ok_before = bridge.handle_raw_message(&tools_req).await.unwrap();
         let ok_before_v: Value = serde_json::from_slice(&ok_before).unwrap();
-        assert_eq!(ok_before_v["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(ok_before_v["result"]["tools"].as_array().unwrap().len(), 11);
 
         handle1.shutdown();
         let handle2 = start_mcp_http_server(
@@ -1094,7 +1094,7 @@ mod tests {
         // ブリッジを再起動せずそのまま呼び出すと、1 回再読込して新サーバーへ自動追従する
         let ok_after = bridge.handle_raw_message(&tools_req).await.unwrap();
         let ok_after_v: Value = serde_json::from_slice(&ok_after).unwrap();
-        assert_eq!(ok_after_v["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(ok_after_v["result"]["tools"].as_array().unwrap().len(), 11);
 
         // 4. 再読込しても 401 が続く場合は無限リトライせず -32001 案内エラーを返し、トークンを絶対に含めない
         let bogus_token = "SECRET_BOGUS_TOKEN_MUST_NOT_LEAK_999";
@@ -1153,6 +1153,7 @@ mod tests {
         for unsafe_req in [
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"board_post","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"board_join","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"board_leave","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"board_retract_post","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"board_declare_capabilities","arguments":{}}}),
             json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"unknown_future_tool","arguments":{}}}),

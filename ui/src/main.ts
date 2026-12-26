@@ -30,6 +30,8 @@ import {
   computeExternalJoinSummary,
   formatCapabilityApprovalSummary,
   formatOwnerLabelChip,
+  isApprovalDismissed,
+  recordApprovalDismissal,
   RETRACTED_POST_PLACEHOLDER,
   summarizeDeclaredCapabilities,
 } from "./mcp/joinHelpers";
@@ -3461,9 +3463,12 @@ function bindEvents(): void {
 
   els.btnDismissApproval.addEventListener("click", () => {
     if (state.pendingApproval) {
-      state.dismissedApprovals.set(
+      recordApprovalDismissal(
+        state.dismissedApprovals,
         state.pendingApproval.participant_id,
-        Date.now() + APPROVAL_DISMISS_COOLDOWN_MS,
+        state.pendingApproval.display_name,
+        Date.now(),
+        APPROVAL_DISMISS_COOLDOWN_MS,
       );
     }
     state.pendingApproval = null;
@@ -4417,10 +4422,39 @@ async function subscribeTauriEvents(): Promise<void> {
     },
   );
 
+  await listen<{ participant_id: string; display_name: string }>(
+    "stage:participant_left",
+    (ev) => {
+      const { participant_id, display_name } = ev.payload;
+      state.participants = state.participants.filter((p) => p.participant_id !== participant_id);
+      delete state.mascotLeaseActive[participant_id];
+      delete state.participantEmotions[participant_id];
+      delete state.lipSyncLevels[participant_id];
+      state.avatarSprites.delete(participant_id);
+      if (state.pendingApproval?.participant_id === participant_id) {
+        state.pendingApproval = null;
+        renderApprovalBanner();
+      }
+      if (state.pendingCapApproval?.participant_id === participant_id) {
+        state.pendingCapApproval = null;
+        renderCapabilityApprovalBanner();
+      }
+      renderParticipantsSidebar();
+      renderStage();
+      showNotice(`👋 ${display_name} が舞台から退出しました`);
+    },
+  );
+
   await listen<PostApprovalRequestEvent>("stage:post_approval_requested", (ev) => {
     const req = ev.payload;
-    const cooldownUntil = state.dismissedApprovals.get(req.participant_id) ?? 0;
-    if (Date.now() < cooldownUntil) {
+    if (
+      isApprovalDismissed(
+        state.dismissedApprovals,
+        req.participant_id,
+        req.display_name,
+        Date.now(),
+      )
+    ) {
       return;
     }
     if (state.pendingApproval?.participant_id === req.participant_id) {

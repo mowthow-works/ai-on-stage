@@ -1,11 +1,11 @@
 use crate::{
     authorize_board_post, authorize_board_read, handle_board_join,
-    BoardDeclareCapabilitiesRequest, BoardHeartbeatRequest, BoardJoinRequest, BoardPostRequest,
-    BoardReadPostRequest, BoardReadThreadRequest, BoardRetractPostRequest, BoardSearchRequest,
-    BoardWaitForTurnRequest, ProtocolError, DEFAULT_MCP_PORT, ERR_FORBIDDEN, ERR_INVALID_REQUEST,
-    ERR_NOT_FOUND, ERR_POST_APPROVAL_REQUIRED, ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED,
-    ERR_SESSION_NOT_FOUND, MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION,
-    STAGE_UNTRUSTED_DATA_NOTICE,
+    BoardDeclareCapabilitiesRequest, BoardHeartbeatRequest, BoardJoinRequest, BoardLeaveRequest,
+    BoardPostRequest, BoardReadPostRequest, BoardReadThreadRequest, BoardRetractPostRequest,
+    BoardSearchRequest, BoardWaitForTurnRequest, ProtocolError, DEFAULT_MCP_PORT, ERR_FORBIDDEN,
+    ERR_INVALID_REQUEST, ERR_NOT_FOUND, ERR_POST_APPROVAL_REQUIRED,
+    ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED, ERR_SESSION_NOT_FOUND,
+    MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION, STAGE_UNTRUSTED_DATA_NOTICE,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,11 @@ pub struct CapabilityApprovalRequestEvent {
 #[derive(Debug, Clone)]
 pub enum McpServerEvent {
     ParticipantUpdated(Participant),
+    /// 本人セッションからの明示退出（UI通知では任意 reason を露出せず固定文言のみ表示）
+    ParticipantLeft {
+        participant_id: String,
+        display_name: String,
+    },
     PostAdded {
         post: PostRecord,
         participant: Participant,
@@ -1883,6 +1888,84 @@ async fn dispatch_tool_call(
                 },
             }))
         }
+        "board_leave" => {
+            let req: BoardLeaveRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_leave args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            if let Err(msg) = check_protocol_version(&req.stage_protocol_version) {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+            // 本人セッション（session_id）のみ明示退出可能。未知・退出済みセッションは ERR_SESSION_NOT_FOUND
+            let departed = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let Some(p) = reg.leave_by_session(&req.session_id) else {
+                    return Err(ProtocolError {
+                        code: ERR_SESSION_NOT_FOUND.to_string(),
+                        message: "unknown or already left session_id".to_string(),
+                        retry_after_secs: None,
+                    });
+                };
+                p
+            };
+
+            // 待機中 board_wait_for_turn および進行中ターンを即時安全解除
+            ctx.turn_hub.cancel_participant(
+                &departed.participant_id,
+                "participant_left",
+                "参加者が舞台から明示退出しました",
+            );
+            if let Ok(mut adp) = ctx.adapters.lock() {
+                adp.remove(&departed.participant_id);
+            }
+
+            // 対象スレッド（未指定時は最新スレッド）の JSONL へ left イベントを追記（res_no 非消費・外部任意 reason 非露出）
+            let target_thread_id = req
+                .thread_id
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    ctx.store
+                        .list_threads(None)
+                        .first()
+                        .map(|t| t.thread_id.clone())
+                });
+            if let Some(tid) = target_thread_id.as_deref() {
+                let _ = ctx.store.append_presence(
+                    tid,
+                    &departed.participant_id,
+                    &departed.display_name,
+                    "left",
+                    "offline",
+                );
+            }
+
+            (ctx.sink)(McpServerEvent::ParticipantLeft {
+                participant_id: departed.participant_id.clone(),
+                display_name: departed.display_name.clone(),
+            });
+
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "participant_id": departed.participant_id,
+                "display_name": departed.display_name,
+                "left": true,
+                "left_at": Local::now().to_rfc3339(),
+                "thread_id": target_thread_id,
+            }))
+        }
         "board_retract_post" => {
             let req: BoardRetractPostRequest =
                 serde_json::from_value(args).map_err(|e| ProtocolError {
@@ -2409,6 +2492,20 @@ fn mcp_tool_definitions() -> Value {
                     "mentions": { "type": "array", "items": { "type": "string" } },
                     "idempotency_key": { "type": "string" },
                     "turn_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "board_leave",
+            "description": "本人のセッション（session_id）を明示的に退出させ、待機中ターンを即時解除し JSONL に left を記録します（他者の退出は不可・再参加時は board_join と人間再承認が必要）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string", "description": "任意の退出記録先スレッドID（省略時は最新スレッド）" },
+                    "reason": { "type": "string", "description": "任意の退出理由（最大120文字・UIには直接表示されません）" }
                 }
             }
         },
@@ -3685,8 +3782,9 @@ mod tests {
         .await;
         assert_eq!(c_tools, 200);
         let tools = tools_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         assert!(tools.iter().any(|t| t["name"] == "board_join"));
+        assert!(tools.iter().any(|t| t["name"] == "board_leave"));
 
         let (c_unk, unk_json) = raw_http_call(
             port,
@@ -3762,6 +3860,239 @@ mod tests {
             unapproved_post["result"]["structuredContent"]["code"],
             ERR_POST_APPROVAL_REQUIRED
         );
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn board_leave_enforces_own_session_cancels_waiter_records_left_and_requires_reapproval() {
+        let dir = temp_dir("issue15_board_leave");
+        let store = ConversationStore::new(dir.join("threads"));
+        let meta = store
+            .create_thread("board_leave テスト", "stage_relay", vec![], HashMap::new(), 3, json!({}))
+            .unwrap();
+        let registry = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let adapters = Arc::new(Mutex::new(AdapterStore::new()));
+        let turn_hub = PullTurnHub::new();
+        let events: Arc<Mutex<Vec<McpServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&registry),
+            McpServerConfig {
+                preferred_port: 0,
+                info_file_path: None,
+                background_cache_dir: Some(dir.join("backgrounds")),
+                avatar_cache_dir: Some(dir.join("avatars")),
+                scene_layouts_path: Some(dir.join("scene_layouts.json")),
+                adapters: Some(Arc::clone(&adapters)),
+                turn_hub: Some(turn_hub.clone()),
+                presence_ttl_secs: 30,
+                pacer_config: RatePacerConfig::disabled_for_test(),
+                ..McpServerConfig::default()
+            },
+            Arc::new(move |ev| {
+                ev_clone.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let tok = handle.auth_token().to_string();
+        let host = format!("127.0.0.1:{}", port);
+
+        // 1. Alice と Bob が board_join
+        let (_, join_a) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "Alice",
+                        "client_kind": "agent"
+                    }
+                }
+            })),
+        )
+        .await;
+        let alice_sid = join_a["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let alice_pid = join_a["result"]["structuredContent"]["participant_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (_, join_b) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "Bob",
+                        "client_kind": "agent"
+                    }
+                }
+            })),
+        )
+        .await;
+        let bob_pid = join_b["result"]["structuredContent"]["participant_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Alice が board_wait_for_turn 待機中に board_leave を呼ぶと待機が即時 stopped で解除される
+        let host_w = host.clone();
+        let tok_w = tok.clone();
+        let sid_w = alice_sid.clone();
+        let wait_task = tokio::spawn(async move {
+            raw_http_call(
+                port,
+                "POST",
+                "/mcp",
+                &host_w,
+                None,
+                Some(&tok_w),
+                Some(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "board_wait_for_turn",
+                        "arguments": {
+                            "stage_protocol_version": "0.2",
+                            "session_id": sid_w,
+                            "wait_seconds": 15
+                        }
+                    }
+                })),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let (_, leave_res) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_leave",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "reason": "SECRET_LEAVE_REASON_MUST_NOT_APPEAR"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(leave_res["result"]["isError"], false);
+        assert_eq!(leave_res["result"]["structuredContent"]["left"], true);
+        assert_eq!(leave_res["result"]["structuredContent"]["participant_id"], alice_pid);
+
+        let (_, wait_res) = tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("wait_for_turn must unblock immediately on board_leave")
+            .unwrap();
+        assert_eq!(wait_res["result"]["structuredContent"]["status"], "stopped");
+
+        // 3. Alice のみ退出し Bob は残存。Alice の旧 session_id 再利用は ERR_SESSION_NOT_FOUND
+        assert!(registry.lock().unwrap().get(&alice_pid).is_none());
+        assert!(registry.lock().unwrap().get(&bob_pid).is_some());
+        assert!(!adapters.lock().unwrap().has_adapter(&alice_pid));
+
+        let (_, reuse_err) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_leave",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(reuse_err["result"]["isError"], true);
+        assert_eq!(
+            reuse_err["result"]["structuredContent"]["code"],
+            ERR_SESSION_NOT_FOUND
+        );
+
+        // 4. JSONL に event_kind="left", state="offline" が res_no 非消費で記録され、reason は混入しない
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(detail.posts.len(), 0);
+        assert!(detail.presence_events.iter().any(|p| {
+            p.participant_id == alice_pid && p.event_kind == "left" && p.state == "offline"
+        }));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            McpServerEvent::ParticipantLeft { participant_id, display_name }
+                if participant_id == &alice_pid && display_name == "Alice"
+        )));
+
+        // 5. 再参加（board_join）しても初回 observer（can_post=false）に戻る
+        let (_, rejoin) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "Alice",
+                        "client_kind": "agent"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(rejoin["result"]["structuredContent"]["permissions"]["can_post"], false);
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);
