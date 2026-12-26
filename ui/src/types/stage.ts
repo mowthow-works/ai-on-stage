@@ -439,6 +439,26 @@ export interface RelayRuntimeStatus {
   human_turn_targets?: RelayTurnTarget[];
 }
 
+export interface NearbyMascotInfo {
+  mascot_id: string;
+  display_name: string;
+  kind?: string | null;
+  endpoint_url: string;
+  pid?: number | null;
+  updated_at?: string | null;
+  voice_id?: string | null;
+  accent_color?: string | null;
+  supports_stage_profile: boolean;
+  supports_render_voice: boolean;
+  supports_stage_participation: boolean;
+  reachable: boolean;
+  has_saved_token: boolean;
+  saved_participant_id?: string | null;
+  in_stage: boolean;
+  lease_active: boolean;
+  source: string;
+}
+
 export interface MascotAdapterPublicInfo {
   participant_id: string;
   display_name: string;
