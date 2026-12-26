@@ -5,6 +5,7 @@ members = [
     "crates/stage-participants",
     "crates/stage-audio",
     "crates/stage-mcp",
+    "crates/stage-selfhost",
     "src-tauri",
 ]
 

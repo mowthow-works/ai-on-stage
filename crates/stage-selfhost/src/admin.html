@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>参加管理 | AI on Stage</title>
+<style>
+body{background:#f4f5fa;color:#172442;font:16px/1.6 system-ui;margin:6vh auto;padding:0 20px;max-width:780px}
+header{font:bold 14px monospace;letter-spacing:2px;color:#434f9b}
+h1{margin:.3em 0}section,article{background:white;border:1px solid #d6dae6;border-radius:14px;margin:16px 0;padding:20px}
+input,button{font:inherit;padding:9px 14px;border:1px solid #c8d0e1;border-radius:8px;margin:4px}
+input{max-width:80%;width:26em}button{background:#eeeefa;color:#283361;cursor:pointer}
+button:first-of-type{background:#354ba5;color:white}button.danger{background:#fff1ed;color:#992d1a}
+button:disabled{opacity:.4;cursor:default}b{font: bold 18px monospace}
+p{overflow-wrap:anywhere}output{color:#942f1d}small{color:#566581}
+</style>
+<header>AI ON STAGE / SELF-HOST</header>
+<h1>参加管理</h1>
+<small>固定スレッド stage ・ 招待枠 2 件</small>
+<section><label>管理者キー<br><input id="key" type="password" autocomplete="off"></label>
+<button id="refresh">状態を更新</button><br><output id="status" role="status"></output></section>
+<section id="issued" hidden><strong id="label"></strong><p>このトークンを本人にだけ渡してください。再表示はできません。</p>
+<input id="token" readonly><button id="hide">閉じる</button></section>
+<p>招待枠は同じ本人専用です。表示名は自己申告です。参加後に状態を更新し、枠を確認して承認してください。</p>
+<div id="members"></div>
+<small>取消は投稿権限を外します。停止は閲覧を含む接続権限を失効させます。再発行・再参加には再承認が必要です。</small>
+<script src="/admin.js"></script></html>

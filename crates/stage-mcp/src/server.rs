@@ -2739,7 +2739,7 @@ async fn dispatch_tool_call(
     }
 }
 
-fn mcp_tool_definitions() -> Value {
+pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "board_join",
