@@ -1615,6 +1615,79 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   transition: filter 0.48s ease, opacity 0.48s ease;
 }
 
+/* 既定アバター A/B（人間: シアン / AI: 紫、背景透過 PNG を円形枠へ余白なく馴染ませる） */
+.default-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transform: scale(1.03);
+  transition: filter 0.48s ease, opacity 0.48s ease, transform 0.25s ease;
+}
+
+.stage-card.has-default-avatar.speaking .stage-avatar {
+  transform: scale(1.045);
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--card-accent, #38bdf8) 62%, transparent),
+    0 0 28px color-mix(in srgb, var(--card-accent, #38bdf8) 88%, transparent),
+    0 10px 26px rgba(2, 6, 23, 0.55);
+}
+
+/* 既定アバター用の音声波形バー（リップシンク画像の代わりに発話中だけアニメーション表示） */
+.stage-voice-wave {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 3px 10px;
+  margin-top: -2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.44);
+  opacity: 0;
+  transform: translateY(-4px) scaleY(0.7);
+  pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.stage-card.speaking .stage-voice-wave {
+  opacity: 1;
+  transform: translateY(0) scaleY(1);
+}
+
+.stage-voice-bar {
+  width: 3.5px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--wave-color, var(--card-accent, #38bdf8));
+  box-shadow: 0 0 6px color-mix(in srgb, var(--wave-color, var(--card-accent, #38bdf8)) 70%, transparent);
+  transform-origin: center;
+  transform: scaleY(var(--bar-scale, 0.24));
+  transition: transform 0.08s linear;
+}
+
+.stage-card.speaking .stage-voice-bar {
+  animation: default-voice-wave-pulse 0.72s ease-in-out infinite alternate;
+}
+
+.stage-card.speaking .stage-voice-bar:nth-child(2) { animation-delay: 0.09s; }
+.stage-card.speaking .stage-voice-bar:nth-child(3) { animation-delay: 0.18s; }
+.stage-card.speaking .stage-voice-bar:nth-child(4) { animation-delay: 0.04s; }
+.stage-card.speaking .stage-voice-bar:nth-child(5) { animation-delay: 0.22s; }
+.stage-card.speaking .stage-voice-bar:nth-child(6) { animation-delay: 0.13s; }
+.stage-card.speaking .stage-voice-bar:nth-child(7) { animation-delay: 0.27s; }
+
+@keyframes default-voice-wave-pulse {
+  0% {
+    opacity: 0.76;
+    filter: brightness(0.95);
+  }
+  100% {
+    opacity: 1;
+    filter: brightness(1.18);
+  }
+}
+
 /* 攻殻機動隊＋マクロス通信HUD風：走査線レイヤー（円形は円内クリップ・透過PNG立ち絵は mask-image でキャラ形状のみへクリップ） */
 .stage-scanlines {
   position: absolute;
@@ -1738,6 +1811,7 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 
 /* 参照のみ（承認待ち）／単体復帰中：背景動画でも安っぽくならない低彩度＋控えめ透過、足元影とネームプレートはくっきり維持 */
 .stage-card[data-visual-state="spectating"] .avatar-sprite-img,
+.stage-card[data-visual-state="spectating"] .default-avatar-img,
 .stage-card[data-visual-state="spectating"] .stage-avatar svg {
   filter: saturate(0.28) brightness(0.92);
   opacity: 0.82;
@@ -1763,6 +1837,7 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 }
 
 .stage-card[data-visual-state="offline"]:not(.mode-bust) .avatar-sprite-img,
+.stage-card[data-visual-state="offline"]:not(.mode-bust) .default-avatar-img,
 .stage-card[data-visual-state="offline"]:not(.mode-bust) .stage-avatar svg {
   filter: grayscale(1) brightness(0.45) contrast(1.18);
   opacity: 0.9;
