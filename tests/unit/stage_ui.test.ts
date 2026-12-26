@@ -43,6 +43,12 @@ import {
   evaluateBackdropTreatment,
 } from "../../ui/src/scene/luminance";
 import {
+  buildBridgeJoinPrompt,
+  buildClaudeRegisterCommand,
+  buildCodexLaunchCommand,
+  buildCodexRegisterCommand,
+} from "../../ui/src/mcp/bridgeSetup";
+import {
   computeExternalJoinSummary,
   formatCapabilityApprovalSummary,
   formatOwnerLabelChip,
@@ -795,5 +801,29 @@ describe("Issue #12 release mode cleanup (--demo toggle, human host composer, th
     expect(meta.text).not.toContain("conv_20261225_001");
     expect(meta.tooltip).toContain("conv_20261225_001");
     expect(meta.tooltip).toContain("presence記録 4 件");
+  });
+});
+
+describe("Issue #14 local auto-discovery MCP bridge setup snippets (token-free)", () => {
+  it("builds Codex / Claude Code registration, launch, and join snippets without any auth token", () => {
+    const bridgePath = "E:\\Project\\DesktopGadgets\\AIonStage\\target\\debug\\ai-on-stage-bridge.exe";
+    const codexReg = buildCodexRegisterCommand(bridgePath);
+    const codexLaunch = buildCodexLaunchCommand();
+    const claudeReg = buildClaudeRegisterCommand(bridgePath);
+    const joinPrompt = buildBridgeJoinPrompt("Codex");
+
+    expect(codexReg).toContain("codex mcp add ai-on-stage -- ");
+    expect(codexReg).toContain("ai-on-stage-bridge.exe");
+    expect(codexLaunch).toBe("codex -c mcp_servers.ai-on-stage.enabled=true");
+    expect(claudeReg).toContain("claude mcp add --transport stdio ai-on-stage -- ");
+    expect(joinPrompt).toContain("board_join");
+    expect(joinPrompt).toContain('display_name: "Codex"');
+
+    // トークンや認証ヘッダが一切混入しないこと
+    for (const text of [codexReg, codexLaunch, claudeReg, joinPrompt]) {
+      expect(text).not.toContain("Bearer");
+      expect(text).not.toContain("AI_ON_STAGE_TOKEN");
+      expect(text).not.toContain("Authorization");
+    }
   });
 });

@@ -2271,6 +2271,40 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   line-height: 1.55;
 }
 
+/* ツール別招待タブ・ローカルブリッジ導線（Issue #14） */
+.invite-tab-bar {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  width: 100%;
+  margin: 6px 0 8px;
+}
+
+.invite-tab-bar .seg-btn {
+  text-align: center;
+  padding: 4px 4px;
+  font-size: 11px;
+}
+
+.invite-note {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--text-sub);
+  line-height: 1.45;
+}
+
+.invite-note code {
+  background: #f1f5f9;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+}
+
+.join-status-foot {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+}
+
 /* 狭幅レスポンシブ：左ペイン畳み込み＆キャラサイズ最適化 */
 @media (max-width: 960px) {
   .sidebar {

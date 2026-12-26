@@ -1,5 +1,6 @@
 //! `stage-mcp` — 127.0.0.1 限定 掲示板 Streamable HTTP MCP サーバー（v0.1）
 
+pub mod bridge;
 pub mod server;
 
 use serde::{Deserialize, Serialize};

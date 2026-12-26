@@ -275,6 +275,39 @@ async fn verify_mascot_stage_lease_strict(
 }
 
 #[derive(Serialize)]
+pub struct BridgeSetupInfo {
+    pub bridge_command_path: String,
+    pub bridge_available: bool,
+}
+
+fn resolve_bridge_setup_info() -> BridgeSetupInfo {
+    let bin_name = if cfg!(windows) {
+        "ai-on-stage-bridge.exe"
+    } else {
+        "ai-on-stage-bridge"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return BridgeSetupInfo {
+                    bridge_command_path: sibling.to_string_lossy().to_string(),
+                    bridge_available: true,
+                };
+            }
+            return BridgeSetupInfo {
+                bridge_command_path: sibling.to_string_lossy().to_string(),
+                bridge_available: false,
+            };
+        }
+    }
+    BridgeSetupInfo {
+        bridge_command_path: bin_name.to_string(),
+        bridge_available: false,
+    }
+}
+
+#[derive(Serialize)]
 pub struct InitialStateResponse {
     pub data_dir: String,
     pub threads: Vec<ThreadSummary>,
@@ -283,6 +316,7 @@ pub struct InitialStateResponse {
     pub speech_status: SpeechRuntimeStatus,
     pub relay_status: RelayRuntimeStatus,
     pub mcp_status: Option<McpPublicStatus>,
+    pub bridge_setup: BridgeSetupInfo,
     pub mascot_adapters: Vec<MascotAdapterPublicInfo>,
     pub active_mascot_leases: Vec<String>,
     pub demo_running: bool,
@@ -493,11 +527,17 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse,
         speech_status,
         relay_status,
         mcp_status,
+        bridge_setup: resolve_bridge_setup_info(),
         mascot_adapters,
         active_mascot_leases,
         demo_running,
         demo_mode: state.demo_mode,
     })
+}
+
+#[tauri::command]
+fn get_bridge_setup_info() -> BridgeSetupInfo {
+    resolve_bridge_setup_info()
 }
 
 #[tauri::command]
@@ -2137,6 +2177,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
+            get_bridge_setup_info,
             get_mcp_status,
             get_mcp_token_for_copy,
             get_join_guide_snippet,

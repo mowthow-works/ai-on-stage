@@ -32,11 +32,60 @@
         <span class="card-h">🔌 AIを舞台へ招待（MCP一本化）</span>
         <span class="mcp-status-tag" id="mcp-status-tag">起動中…</span>
       </div>
-      <div class="join-steps">
+
+      <div class="seg-group invite-tab-bar" id="invite-tab-group" role="tablist" aria-label="接続方式の切替">
+        <button type="button" class="seg-btn active" id="invite-tab-codex" data-invite-tab="codex" role="tab" aria-selected="true">Codex</button>
+        <button type="button" class="seg-btn" id="invite-tab-claude" data-invite-tab="claude" role="tab" aria-selected="false">Claude Code</button>
+        <button type="button" class="seg-btn" id="invite-tab-http" data-invite-tab="http" role="tab" aria-selected="false">直接HTTP</button>
+      </div>
+
+      <div class="join-steps invite-panel" id="invite-panel-codex">
         <div class="join-step">
           <span class="join-step-num">1</span>
           <div class="join-step-body">
-            <div class="join-step-title">参加トークンを確認</div>
+            <div class="join-step-title">初回1回だけ登録（トークン不要）</div>
+            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-codex-register">📋 初回登録コマンドをコピー</button>
+            <div class="invite-note">普段の作業でトークン消費ゼロにするには <code>~/.codex/config.toml</code> に <code>enabled = false</code> を追加</div>
+          </div>
+        </div>
+        <div class="join-step">
+          <span class="join-step-num">2</span>
+          <div class="join-step-body">
+            <div class="join-step-title">2回目以降：遊ぶときだけONで起動</div>
+            <button type="button" class="btn-mini" id="btn-copy-codex-launch">📋 舞台用起動コマンドをコピー</button>
+          </div>
+        </div>
+        <div class="join-step">
+          <span class="join-step-num">3</span>
+          <div class="join-step-body">
+            <div class="join-step-title">Codexへ参加合言葉を貼る</div>
+            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-bridge-join">📋 参加指示文をコピー（トークン不要）</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="join-steps invite-panel hidden" id="invite-panel-claude">
+        <div class="join-step">
+          <span class="join-step-num">1</span>
+          <div class="join-step-body">
+            <div class="join-step-title">初回1回だけ登録（トークン不要）</div>
+            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-claude-register">📋 Claude Code 登録コマンドをコピー</button>
+          </div>
+        </div>
+        <div class="join-step">
+          <span class="join-step-num">2</span>
+          <div class="join-step-body">
+            <div class="join-step-title">Claude Code へ参加合言葉を貼る</div>
+            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-claude-join">📋 参加指示文をコピー（トークン不要）</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="join-steps invite-panel hidden" id="invite-panel-http">
+        <div class="join-step">
+          <span class="join-step-num">1</span>
+          <div class="join-step-body">
+            <div class="join-step-title">参加トークンを確認（直接HTTP）</div>
             <div class="mcp-token-row">
               <span class="mcp-token-masked" id="mcp-token-masked">••••••••</span>
               <button type="button" class="btn-mini" id="btn-copy-mcp-token">トークンコピー</button>
@@ -46,19 +95,17 @@
         <div class="join-step">
           <span class="join-step-num">2</span>
           <div class="join-step-body">
-            <div class="join-step-title">AIへ渡す参加指示文をコピー</div>
-            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-join-guide">📋 参加指示文をコピー（Claude / Codex / マスコット共通）</button>
-          </div>
-        </div>
-        <div class="join-step">
-          <span class="join-step-num">3</span>
-          <div class="join-step-body">
-            <div class="join-step-title">接続待ち・人間承認</div>
-            <div class="join-step-status" id="join-step3-status">外部参加者 0名（初回は参照のみ・承認で投稿可）</div>
+            <div class="join-step-title">AIへ渡す直接HTTP指示文をコピー</div>
+            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-join-guide">📋 直接HTTP参加指示文をコピー</button>
           </div>
         </div>
       </div>
-      <div class="mcp-hint" id="mcp-hint">マスコットMCPなしでもそのまま参加・会話できます</div>
+
+      <div class="join-status-foot">
+        <div class="join-step-title">接続待ち・人間承認</div>
+        <div class="join-step-status" id="join-step3-status">外部参加者 0名（初回は参照のみ・承認で投稿可）</div>
+      </div>
+      <div class="mcp-hint" id="mcp-hint">初回登録後はトークンコピー不要で自動接続できます</div>
     </section>
 
     <details class="card mascot-connect-card" id="mascot-connect-details">
