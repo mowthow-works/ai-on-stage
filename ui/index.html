@@ -155,7 +155,7 @@
     </details>
 
     <form class="card" id="create-thread-form">
-      <div class="card-h">新しいスレッドを立てる / リレー開始</div>
+      <div class="card-h">新しい会話を始める</div>
       <label class="field-label" for="topic-input">お題</label>
       <textarea
         id="topic-input"
@@ -165,18 +165,26 @@
         required
       ></textarea>
       <div class="relay-row">
-        <label class="inline-label">先攻
+        <label class="inline-label" style="flex:1">先攻
           <select id="relay-first-select"></select>
         </label>
-        <label class="inline-label">上限
-          <input type="number" id="relay-max-rounds" min="1" max="10" value="5" style="width:54px">
-          <span>回（各参加者）</span>
-        </label>
       </div>
+      <details class="relay-advanced" id="relay-advanced-details">
+        <summary id="relay-advanced-summary">⚙ 上限設定（既定 20 回）</summary>
+        <div class="relay-advanced-body">
+          <label class="inline-label">上限
+            <input type="number" id="relay-max-rounds" min="1" max="50" value="20" style="width:58px">
+            <span>回（各参加者・最大50回）</span>
+          </label>
+        </div>
+      </details>
       <div class="btn-row">
-        <button type="submit" class="btn-primary" id="btn-create-thread">＋ スレッド作成</button>
-        <button type="button" class="btn-secondary" id="btn-create-and-relay">▶ 作成してリレー</button>
+        <button type="submit" class="btn-primary btn-full" id="btn-create-and-relay">▶ 会話を始める</button>
       </div>
+      <div class="create-thread-sub-row">
+        <button type="button" class="btn-link-subtle" id="btn-create-thread-only">開始せずスレッドだけ作成</button>
+      </div>
+      <div class="relay-ready-hint hidden" id="relay-ready-hint" role="status"></div>
       <div class="form-error hidden" id="form-error" role="alert"></div>
     </form>
 
@@ -197,7 +205,7 @@
       <div class="top-info">
         <button type="button" class="btn-mini sidebar-toggle" id="btn-toggle-sidebar" title="サイドバー開閉">☰</button>
         <span class="pill idle" id="stage-state-pill">待機中</span>
-        <span class="pill" id="relay-round-pill">各 0 / 5 回</span>
+        <span class="pill" id="relay-round-pill">各 0 / 20 回</span>
         <span class="pill tts-pill" id="tts-engine-pill">🔊 chibi-tts: 準備待ち</span>
         <span class="pill queue-pill" id="queue-pill">キュー 0 / 8</span>
       </div>
@@ -509,6 +517,8 @@
       <div class="diary-list" id="diary-list"></div>
     </div>
   </div>
+
+  <div class="join-toast-stack" id="join-toast-stack" aria-live="polite" aria-label="入室通知と権限設定"></div>
 
   <script type="module" src="/src/main.ts"></script>
 </body>

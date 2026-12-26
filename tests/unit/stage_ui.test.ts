@@ -7,6 +7,14 @@ import {
   formatDiarySummaryText,
 } from "../../ui/src/diary/helpers";
 import {
+  buildJoinPresetPermissions,
+  clampRelayMaxRounds,
+  DEFAULT_RELAY_MAX_ROUNDS,
+  MAX_RELAY_MAX_ROUNDS,
+  resolveCreateThreadActionState,
+  resolveParticipantVisualState,
+} from "../../ui/src/stage/phase1Helpers";
+import {
   filterManualComposerParticipants,
   HUMAN_HOST_DISPLAY_NAME,
   HUMAN_HOST_PARTICIPANT_ID,
@@ -462,7 +470,7 @@ describe("Issue #7 unified MCP join & capability helpers", () => {
       {
         participant_id: "p_alice",
         display_name: "アリス",
-        client_kind: "agent",
+        client_kind: "agent" as const,
         permissions: { can_read: true, can_post: false, can_relay: false, tts_enabled: false },
         presence: "online",
         manifest: {
@@ -846,5 +854,144 @@ describe("Issue #15 board_leave rejoin approval banner cooldown", () => {
     expect(isApprovalDismissed(map, "p_other", "Claude", t0 + 10_000)).toBe(false);
     // 60 秒経過後は解除
     expect(isApprovalDismissed(map, "p_new_2", "Codex", t0 + 60_001)).toBe(false);
+  });
+});
+
+describe("Issue #16 Phase 1 helpers (5-state avatar visuals, 1-action thread start, max rounds 20/50, join presets)", () => {
+  it("resolves all 5 avatar visual states with proper precedence", () => {
+    expect(
+      resolveParticipantVisualState({
+        isSpeaking: true,
+        isWaitingReply: true,
+        presence: "offline",
+        clientKind: "agent",
+        canPost: false,
+        leaseReleased: true,
+      }),
+    ).toBe("speaking");
+
+    expect(
+      resolveParticipantVisualState({
+        isSpeaking: false,
+        isWaitingReply: true,
+        presence: "online",
+        clientKind: "agent",
+        canPost: true,
+        leaseReleased: false,
+      }),
+    ).toBe("waiting_reply");
+
+    expect(
+      resolveParticipantVisualState({
+        isSpeaking: false,
+        isWaitingReply: false,
+        presence: "offline",
+        clientKind: "agent",
+        canPost: true,
+        leaseReleased: false,
+      }),
+    ).toBe("offline");
+
+    // 承認待ち（参照のみ）と単体復帰中は spectating
+    expect(
+      resolveParticipantVisualState({
+        isSpeaking: false,
+        isWaitingReply: false,
+        presence: "online",
+        clientKind: "agent",
+        canPost: false,
+        leaseReleased: false,
+      }),
+    ).toBe("spectating");
+
+    expect(
+      resolveParticipantVisualState({
+        isSpeaking: false,
+        isWaitingReply: false,
+        presence: "online",
+        clientKind: "mascot",
+        canPost: true,
+        leaseReleased: true,
+      }),
+    ).toBe("spectating");
+
+    // オンライン待機中
+    expect(
+      resolveParticipantVisualState({
+        isSpeaking: false,
+        isWaitingReply: false,
+        presence: "online",
+        clientKind: "agent",
+        canPost: true,
+        leaseReleased: false,
+      }),
+    ).toBe("online");
+  });
+
+  it("switches create-thread primary button between start-immediately and wait-for-participants", () => {
+    const mk = (id: string, canPost: boolean, canRelay: boolean, presence: "online" | "offline") => ({
+      participant_id: id,
+      display_name: id,
+      client_kind: "agent" as const,
+      permissions: { can_read: true, can_post: canPost, can_relay: canRelay, tts_enabled: true },
+      presence,
+      manifest: {
+        avatar_label: id,
+        accent_color: "#38bdf8",
+        voice_id: "mio",
+        voice_engine: "chibi-tts",
+        role_tagline: "",
+        emotions: [],
+      },
+      last_seen_at: "",
+    });
+
+    const empty = resolveCreateThreadActionState([]);
+    expect(empty.canStartRelay).toBe(false);
+    expect(empty.primaryLabel).toBe("＋ スレッド作成（参加待ち）");
+    expect(empty.missingCount).toBe(2);
+
+    // 1名はオンライン・1名はオフライン → まだ1名不足
+    const oneReady = resolveCreateThreadActionState([
+      mk("p1", true, true, "online"),
+      mk("p2", true, true, "offline"),
+      mk("p3", false, false, "online"),
+    ]);
+    expect(oneReady.canStartRelay).toBe(false);
+    expect(oneReady.missingCount).toBe(1);
+    expect(oneReady.hint).toContain("あと 1 名");
+
+    // 2名オンライン・投稿＆リレー許可 → 即開始モード
+    const ready = resolveCreateThreadActionState([
+      mk("p1", true, true, "online"),
+      mk("p2", true, true, "online"),
+    ]);
+    expect(ready.canStartRelay).toBe(true);
+    expect(ready.primaryLabel).toBe("▶ 会話を始める");
+    expect(ready.hint).toBeNull();
+  });
+
+  it("clamps relay max rounds to 1..50 with default 20 and builds full/observer join presets", () => {
+    expect(DEFAULT_RELAY_MAX_ROUNDS).toBe(20);
+    expect(MAX_RELAY_MAX_ROUNDS).toBe(50);
+    expect(clampRelayMaxRounds("")).toBe(20);
+    expect(clampRelayMaxRounds(NaN)).toBe(20);
+    expect(clampRelayMaxRounds(0)).toBe(20);
+    expect(clampRelayMaxRounds(1)).toBe(1);
+    expect(clampRelayMaxRounds(35)).toBe(35);
+    expect(clampRelayMaxRounds(999)).toBe(50);
+
+    expect(buildJoinPresetPermissions("full")).toEqual({
+      can_read: true,
+      can_post: true,
+      can_relay: true,
+      tts_enabled: true,
+    });
+    expect(buildJoinPresetPermissions("observer")).toEqual({
+      can_read: true,
+      can_post: false,
+      can_relay: false,
+      tts_enabled: true,
+    });
   });
 });

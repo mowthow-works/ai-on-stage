@@ -1569,6 +1569,7 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 }
 
 .stage-avatar {
+  position: relative;
   width: 140px;
   height: 140px;
   border-radius: 50%;
@@ -1580,7 +1581,7 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   border: 3.5px solid var(--card-accent, #38bdf8);
   box-shadow: 0 8px 22px rgba(2, 6, 23, 0.45);
   overflow: hidden;
-  transition: box-shadow 0.22s ease, border-width 0.22s ease, transform 0.22s ease;
+  transition: box-shadow 0.25s ease, border-color 0.35s ease, border-width 0.22s ease, transform 0.25s ease, filter 0.48s ease, opacity 0.48s ease;
 }
 
 .stage-card.speaking .stage-avatar {
@@ -1591,6 +1592,7 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 }
 
 .stage-avatar-mask {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
@@ -1601,6 +1603,7 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 .stage-avatar svg {
   width: 120px;
   height: 120px;
+  transition: filter 0.48s ease, opacity 0.48s ease;
 }
 
 .avatar-sprite-img {
@@ -1609,7 +1612,222 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   object-fit: cover;
   image-orientation: from-image;
   display: block;
+  transition: filter 0.48s ease, opacity 0.48s ease;
 }
+
+/* 攻殻機動隊＋マクロス通信HUD風：走査線レイヤー（円形は円内クリップ・透過PNG立ち絵は mask-image でキャラ形状のみへクリップ） */
+.stage-scanlines {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 3;
+  background-image:
+    repeating-linear-gradient(
+      to bottom,
+      rgba(103, 232, 249, 0.26) 0px,
+      rgba(103, 232, 249, 0.26) 1px,
+      rgba(2, 6, 23, 0.32) 2px,
+      transparent 4px
+    );
+  background-size: 100% 8px;
+  transition: opacity 0.45s ease;
+}
+
+.stage-card.mode-bust .stage-scanlines {
+  -webkit-mask-image: var(--scanline-mask, none);
+  mask-image: var(--scanline-mask, none);
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-position: center bottom;
+  mask-position: center bottom;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+@keyframes cyber-scan-drift {
+  0% { background-position: 0 0; }
+  100% { background-position: 0 16px; }
+}
+
+@keyframes cyber-think-ring {
+  0%, 100% {
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--card-accent, #38bdf8) 38%, transparent),
+      0 0 14px color-mix(in srgb, var(--card-accent, #38bdf8) 35%, transparent),
+      0 8px 22px rgba(2, 6, 23, 0.45);
+  }
+  50% {
+    box-shadow:
+      0 0 0 5px color-mix(in srgb, var(--card-accent, #38bdf8) 62%, transparent),
+      0 0 24px color-mix(in srgb, var(--card-accent, #38bdf8) 60%, transparent),
+      0 8px 22px rgba(2, 6, 23, 0.45);
+  }
+}
+
+@keyframes cyber-think-floor {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.86;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+}
+
+@keyframes comm-link-enter {
+  0% {
+    opacity: 0.2;
+    filter: grayscale(0.85) brightness(1.35) contrast(1.35);
+    transform: translateY(4px);
+  }
+  35% {
+    opacity: 0.85;
+    filter: grayscale(0.45) brightness(1.18) contrast(1.2);
+    transform: translateY(-1px);
+  }
+  65% {
+    opacity: 0.72;
+    filter: grayscale(0.2) brightness(1.08);
+    transform: translateY(1px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes comm-link-reconnect {
+  0% {
+    filter: grayscale(0.95) brightness(0.55) drop-shadow(0 0 6px rgba(103, 232, 249, 0.8));
+  }
+  45% {
+    filter: grayscale(0.25) brightness(1.12) drop-shadow(0 0 10px rgba(103, 232, 249, 0.65));
+  }
+  100% {
+    filter: none;
+  }
+}
+
+@keyframes comm-wave-bar {
+  0%, 100% { transform: scaleY(0.32); }
+  50% { transform: scaleY(1); }
+}
+
+/* 状態別アバター視覚演出（5段階） */
+.stage-card[data-visual-state="waiting_reply"]:not(.mode-bust) .stage-avatar {
+  animation: cyber-think-ring 1.55s ease-in-out infinite;
+}
+
+.stage-card[data-visual-state="waiting_reply"].mode-bust .stage-avatar {
+  filter:
+    drop-shadow(0 0 4px color-mix(in srgb, var(--card-accent, #38bdf8) 55%, transparent))
+    drop-shadow(0 6px 12px rgba(2, 6, 23, 0.42));
+}
+
+.stage-card[data-visual-state="waiting_reply"].mode-bust .stage-ground-shadow {
+  background: radial-gradient(
+    ellipse at center,
+    color-mix(in srgb, var(--card-accent, #38bdf8) 52%, rgba(2, 6, 23, 0.65)) 0%,
+    rgba(2, 6, 23, 0.28) 55%,
+    transparent 78%
+  );
+  animation: cyber-think-floor 1.55s ease-in-out infinite;
+}
+
+/* 参照のみ（承認待ち）／単体復帰中：背景動画でも安っぽくならない低彩度＋控えめ透過、足元影とネームプレートはくっきり維持 */
+.stage-card[data-visual-state="spectating"] .avatar-sprite-img,
+.stage-card[data-visual-state="spectating"] .stage-avatar svg {
+  filter: saturate(0.28) brightness(0.92);
+  opacity: 0.82;
+}
+
+.stage-card[data-visual-state="spectating"]:not(.mode-bust) .stage-avatar {
+  border-color: color-mix(in srgb, var(--card-accent, #94a3b8) 55%, #94a3b8);
+}
+
+.stage-card[data-visual-state="spectating"] .stage-card-info {
+  opacity: 1;
+  border-style: dashed;
+}
+
+/* オフライン：ダークシルエット＋モノクロ＋暗背景でも消えない淡いシアンリムライト＋キャラ/円形クリップ走査線 */
+.stage-card[data-visual-state="offline"]:not(.mode-bust) .stage-avatar {
+  border-color: rgba(103, 232, 249, 0.62);
+  border-style: dashed;
+  box-shadow:
+    0 0 0 1px rgba(103, 232, 249, 0.35),
+    0 0 16px rgba(56, 189, 248, 0.22),
+    0 8px 20px rgba(2, 6, 23, 0.5);
+}
+
+.stage-card[data-visual-state="offline"]:not(.mode-bust) .avatar-sprite-img,
+.stage-card[data-visual-state="offline"]:not(.mode-bust) .stage-avatar svg {
+  filter: grayscale(1) brightness(0.45) contrast(1.18);
+  opacity: 0.9;
+}
+
+.stage-card[data-visual-state="offline"].mode-bust .stage-avatar {
+  filter:
+    grayscale(1)
+    brightness(0.42)
+    contrast(1.18)
+    drop-shadow(0 0 1.5px rgba(103, 232, 249, 0.85))
+    drop-shadow(0 0 8px rgba(56, 189, 248, 0.32));
+  opacity: 0.92;
+}
+
+.stage-card[data-visual-state="offline"] .stage-scanlines {
+  opacity: 0.78;
+  animation: cyber-scan-drift 3.4s linear infinite;
+}
+
+.stage-card[data-visual-state="offline"] .stage-card-info {
+  border-color: rgba(103, 232, 249, 0.42);
+  background: rgba(15, 23, 42, 0.84);
+}
+
+.stage-card[data-visual-state="offline"] .stage-card-dot {
+  background: #64748b;
+  box-shadow: 0 0 0 1px rgba(103, 232, 249, 0.5);
+}
+
+/* 入室ノイズ＆オフライン→オンライン復帰の遷移演出 */
+.stage-card.is-entering .stage-avatar {
+  animation: comm-link-enter 0.62s ease-out 1;
+}
+
+.stage-card.is-entering .stage-scanlines {
+  opacity: 0.85;
+}
+
+.stage-card.is-reconnecting .stage-avatar {
+  animation: comm-link-reconnect 0.75s ease-out 1;
+}
+
+/* マクロス通信HUD風：発話中ミニ音声波形バー */
+.comm-wave {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.comm-wave span {
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--card-accent, #38bdf8);
+  transform-origin: bottom center;
+  animation: comm-wave-bar 0.7s ease-in-out infinite;
+}
+
+.comm-wave span:nth-child(2) { animation-delay: 0.14s; }
+.comm-wave span:nth-child(3) { animation-delay: 0.28s; }
+.comm-wave span:nth-child(4) { animation-delay: 0.42s; }
 
 /* 住人表示（透過PNG上半身の飛び出し・足元接地影・シルエット発光＆拡大） */
 .stage-ground-shadow {
@@ -2303,6 +2521,264 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   margin-top: 8px;
   padding-top: 7px;
   border-top: 1px dashed var(--border);
+}
+
+/* スレッド作成1アクション化・上限折りたたみ・参加待ちヒント */
+.btn-full {
+  width: 100%;
+}
+
+.create-thread-sub-row {
+  margin-top: 5px;
+  text-align: right;
+}
+
+.btn-link-subtle {
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.btn-link-subtle:hover {
+  color: var(--text);
+}
+
+.relay-advanced {
+  margin: 6px 0 8px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 4px 8px;
+  background: rgba(248, 250, 252, 0.72);
+}
+
+.relay-advanced summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.relay-advanced-body {
+  margin-top: 6px;
+}
+
+.relay-ready-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #475569;
+  background: #f1f5f9;
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+/* 外部MCP / マスコット統一強制退出（誤クリック防止の2段階確認） */
+.participant-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.btn-kick {
+  border-color: #fecaca;
+  color: #b91c1c;
+  background: #fef2f2;
+}
+
+.btn-kick:hover {
+  background: #fee2e2;
+  border-color: #fca5a5;
+}
+
+.kick-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  font-size: 11px;
+  color: #991b1b;
+}
+
+.kick-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.btn-kick-execute {
+  background: #dc2626;
+  color: #ffffff;
+  border: 1px solid #b91c1c;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-kick-execute:hover {
+  background: #b91c1c;
+}
+
+/* 右下非破壊入室ポップアップ（権限プリセット＋詳細トグル） */
+.join-toast-stack {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 48;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(352px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.join-toast {
+  pointer-events: auto;
+  background: rgba(15, 23, 42, 0.95);
+  color: #f8fafc;
+  border: 1px solid rgba(56, 189, 248, 0.48);
+  border-left: 4px solid var(--toast-accent, #38bdf8);
+  border-radius: 12px;
+  padding: 11px 13px;
+  box-shadow: 0 14px 32px rgba(2, 6, 23, 0.45);
+  backdrop-filter: blur(8px);
+  animation: join-toast-in 0.24s ease-out;
+}
+
+@keyframes join-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.join-toast-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.join-toast-title {
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.join-toast-sub {
+  font-size: 11px;
+  color: #cbd5e1;
+  margin-top: 3px;
+  line-height: 1.45;
+}
+
+.join-toast-close {
+  background: transparent;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+  border-radius: 6px;
+  width: 24px;
+  height: 24px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.join-toast-close:hover {
+  background: rgba(148, 163, 184, 0.18);
+  color: #ffffff;
+}
+
+.join-toast-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.join-toast-presets .btn-approve {
+  flex: 1;
+  min-width: 118px;
+}
+
+.join-toast-presets .btn-toast-observer {
+  flex: 1;
+  min-width: 110px;
+  background: rgba(51, 65, 85, 0.9);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.join-toast-presets .btn-toast-observer:hover {
+  background: rgba(71, 85, 105, 0.95);
+}
+
+.join-toast-details {
+  margin-top: 8px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.32);
+  padding-top: 7px;
+}
+
+.join-toast-details summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: #93c5fd;
+  font-weight: 600;
+  user-select: none;
+}
+
+.join-toast-custom-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 7px 0;
+  font-size: 11.5px;
+  color: #e2e8f0;
+}
+
+.join-toast-custom-grid label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.join-toast-collapsed {
+  padding: 7px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.join-toast-collapsed .btn-mini {
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+  border-color: rgba(56, 189, 248, 0.45);
 }
 
 /* 狭幅レスポンシブ：左ペイン畳み込み＆キャラサイズ最適化 */

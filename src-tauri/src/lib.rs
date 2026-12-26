@@ -70,6 +70,7 @@ pub struct AppState {
     pub render_pacer: Arc<Mutex<ParticipantRatePacer>>,
     pub speech_config: Arc<Mutex<SpeechConfig>>,
     pub audio: Arc<SpeechOrchestrator>,
+    pub turn_hub: PullTurnHub,
     pub relay: Arc<RelayCoordinator>,
     pub mcp_handle: Arc<Mutex<Option<McpServerHandle>>>,
     pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
@@ -278,6 +279,106 @@ async fn verify_mascot_stage_lease_strict(
 pub struct BridgeSetupInfo {
     pub bridge_command_path: String,
     pub bridge_available: bool,
+}
+
+/// 管理者（UI）側から外部MCP参加者（Codex / Claude等）およびマスコット参加者を安全に強制退出させる。
+#[tauri::command]
+async fn kick_participant(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    participant_id: String,
+    thread_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let pid = participant_id.trim().to_string();
+    if pid.is_empty() {
+        return Err("participant_id が空です".to_string());
+    }
+
+    let departed = {
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        match reg.get(&pid) {
+            None => return Err("対象の参加者が見つかりません".to_string()),
+            Some(p) if p.client_kind == stage_participants::ClientKind::LocalDemo => {
+                return Err("FORBIDDEN: デモ参加者は強制退出できません".to_string());
+            }
+            Some(_) => reg
+                .remove_participant(&pid)
+                .ok_or_else(|| "対象の参加者が見つかりません".to_string())?,
+        }
+    };
+
+    // 待機中の board_wait_for_turn および進行中リレーターンを即時安全解除
+    state.turn_hub.cancel_participant(
+        &departed.participant_id,
+        "participant_kicked",
+        "管理者により舞台から退出されました",
+    );
+
+    // マスコットリース・キャッシュ・アダプタもあれば合わせてクリーンアップ
+    release_stage_participation_lease(&state.stage_leases, &departed.participant_id).await;
+    state
+        .avatar_cache
+        .remove_participant_cache(&departed.participant_id);
+    let mut had_mascot_adapter = false;
+    if let Ok(mut adp) = state.adapters.lock() {
+        had_mascot_adapter = adp.get_mascot_adapter(&departed.participant_id).is_some();
+        adp.remove(&departed.participant_id);
+        if had_mascot_adapter {
+            let _ = adp.save_persisted_adapters(&default_adapters_path());
+        }
+    }
+
+    // 対象スレッド（未指定時は最新スレッド）の JSONL へ left イベントを追記
+    let target_thread_id = thread_id
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            state
+                .store
+                .list_threads(None)
+                .first()
+                .map(|t| t.thread_id.clone())
+        });
+    if let Some(tid) = target_thread_id.as_deref() {
+        let _ = state.store.append_presence(
+            tid,
+            &departed.participant_id,
+            &departed.display_name,
+            "left",
+            "offline",
+        );
+    }
+
+    let _ = app.emit(
+        "stage:participant_left",
+        json!({
+            "participant_id": departed.participant_id,
+            "display_name": departed.display_name,
+            "kicked": true,
+        }),
+    );
+    if had_mascot_adapter {
+        let _ = app.emit(
+            "stage:mascot_adapters_updated",
+            state
+                .adapters
+                .lock()
+                .map(|a| a.list_mascot_public_info())
+                .unwrap_or_default(),
+        );
+    }
+
+    Ok(json!({
+        "participant_id": departed.participant_id,
+        "display_name": departed.display_name,
+        "kicked": true,
+        "thread_id": target_thread_id,
+    }))
 }
 
 fn resolve_bridge_setup_info() -> BridgeSetupInfo {
@@ -2081,7 +2182,7 @@ pub fn run() {
                     avatar_cache_dir: Some(default_avatar_cache_dir()),
                     scene_layouts_path: Some(default_scene_layouts_path()),
                     adapters: Some(Arc::clone(&adapters)),
-                    turn_hub: Some(turn_hub),
+                    turn_hub: Some(turn_hub.clone()),
                     presence_ttl_secs: 30,
                     pacer_config: RatePacerConfig::production(),
                     demo_mode,
@@ -2180,6 +2281,7 @@ pub fn run() {
                 speech_config,
                 audio,
                 relay,
+                turn_hub,
                 mcp_handle: Arc::new(Mutex::new(mcp_started)),
                 demo_stop_tx: Arc::new(Mutex::new(None)),
                 active_demo_thread_id: Arc::new(Mutex::new(None)),
@@ -2198,6 +2300,7 @@ pub fn run() {
             reject_participant_capabilities,
             register_mascot_adapter,
             remove_mascot_adapter,
+            kick_participant,
             parse_stage_manifest_text,
             release_mascot_stage_lease,
             refresh_mascot_profile,
