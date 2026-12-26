@@ -15,6 +15,8 @@ import {
 import {
   computeVoiceWaveHeights,
   resolveDefaultAvatar,
+  resolveDefaultAvatarEmotionEffect,
+  type DefaultAvatarKind,
 } from "./stage/defaultAvatar";
 import {
   buildJoinPresetPermissions,
@@ -2271,16 +2273,23 @@ function renderStage(): void {
     const displayInfo = resolveParticipantSpriteDisplay(p.participant_id, "auto");
     const spriteUrl = displayInfo.spriteUrl;
     const defaultAvatar = resolveDefaultAvatar(p, spriteUrl);
-    const effectiveAccent = defaultAvatar
-      ? defaultAvatar.accentColor
+    const currentEmotion = state.participantEmotions[p.participant_id] ?? "neutral";
+    const emotionEffect = defaultAvatar
+      ? resolveDefaultAvatarEmotionEffect(defaultAvatar.kind, currentEmotion)
+      : null;
+    const effectiveAccent = emotionEffect
+      ? emotionEffect.accentColor
       : p.manifest.accent_color || "#38bdf8";
 
     const card = document.createElement("div");
     card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}${defaultAvatar ? " has-default-avatar" : ""}`;
     card.style.setProperty("--card-accent", effectiveAccent);
-    if (defaultAvatar) {
-      card.style.setProperty("--wave-color", defaultAvatar.waveColor);
+    if (defaultAvatar && emotionEffect) {
+      card.style.setProperty("--wave-color", emotionEffect.waveColor);
+      card.style.setProperty("--orbit-duration", `${emotionEffect.orbitDurationSec}s`);
       card.dataset.defaultAvatarKind = defaultAvatar.kind;
+      card.dataset.emotion = emotionEffect.emotion;
+      card.dataset.lastBadgeEmotion = "neutral";
     }
     card.dataset.participantId = p.participant_id;
     card.dataset.displayMode = "circle";
@@ -2289,6 +2298,12 @@ function renderStage(): void {
     const avatarInnerHtml = spriteUrl
       ? `<img class="avatar-sprite-img" data-sprite-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(spriteUrl)}" alt="${escapeHtml(p.display_name)}">`
       : `<img class="default-avatar-img" data-default-avatar-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(defaultAvatar!.src)}" alt="${escapeHtml(p.display_name)}">`;
+
+    const orbitRingHtml = "";
+
+    const emotionBadgeHtml = defaultAvatar
+      ? `<div class="stage-emotion-badge" data-emotion-badge-for="${escapeHtml(p.participant_id)}" aria-hidden="true"></div>`
+      : "";
 
     const voiceWaveHtml = defaultAvatar
       ? `<div class="stage-voice-wave" data-wave-for="${escapeHtml(p.participant_id)}" aria-hidden="true">
@@ -2310,6 +2325,24 @@ function renderStage(): void {
       ? `<div class="stage-card-owner" title="参加者による自己申告ラベル">${escapeHtml(stageOwnerText)}</div>`
       : "";
 
+    const avatarBlockHtml = defaultAvatar
+      ? `<div class="stage-avatar-shell">
+          ${orbitRingHtml}
+          <div class="stage-avatar">
+            <div class="stage-avatar-mask">
+              ${avatarInnerHtml}
+              <div class="stage-scanlines" aria-hidden="true"></div>
+            </div>
+          </div>
+          ${emotionBadgeHtml}
+        </div>`
+      : `<div class="stage-avatar">
+          <div class="stage-avatar-mask">
+            ${avatarInnerHtml}
+            <div class="stage-scanlines" aria-hidden="true"></div>
+          </div>
+        </div>`;
+
     card.innerHTML = `
       <div class="char-bubble hidden" data-bubble-for="${escapeHtml(p.participant_id)}">
         <div class="char-bubble-speaker" style="color:${escapeHtml(effectiveAccent)}">
@@ -2318,12 +2351,7 @@ function renderStage(): void {
         </div>
         <div class="char-bubble-text"></div>
       </div>
-      <div class="stage-avatar">
-        <div class="stage-avatar-mask">
-          ${avatarInnerHtml}
-          <div class="stage-scanlines" aria-hidden="true"></div>
-        </div>
-      </div>
+      ${avatarBlockHtml}
       ${voiceWaveHtml}
       <div class="stage-ground-shadow" aria-hidden="true"></div>
       <div class="stage-card-info">
@@ -2388,6 +2416,40 @@ function updateMouthSvgs(): void {
       const h = heights[idx] ?? 0.22;
       bar.style.setProperty("--bar-scale", String(h));
     });
+  }
+  const defaultCards = els.stageGrid.querySelectorAll<HTMLElement>(
+    ".stage-card.has-default-avatar",
+  );
+  for (const card of defaultCards) {
+    const pid = card.dataset.participantId;
+    const kind = (card.dataset.defaultAvatarKind as DefaultAvatarKind) || "ai";
+    if (!pid) continue;
+    const rawEmo = state.participantEmotions[pid] ?? "neutral";
+    const eff = resolveDefaultAvatarEmotionEffect(kind, rawEmo);
+    card.dataset.emotion = eff.emotion;
+    card.style.setProperty("--card-accent", eff.accentColor);
+    card.style.setProperty("--wave-color", eff.waveColor);
+    card.style.setProperty("--orbit-duration", `${eff.orbitDurationSec}s`);
+
+    const badge = card.querySelector<HTMLElement>(".stage-emotion-badge");
+    if (badge) {
+      const isOffline = card.dataset.visualState === "offline";
+      const prevEmo = card.dataset.lastBadgeEmotion || "neutral";
+      if (isOffline || !eff.badgeSymbol) {
+        if (prevEmo !== eff.emotion) {
+          card.dataset.lastBadgeEmotion = eff.emotion;
+        }
+        if (isOffline) {
+          badge.classList.remove("is-pop");
+        }
+      } else if (prevEmo !== eff.emotion) {
+        card.dataset.lastBadgeEmotion = eff.emotion;
+        badge.textContent = eff.badgeSymbol;
+        badge.classList.remove("is-pop");
+        void badge.offsetWidth;
+        badge.classList.add("is-pop");
+      }
+    }
   }
   const imgs = els.stageGrid.querySelectorAll<HTMLImageElement>(".avatar-sprite-img");
   for (const img of imgs) {
