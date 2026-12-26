@@ -181,7 +181,7 @@ pub struct ThreadSummary {
 
 pub const SCENE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_SCENE_BACKGROUND_KIND: &str = "preset";
-pub const DEFAULT_SCENE_BACKGROUND_ID: &str = "preset_stage_dark";
+pub const DEFAULT_SCENE_BACKGROUND_ID: &str = "preset_cyberspace_video";
 pub const DEFAULT_SCENE_DIM_OVERRIDE: &str = "auto";
 pub const DEFAULT_SCENE_BLUR_OVERRIDE: &str = "off";
 pub const DEFAULT_SCENE_SPEECH_MODE: &str = "subtitle";

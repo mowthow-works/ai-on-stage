@@ -22,7 +22,7 @@ export const MAX_VIDEO_DURATION_SECS = 60;
 export const DEFAULT_SCENE_STATE: SceneState = {
   schema_version: 2,
   background_kind: "preset",
-  background_id: "preset_stage_dark",
+  background_id: "preset_cyberspace_video",
   dim_override: "auto",
   blur_override: "off",
   speech_display_mode: "subtitle",
@@ -382,6 +382,34 @@ export class StageClient {
   /** 後方互換エイリアス */
   async resolveUserBackgroundUrl(backgroundId: string): Promise<string | null> {
     return this.resolveUserMediaUrl(backgroundId, "user");
+  }
+
+  /** ユーザー登録背景（画像・動画）を削除し、ローカル Blob キャッシュも解放する。 */
+  async deleteUserBackground(backgroundId: string): Promise<void> {
+    const res = await fetch(
+      `${this.apiBaseUrl}/api/v1/backgrounds/${encodeURIComponent(backgroundId)}`,
+      {
+        method: "DELETE",
+        headers: this.authHeaders(),
+      },
+    );
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j.error) detail = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    for (const cache of [this.imageBlobCache, this.videoBlobCache]) {
+      const existing = cache.get(backgroundId);
+      if (existing) {
+        URL.revokeObjectURL(existing);
+        cache.delete(backgroundId);
+      }
+    }
   }
 
   /** 振り返り再生開始前にスレッド内のユーザー背景（画像／動画）を先読みしてシーク時のチラつきを防ぐ。 */

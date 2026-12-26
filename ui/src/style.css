@@ -893,6 +893,36 @@ body.immersive-mode .composer:not(.human-turn-active) {
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
 }
 
+.bg-chip-wrap {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 6px;
+}
+
+.bg-chip-wrap .bg-chip {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.bg-chip-del {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-left: none;
+  border-radius: 0 6px 6px 0;
+  background: #f8fafc;
+  color: #64748b;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.bg-chip-del:hover {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: #fca5a5;
+}
+
 .seg-group {
   display: inline-flex;
   border: 1px solid var(--border-strong);
