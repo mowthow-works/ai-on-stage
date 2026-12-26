@@ -263,13 +263,21 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// PNG / JPEG / WebP のマジックバイトと幅・高さ・総ピクセル数上限を検証する（fail-closed）。
 pub fn inspect_image_header(bytes: &[u8]) -> Result<ValidatedImageMeta, String> {
+    inspect_image_header_with_limit(bytes, MAX_AVATAR_BYTES)
+}
+
+/// バイト上限を指定して PNG / JPEG / WebP のヘッダーと展開爆弾対策を検証する（fail-closed）。
+pub fn inspect_image_header_with_limit(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<ValidatedImageMeta, String> {
     if bytes.is_empty() {
         return Err("画像データが空です".to_string());
     }
-    if bytes.len() > MAX_AVATAR_BYTES {
+    if bytes.len() > max_bytes {
         return Err(format!(
             "画像サイズが上限（{} bytes）を超過しました",
-            MAX_AVATAR_BYTES
+            max_bytes
         ));
     }
 
@@ -560,6 +568,163 @@ impl AvatarCacheStore {
             let _ = fs::remove_dir_all(dir);
         }
     }
+
+    fn custom_dir(&self) -> PathBuf {
+        self.root_dir.join("custom")
+    }
+
+    pub fn store_custom_avatar(
+        &self,
+        key: &str,
+        data_base64: &str,
+    ) -> Result<CustomAvatarInfo, String> {
+        if !is_safe_cache_key(key) {
+            return Err("不正なカスタムアバターキーです".to_string());
+        }
+        let bytes = decode_base64_bounded(data_base64, MAX_CUSTOM_AVATAR_BYTES)?;
+        let meta = inspect_image_header_with_limit(&bytes, MAX_CUSTOM_AVATAR_BYTES)?;
+
+        let dir = self.custom_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("カスタムアバター保存先の作成に失敗しました: {}", e))?;
+
+        // 既存ファイルがあれば拡張子違いを含めて掃除
+        for old_ext in ["png", "webp", "jpg"] {
+            let old_path = dir.join(format!("{}.{}", key, old_ext));
+            let _ = fs::remove_file(old_path);
+        }
+
+        let media_path = dir.join(format!("{}.{}", key, meta.ext));
+        let tmp_media = dir.join(format!(".tmp_{}_{}.{}", key, Uuid::new_v4().simple(), meta.ext));
+        fs::write(&tmp_media, &bytes)
+            .map_err(|e| format!("カスタムアバターの保存に失敗しました: {}", e))?;
+        if let Err(e) = fs::rename(&tmp_media, &media_path) {
+            let _ = fs::remove_file(&tmp_media);
+            return Err(format!("カスタムアバターの原子配置に失敗しました: {}", e));
+        }
+
+        let stored = StoredCustomAvatarMeta {
+            key: key.to_string(),
+            mime: meta.mime.to_string(),
+            ext: meta.ext.to_string(),
+            width: meta.width,
+            height: meta.height,
+            size_bytes: bytes.len(),
+        };
+        let meta_path = dir.join(format!("{}.json", key));
+        let meta_json = serde_json::to_string_pretty(&stored)
+            .map_err(|e| format!("カスタムアバターメタの生成に失敗しました: {}", e))?;
+        fs::write(&meta_path, meta_json)
+            .map_err(|e| format!("カスタムアバターメタの保存に失敗しました: {}", e))?;
+
+        Ok(CustomAvatarInfo {
+            key: stored.key,
+            mime: stored.mime.clone(),
+            data_url: format!("data:{};base64,{}", stored.mime, encode_base64(&bytes)),
+            width: stored.width,
+            height: stored.height,
+            size_bytes: stored.size_bytes,
+        })
+    }
+
+    pub fn load_custom_avatar(&self, key: &str) -> Result<Option<CustomAvatarInfo>, String> {
+        if !is_safe_cache_key(key) {
+            return Err("不正なカスタムアバターキーです".to_string());
+        }
+        let dir = self.custom_dir();
+        let meta_path = dir.join(format!("{}.json", key));
+        if !meta_path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&meta_path)
+            .map_err(|e| format!("カスタムアバターメタの読込に失敗しました: {}", e))?;
+        let stored: StoredCustomAvatarMeta = serde_json::from_str(&raw)
+            .map_err(|e| format!("カスタムアバターメタの解析に失敗しました: {}", e))?;
+        if !matches!(stored.ext.as_str(), "png" | "webp" | "jpg") {
+            return Ok(None);
+        }
+        let media_path = dir.join(format!("{}.{}", key, stored.ext));
+        let Ok(bytes) = fs::read(&media_path) else {
+            return Ok(None);
+        };
+        if inspect_image_header_with_limit(&bytes, MAX_CUSTOM_AVATAR_BYTES).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(CustomAvatarInfo {
+            key: stored.key,
+            mime: stored.mime.clone(),
+            data_url: format!("data:{};base64,{}", stored.mime, encode_base64(&bytes)),
+            width: stored.width,
+            height: stored.height,
+            size_bytes: bytes.len(),
+        }))
+    }
+
+    pub fn remove_custom_avatar(&self, key: &str) -> Result<bool, String> {
+        if !is_safe_cache_key(key) {
+            return Err("不正なカスタムアバターキーです".to_string());
+        }
+        let dir = self.custom_dir();
+        let meta_path = dir.join(format!("{}.json", key));
+        let existed = meta_path.is_file();
+        let _ = fs::remove_file(&meta_path);
+        for ext in ["png", "webp", "jpg"] {
+            let _ = fs::remove_file(dir.join(format!("{}.{}", key, ext)));
+        }
+        Ok(existed)
+    }
+}
+
+pub const MAX_CUSTOM_AVATAR_BYTES: usize = 4 * 1024 * 1024;
+
+/// ユーザーが UI から設定したカスタムアバターの公開情報。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAvatarInfo {
+    pub key: String,
+    pub mime: String,
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCustomAvatarMeta {
+    pub key: String,
+    pub mime: String,
+    pub ext: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: usize,
+}
+
+/// 種別（human / mascot / agent 等）と識別子から、衝突せず安全なカスタムアバター永続化キーを生成する。
+pub fn build_custom_avatar_key(
+    client_kind: &str,
+    participant_id: &str,
+    display_name: &str,
+) -> String {
+    let kind = client_kind.trim().to_ascii_lowercase();
+    if kind == "human" || participant_id.trim() == "p_human" {
+        return "human_p_human".to_string();
+    }
+    if kind == "mascot" {
+        let h = &sha256_hex(participant_id.trim().as_bytes())[..16];
+        return format!("mascot_{}", h);
+    }
+    let norm_name = display_name.trim().to_lowercase();
+    let h = &sha256_hex(norm_name.as_bytes())[..16];
+    let safe_kind: String = kind
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(16)
+        .collect();
+    let prefix = if safe_kind.is_empty() {
+        "agent".to_string()
+    } else {
+        safe_kind
+    };
+    format!("{}_{}", prefix, h)
 }
 
 #[cfg(test)]
@@ -661,6 +826,55 @@ mod tests {
         // 参加者解除でキャッシュ削除
         store.remove_participant_cache("m_lucky");
         assert!(store.load_manifest("m_lucky").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_avatar_store_load_remove_and_key_isolation() {
+        let dir = std::env::temp_dir().join(format!("aionstage_custom_{}", Uuid::new_v4().simple()));
+        let store = AvatarCacheStore::new(dir.clone());
+
+        // キーの種別分離と衝突回避
+        let k_human = build_custom_avatar_key("human", "p_human", "あなた");
+        let k_mascot = build_custom_avatar_key("mascot", "m_lucky_1", "Lucky");
+        let k_agent_a = build_custom_avatar_key("agent", "ext_1", "Codex");
+        let k_agent_b = build_custom_avatar_key("agent", "ext_2", "codex");
+        assert_eq!(k_human, "human_p_human");
+        assert!(k_mascot.starts_with("mascot_"));
+        assert!(k_agent_a.starts_with("agent_"));
+        assert_eq!(k_agent_a, k_agent_b, "同名外部AIは再接続後も同じキーで復元される");
+        assert_ne!(k_human, k_mascot);
+        assert_ne!(k_mascot, k_agent_a);
+
+        // 正常保存→読込→削除
+        let png = make_test_png(512, 512, 7);
+        let b64 = encode_base64(&png);
+        let saved = store.store_custom_avatar(&k_agent_a, &b64).unwrap();
+        assert_eq!(saved.mime, "image/png");
+        assert_eq!(saved.width, 512);
+        assert_eq!(saved.height, 512);
+        assert!(saved.data_url.starts_with("data:image/png;base64,"));
+
+        let loaded = store.load_custom_avatar(&k_agent_a).unwrap().unwrap();
+        assert_eq!(loaded.data_url, saved.data_url);
+
+        // 2MB超〜4MB以下のカスタムアバターも許可される
+        let mut large_png = make_test_png(512, 512, 8);
+        large_png.resize(2 * 1024 * 1024 + 1024, 0);
+        let saved_large = store
+            .store_custom_avatar(&k_human, &encode_base64(&large_png))
+            .unwrap();
+        assert_eq!(saved_large.size_bytes, large_png.len());
+
+        // SVG偽装・パストラバーサルキーは fail-closed 拒否
+        let svg_b64 = encode_base64(b"<svg onload=alert(1)></svg>");
+        assert!(store.store_custom_avatar(&k_agent_a, &svg_b64).is_err());
+        assert!(store.store_custom_avatar("../evil", &b64).is_err());
+
+        // 削除で既定へ戻せる
+        assert!(store.remove_custom_avatar(&k_agent_a).unwrap());
+        assert!(store.load_custom_avatar(&k_agent_a).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

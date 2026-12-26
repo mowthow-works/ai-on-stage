@@ -28,7 +28,9 @@ use stage_participants::adapter::{
     MascotMcpAdapterConfig, ParticipantAdapter, PullTurnAdapter, RenderedMascotSpeech,
     DEFAULT_STAGE_LEASE_TTL_SECS, MAX_RENDER_DURATION_SECS, STAGE_LEASE_RENEW_INTERVAL_SECS,
 };
-use stage_participants::avatar_cache::{AvatarCacheStore, AvatarSpriteDataUrl};
+use stage_participants::avatar_cache::{
+    build_custom_avatar_key, AvatarCacheStore, AvatarSpriteDataUrl, CustomAvatarInfo,
+};
 use stage_participants::discovery::{
     normalize_endpoint_key, scan_mascots_discovery_dir, NearbyMascotInfo,
 };
@@ -1691,6 +1693,114 @@ fn get_participant_avatars(
     state.avatar_cache.load_sprite_data_urls(&participant_id)
 }
 
+fn resolve_mascot_id_from_discovery(
+    endpoint_url: &str,
+    discovery_dir: &std::path::Path,
+) -> Option<String> {
+    let target = normalize_endpoint_key(endpoint_url);
+    if target.is_empty() {
+        return None;
+    }
+    scan_mascots_discovery_dir(discovery_dir)
+        .into_iter()
+        .find(|rec| normalize_endpoint_key(&rec.endpoint_url) == target && !rec.mascot_id.is_empty())
+        .map(|rec| rec.mascot_id)
+}
+
+fn resolve_custom_avatar_keys_for_participant(
+    state: &AppState,
+    participant_id: &str,
+) -> Result<(String, Option<String>), String> {
+    let p = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        reg.get(participant_id)
+            .cloned()
+            .ok_or_else(|| format!("参加者 {} が見つかりません", participant_id))?
+    };
+    let kind_str = match p.client_kind {
+        ClientKind::Human => "human",
+        ClientKind::Mascot => "mascot",
+        ClientKind::Agent => "agent",
+        ClientKind::LocalDemo => "local_demo",
+    };
+    let fallback_key = build_custom_avatar_key(kind_str, &p.participant_id, &p.display_name);
+
+    if p.client_kind == ClientKind::Mascot {
+        let adapter_endpoint = state
+            .adapters
+            .lock()
+            .ok()
+            .and_then(|adp| adp.get_mascot_adapter(&p.participant_id))
+            .map(|a| a.config.endpoint_url);
+        let declared_endpoint = p
+            .declared_capabilities
+            .as_ref()
+            .and_then(|d| d.mascot_mcp.as_ref())
+            .map(|m| m.endpoint_url.clone());
+        if let Some(ep) = adapter_endpoint.or(declared_endpoint) {
+            if let Some(mascot_id) =
+                resolve_mascot_id_from_discovery(&ep, &default_mascots_discovery_dir())
+            {
+                let primary_key = build_custom_avatar_key("mascot", &mascot_id, &p.display_name);
+                let fb = if primary_key != fallback_key {
+                    Some(fallback_key)
+                } else {
+                    None
+                };
+                return Ok((primary_key, fb));
+            }
+        }
+    }
+
+    Ok((fallback_key, None))
+}
+
+#[tauri::command]
+fn set_custom_participant_avatar(
+    state: State<'_, AppState>,
+    participant_id: String,
+    data_base64: String,
+) -> Result<CustomAvatarInfo, String> {
+    let (primary_key, _) = resolve_custom_avatar_keys_for_participant(&state, &participant_id)?;
+    state
+        .avatar_cache
+        .store_custom_avatar(&primary_key, &data_base64)
+}
+
+#[tauri::command]
+fn get_custom_participant_avatar(
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> Result<Option<CustomAvatarInfo>, String> {
+    let (primary_key, fallback_key) =
+        resolve_custom_avatar_keys_for_participant(&state, &participant_id)?;
+    if let Some(info) = state.avatar_cache.load_custom_avatar(&primary_key)? {
+        return Ok(Some(info));
+    }
+    if let Some(fb) = fallback_key {
+        return state.avatar_cache.load_custom_avatar(&fb);
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+fn clear_custom_participant_avatar(
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> Result<bool, String> {
+    let (primary_key, fallback_key) =
+        resolve_custom_avatar_keys_for_participant(&state, &participant_id)?;
+    let removed_primary = state.avatar_cache.remove_custom_avatar(&primary_key)?;
+    let removed_fallback = match fallback_key {
+        Some(fb) => state.avatar_cache.remove_custom_avatar(&fb)?,
+        None => false,
+    };
+    Ok(removed_primary || removed_fallback)
+}
+
 #[tauri::command]
 async fn render_mascot_speech(
     app: AppHandle,
@@ -2728,6 +2838,9 @@ pub fn run() {
             release_mascot_stage_lease,
             refresh_mascot_profile,
             get_participant_avatars,
+            set_custom_participant_avatar,
+            get_custom_participant_avatar,
+            clear_custom_participant_avatar,
             render_mascot_speech,
             start_relay_conversation,
             set_human_participation,
@@ -2809,5 +2922,33 @@ mod tests {
         assert_eq!(human.avatar_label, "あ");
         assert_eq!(human.accent_color, "#0ea5e9");
         assert!(human.voice_id.is_empty());
+    }
+
+    #[test]
+    fn resolve_mascot_id_from_discovery_matches_normalized_endpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "aionstage_disc_key_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = r#"{
+            "schema_version": 1,
+            "mascot_id": "muse_lucky_stable",
+            "display_name": "ラッキー",
+            "kind": "muse",
+            "endpoint_url": "http://127.0.0.1:18765/mcp"
+        }"#;
+        std::fs::write(dir.join("muse_lucky_stable.json"), json).unwrap();
+
+        assert_eq!(
+            resolve_mascot_id_from_discovery("http://127.0.0.1:18765/mcp/", &dir).as_deref(),
+            Some("muse_lucky_stable")
+        );
+        assert_eq!(
+            resolve_mascot_id_from_discovery("http://127.0.0.1:19999/mcp", &dir),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -93,6 +93,7 @@ import type {
   CastDisplayMode,
   CastLayoutPreset,
   CastPlacement,
+  CustomAvatarInfo,
   NearbyMascotInfo,
   DiaryParticipantSummary,
   DiaryPostItem,
@@ -215,6 +216,8 @@ interface UiState {
   lipSyncLevels: Record<string, number>;
   participantEmotions: Record<string, string>;
   avatarSprites: Map<string, { revision: string; sprites: AvatarSpriteDataUrl[] }>;
+  customAvatars: Map<string, CustomAvatarInfo>;
+  pendingCustomAvatarParticipantId: string | null;
   renderedStageKey: string;
   latestAddedPostId: string | null;
   replay: ReplayUiState;
@@ -343,6 +346,8 @@ const state: UiState = {
   lipSyncLevels: {},
   participantEmotions: {},
   avatarSprites: new Map(),
+  customAvatars: new Map(),
+  pendingCustomAvatarParticipantId: null,
   renderedStageKey: "",
   latestAddedPostId: null,
   replay: {
@@ -418,6 +423,7 @@ const els = {
   speechGlobalToggle: document.getElementById("speech-global-toggle") as HTMLInputElement,
   btnToggleHumanJoin: document.getElementById("btn-toggle-human-join") as HTMLButtonElement,
   participantList: document.getElementById("participant-list") as HTMLElement,
+  customAvatarFileInput: document.getElementById("custom-avatar-file-input") as HTMLInputElement,
   mcpStatusTag: document.getElementById("mcp-status-tag") as HTMLElement,
   inviteTabGroup: document.getElementById("invite-tab-group") as HTMLElement,
   invitePanelCodex: document.getElementById("invite-panel-codex") as HTMLElement,
@@ -941,6 +947,14 @@ function resolveParticipantSpriteDisplay(
   hasSprites: boolean;
   cutoutUnsuitable: boolean;
 } {
+  if (state.customAvatars.has(participantId)) {
+    return {
+      effectiveMode: "circle",
+      spriteUrl: null,
+      hasSprites: false,
+      cutoutUnsuitable: false,
+    };
+  }
   const entry = state.avatarSprites.get(participantId);
   if (!entry || entry.sprites.length === 0) {
     return {
@@ -2070,11 +2084,23 @@ function renderParticipantsSidebar(): void {
 
     const canKick = p.client_kind !== "local_demo";
     const isKickConfirming = canKick && state.pendingKickParticipantId === p.participant_id;
-    const kickBtnHtml = canKick
-      ? `<div class="participant-row-actions">
-          <button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を舞台から強制退出させます（確認あり）">🚪 退出</button>
-        </div>`
-      : "";
+    const hasCustomAvatar = state.customAvatars.has(p.participant_id);
+    const customAvatarBtnsHtml = `
+      <button type="button" class="btn-mini btn-custom-avatar" data-set-custom-avatar="${escapeHtml(p.participant_id)}" title="カスタムアバター画像（PNG / WebP / JPG・最大4MB）を設定・差し替えます">🖼 画像</button>
+      ${
+        hasCustomAvatar
+          ? `<button type="button" class="btn-mini btn-reset-avatar" data-clear-custom-avatar="${escapeHtml(p.participant_id)}" title="カスタム画像を解除して既定（またはマスコット立ち絵）へ戻します">↺ 既定</button>`
+          : ""
+      }
+    `;
+    const kickBtnHtml = `<div class="participant-row-actions">
+      ${customAvatarBtnsHtml}
+      ${
+        canKick
+          ? `<button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を舞台から強制退出させます（確認あり）">🚪 退出</button>`
+          : ""
+      }
+    </div>`;
     const kickConfirmHtml = isKickConfirming
       ? `<div class="kick-confirm-bar" role="alertdialog" aria-label="強制退出の確認">
           <span>「${escapeHtml(p.display_name)}」を退出させますか？</span>
@@ -2308,7 +2334,32 @@ function updateStageStatusOnly(): void {
   }
 }
 
+async function syncCustomAvatarForParticipant(p: Participant): Promise<void> {
+  try {
+    const info = await invoke<CustomAvatarInfo | null>("get_custom_participant_avatar", {
+      participantId: p.participant_id,
+    });
+    const prev = state.customAvatars.get(p.participant_id);
+    if (info) {
+      if (!prev || prev.data_url !== info.data_url) {
+        state.customAvatars.set(p.participant_id, info);
+        state.renderedStageKey = "";
+        renderParticipantsSidebar();
+        renderStage();
+      }
+    } else if (prev) {
+      state.customAvatars.delete(p.participant_id);
+      state.renderedStageKey = "";
+      renderParticipantsSidebar();
+      renderStage();
+    }
+  } catch {
+    // 読込失敗時は既定アバターまたは立ち絵を維持
+  }
+}
+
 async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
+  void syncCustomAvatarForParticipant(p);
   if (!p.manifest.has_avatar_sprites) {
     avatarCutoutManager.clearParticipant(p.participant_id);
     if (state.avatarSprites.delete(p.participant_id)) {
@@ -2398,7 +2449,8 @@ function renderStage(): void {
   const key = effective
     .map((p) => {
       const spriteEntry = state.avatarSprites.get(p.participant_id);
-      return `${p.participant_id}:${p.display_name}:${p.owner_label ?? ""}:${p.manifest.voice_id}:${p.manifest.accent_color}:${p.manifest.supports_render_voice ? "1" : "0"}:${p.declared_capabilities?.status ?? ""}:${spriteEntry?.revision ?? ""}:${spriteEntry?.sprites.length ?? 0}`;
+      const customEntry = state.customAvatars.get(p.participant_id);
+      return `${p.participant_id}:${p.display_name}:${p.owner_label ?? ""}:${p.manifest.voice_id}:${p.manifest.accent_color}:${p.manifest.supports_render_voice ? "1" : "0"}:${p.declared_capabilities?.status ?? ""}:${spriteEntry?.revision ?? ""}:${spriteEntry?.sprites.length ?? 0}:${customEntry ? `${customEntry.key}:${customEntry.size_bytes}` : ""}`;
     })
     .join("|");
   if (key === state.renderedStageKey && els.stageGrid.childElementCount === effective.length) {
@@ -2412,8 +2464,9 @@ function renderStage(): void {
 
   for (const p of effective) {
     const { text: statusLabel, isSpeaking, visualState } = getStageStatusText(p);
+    const customAvatar = state.customAvatars.get(p.participant_id) ?? null;
     const displayInfo = resolveParticipantSpriteDisplay(p.participant_id, "auto");
-    const spriteUrl = displayInfo.spriteUrl;
+    const spriteUrl = customAvatar ? null : displayInfo.spriteUrl;
     const defaultAvatar = resolveDefaultAvatar(p, spriteUrl);
     const currentEmotion = state.participantEmotions[p.participant_id] ?? "neutral";
     const emotionEffect = defaultAvatar
@@ -2424,7 +2477,7 @@ function renderStage(): void {
       : p.manifest.accent_color || "#38bdf8";
 
     const card = document.createElement("div");
-    card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}${defaultAvatar ? " has-default-avatar" : ""}`;
+    card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}${defaultAvatar ? " has-default-avatar" : ""}${customAvatar ? " has-custom-avatar" : ""}`;
     card.style.setProperty("--card-accent", effectiveAccent);
     if (defaultAvatar && emotionEffect) {
       card.style.setProperty("--wave-color", emotionEffect.waveColor);
@@ -2439,7 +2492,7 @@ function renderStage(): void {
 
     const avatarInnerHtml = spriteUrl
       ? `<img class="avatar-sprite-img" data-sprite-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(spriteUrl)}" alt="${escapeHtml(p.display_name)}">`
-      : `<img class="default-avatar-img" data-default-avatar-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(defaultAvatar!.src)}" alt="${escapeHtml(p.display_name)}">`;
+      : `<img class="default-avatar-img" data-default-avatar-for="${escapeHtml(p.participant_id)}" src="${escapeHtml(customAvatar ? customAvatar.data_url : defaultAvatar!.src)}" alt="${escapeHtml(p.display_name)}">`;
 
     const orbitRingHtml = "";
 
@@ -3971,8 +4024,76 @@ function bindEvents(): void {
     }
   });
 
+  els.customAvatarFileInput?.addEventListener("change", () => {
+    const file = els.customAvatarFileInput.files?.[0];
+    const pid = state.pendingCustomAvatarParticipantId;
+    state.pendingCustomAvatarParticipantId = null;
+    els.customAvatarFileInput.value = "";
+    if (!file || !pid) return;
+
+    const maxBytes = 4 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showNotice("カスタムアバター画像は 4MB 以内の PNG / WebP / JPG を選んでください");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl) return;
+      try {
+        const info = await invoke<CustomAvatarInfo>("set_custom_participant_avatar", {
+          participantId: pid,
+          dataBase64: dataUrl,
+        });
+        state.customAvatars.set(pid, info);
+        state.renderedStageKey = "";
+        renderParticipantsSidebar();
+        renderStage();
+        const p = state.participants.find((item) => item.participant_id === pid);
+        showNotice(`「${p?.display_name ?? pid}」のカスタムアバターを設定しました（↺ 既定 でいつでも戻せます）`);
+      } catch (err) {
+        showNotice(`カスタムアバター設定エラー: ${String(err)}`);
+      }
+    };
+    reader.onerror = () => {
+      showNotice("画像ファイルの読み込みに失敗しました");
+    };
+    reader.readAsDataURL(file);
+  });
+
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const setCustomPid = target.dataset.setCustomAvatar;
+    if (setCustomPid) {
+      const p = state.participants.find((item) => item.participant_id === setCustomPid);
+      if (p?.manifest.has_avatar_sprites && !state.customAvatars.has(setCustomPid)) {
+        const ok = window.confirm(
+          `「${p.display_name}」はマスコット立ち絵・口パクを持っています。\nカスタム画像を設定すると、一時的に口パク・表情パーツは無効になります（左サイドバーの「↺ 既定」でいつでも戻せます）。\n\n画像を選択しますか？`,
+        );
+        if (!ok) return;
+      }
+      state.pendingCustomAvatarParticipantId = setCustomPid;
+      els.customAvatarFileInput.value = "";
+      els.customAvatarFileInput.click();
+      return;
+    }
+    const clearCustomPid = target.dataset.clearCustomAvatar;
+    if (clearCustomPid) {
+      try {
+        await invoke<boolean>("clear_custom_participant_avatar", {
+          participantId: clearCustomPid,
+        });
+        state.customAvatars.delete(clearCustomPid);
+        state.renderedStageKey = "";
+        renderParticipantsSidebar();
+        renderStage();
+        const p = state.participants.find((item) => item.participant_id === clearCustomPid);
+        showNotice(`「${p?.display_name ?? clearCustomPid}」のアバターを既定へ戻しました`);
+      } catch (err) {
+        showNotice(`アバター解除エラー: ${String(err)}`);
+      }
+      return;
+    }
     const kickReqPid = target.dataset.kickRequest;
     if (kickReqPid) {
       state.pendingKickParticipantId =
@@ -3996,6 +4117,7 @@ function bindEvents(): void {
         });
         avatarCutoutManager.clearParticipant(kickConfirmPid);
         state.avatarSprites.delete(kickConfirmPid);
+        state.customAvatars.delete(kickConfirmPid);
       } catch (err) {
         showNotice(`強制退出エラー: ${String(err)}`);
       }
@@ -5446,6 +5568,7 @@ async function subscribeTauriEvents(): Promise<void> {
       delete state.enteringUntil[participant_id];
       delete state.reconnectingUntil[participant_id];
       state.avatarSprites.delete(participant_id);
+      state.customAvatars.delete(participant_id);
       if (state.pendingKickParticipantId === participant_id) {
         state.pendingKickParticipantId = null;
       }
