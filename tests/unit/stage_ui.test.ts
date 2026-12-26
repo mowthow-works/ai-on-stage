@@ -52,6 +52,9 @@ import {
   computeExternalJoinSummary,
   formatCapabilityApprovalSummary,
   formatOwnerLabelChip,
+  isApprovalDismissed,
+  normalizeApprovalNameKey,
+  recordApprovalDismissal,
   summarizeDeclaredCapabilities,
 } from "../../ui/src/mcp/joinHelpers";
 import {
@@ -825,5 +828,23 @@ describe("Issue #14 local auto-discovery MCP bridge setup snippets (token-free)"
       expect(text).not.toContain("AI_ON_STAGE_TOKEN");
       expect(text).not.toContain("Authorization");
     }
+  });
+});
+
+describe("Issue #15 board_leave rejoin approval banner cooldown", () => {
+  it("suppresses approval banner spam across leave->rejoin (new participant_id, same display_name) for 60s", () => {
+    const map = new Map<string, number>();
+    const t0 = 1_000_000;
+    recordApprovalDismissal(map, "p_old_1", "Codex", t0, 60_000);
+
+    // 同一 participant_id は 60 秒間抑止
+    expect(isApprovalDismissed(map, "p_old_1", "Codex", t0 + 10_000)).toBe(true);
+    // 退出→再 board_join で別 participant_id になっても、同名（大文字小文字・#2 差異含む）なら 60 秒間抑止
+    expect(isApprovalDismissed(map, "p_new_2", "codex #2", t0 + 30_000)).toBe(true);
+    expect(normalizeApprovalNameKey("  Codex #2 ")).toBe("name:codex");
+    // 別名の参加者は抑止されない
+    expect(isApprovalDismissed(map, "p_other", "Claude", t0 + 10_000)).toBe(false);
+    // 60 秒経過後は解除
+    expect(isApprovalDismissed(map, "p_new_2", "Codex", t0 + 60_001)).toBe(false);
   });
 });

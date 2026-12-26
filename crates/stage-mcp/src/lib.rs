@@ -77,6 +77,16 @@ pub struct BoardWaitForTurnRequest {
     pub wait_seconds: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardLeaveRequest {
+    pub stage_protocol_version: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeclaredVoiceCapability {
     #[serde(default)]

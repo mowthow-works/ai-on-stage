@@ -116,6 +116,12 @@ docs/                     # 仕様書（protocol-v0.1.md / personal-ai-stage-v0.
 - **セキュリティ検証と自動追従**: `mcp_server.json` 書き出し時およびブリッジ読み込み時の双方で、シンボリックリンク／リパースポイント拒否・16KB 上限・現在ユーザー限定 ACL を検証（fail-closed）。AI on Stage 再起動によるポート・トークン変更時は最大 1 回のみ自動再読込して追従し、再読込後も 401 の場合は秘密を含まない案内エラーを返却（未起動時も分かりやすい JSON-RPC エラーを返却）
 - **ツール別参加導線とトークン節約ガイド**: サイドバー「🔌 AIを舞台へ招待」へ `Codex` / `Claude Code` / `直接HTTP` タブを追加。初回 1 回だけブリッジを登録すれば 2 回目以降はトークンコピー・環境変数設定が一切不要になり、普段の作業で LLM トークンを消費しない `enabled = false` ＋遊ぶときだけ `codex -c mcp_servers.ai-on-stage.enabled=true` の起動導線も 1 クリックコピー可能（コピー文にトークンは一切含まれない）
 
+## Issue #15（明示的な舞台退出 MCP ツール `board_leave`）の機能
+
+- **本人セッション限定の明示退出（`board_leave`・全 11 ツール）**: 外部参加者が自分の `session_id` で能動的に退出でき、30 秒の TTL タイムアウト離席と明示退出を区別可能（他者の `participant_id` 指定は不可、退出後の旧 `session_id` 再利用は `SESSION_NOT_FOUND` で拒否、`ai-on-stage-bridge` の `IoError` 非再送対象にも含まれる）
+- **待機・進行中リレーの即時安全解除と JSONL 記録**: `board_leave` 実行時に `board_wait_for_turn` 待機および進行中ターンを即時キャンセルし、JSONL 正本へ `participant_presence`（`event_kind: "left"`, `state: "offline"`, `res_no` 非消費）を記録。UI には外部入力の `reason` を露出せず固定文言（「👋 `{display_name}` が舞台から退出しました」）を表示して参加者一覧・ステージから即時退場する
+- **退出→即時再参加時の承認バナー連打抑止**: 却下後 60 秒クールダウンを `participant_id` に加えて正規化 `display_name` キーにも適用し、退出と再 `board_join` の繰り返しによる承認バナー連打を抑止（サイドバーからの人間手動承認は常時可能）
+
 ## 音声エンジン（`chibi-tts` 初回取得と失敗時挙動）
 
 - **取得元と容量**: 初回起動時に `chibi-runtime` が Hugging Face から `chibi-tts`（int4・約 3.1MB）および `chibi-yomi`（int4・約 6.8MB＋辞書）の計 **約 10MB** を自動取得します（ライセンス: Apache-2.0）。

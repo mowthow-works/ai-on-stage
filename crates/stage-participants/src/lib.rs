@@ -483,6 +483,14 @@ impl ParticipantRegistry {
         self.participants.get(pid)
     }
 
+    /// 本人セッション（`session_id`）に紐づく参加者を明示退出させ、セッションを即失効・アクティブ参加者から除去する。
+    pub fn leave_by_session(&mut self, session_id: &str) -> Option<Participant> {
+        let pid = self.session_to_participant.remove(session_id)?;
+        self.order.retain(|id| id != &pid);
+        self.last_seen_times.remove(&pid);
+        self.participants.remove(&pid)
+    }
+
     pub fn touch_session(&mut self, session_id: &str) -> Option<Participant> {
         let pid = self.session_to_participant.get(session_id)?.clone();
         let now = Local::now();

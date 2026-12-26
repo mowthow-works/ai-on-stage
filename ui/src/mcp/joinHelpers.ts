@@ -81,3 +81,49 @@ export function computeExternalJoinSummary(
   }
   return { connectedCount, pendingPostCount, pendingCapCount };
 }
+
+/**
+ * 退出→即時再参加（新 participant_id）による承認バナー連打を抑止するため、
+ * display_name を正規化したクールダウンキーを生成する（重複サフィックス ` #2` 等は剥がす）。
+ */
+export function normalizeApprovalNameKey(displayName: string): string {
+  const base = displayName
+    .trim()
+    .replace(/\s+#\d+$/u, "")
+    .replace(/\s+/gu, " ")
+    .toLowerCase();
+  return `name:${base}`;
+}
+
+export function recordApprovalDismissal(
+  dismissedMap: Map<string, number>,
+  participantId: string,
+  displayName: string,
+  nowMs: number,
+  cooldownMs: number,
+): void {
+  const until = nowMs + cooldownMs;
+  if (participantId.trim()) {
+    dismissedMap.set(participantId.trim(), until);
+  }
+  const nameKey = normalizeApprovalNameKey(displayName);
+  if (nameKey !== "name:") {
+    dismissedMap.set(nameKey, until);
+  }
+}
+
+export function isApprovalDismissed(
+  dismissedMap: Map<string, number>,
+  participantId: string,
+  displayName: string,
+  nowMs: number,
+): boolean {
+  const byId = dismissedMap.get(participantId.trim()) ?? 0;
+  if (nowMs < byId) return true;
+  const nameKey = normalizeApprovalNameKey(displayName);
+  if (nameKey !== "name:") {
+    const byName = dismissedMap.get(nameKey) ?? 0;
+    if (nowMs < byName) return true;
+  }
+  return false;
+}
