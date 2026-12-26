@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod avatar_cache;
 pub mod discovery;
 pub mod irodori_cpu;
+pub mod irodori_voice_registry;
 pub mod manifest_import;
 pub mod relay;
 pub mod turn_hub;

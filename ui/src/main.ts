@@ -94,11 +94,13 @@ import type {
   CastLayoutPreset,
   CastPlacement,
   CustomAvatarInfo,
+  DeleteReferenceVoiceResult,
   NearbyMascotInfo,
   DiaryParticipantSummary,
   DiaryPostItem,
   DiarySearchResponse,
   DimOverride,
+  EphemeralCleanupSummary,
   ExportHtmlSummary,
   ImportedStageManifest,
   InitialStateResponse,
@@ -106,6 +108,7 @@ import type {
   LogDrawerPlacement,
   LogPanelLayout,
   LogPanelMode,
+  ManagedReferenceVoice,
   MascotAdapterPublicInfo,
   McpPublicStatus,
   Participant,
@@ -114,6 +117,7 @@ import type {
   PostApprovalRequestEvent,
   PostRecord,
   PostRetractedRecord,
+  RegisterReferenceVoiceResult,
   RelayRuntimeStatus,
   RenderedMascotSpeech,
   ReplayTimeline,
@@ -133,6 +137,8 @@ import type {
   TimelineCue,
   UiBridgeInfo,
   VoicePrefsState,
+  WavInspectionResult,
+  WslIrodoriEnvInfo,
 } from "./types/stage";
 
 export function escapeHtml(str: string): string {
@@ -223,8 +229,26 @@ interface UiState {
   pendingCustomAvatarParticipantId: string | null;
   voicePrefs: VoicePrefsState | null;
   irodoriProbe: IrodoriCpuProbeResult | null;
+  wslIrodoriEnv: WslIrodoriEnvInfo | null;
   participantVoicePrefs: Map<string, ParticipantVoicePref>;
+  voicePanelDrafts: Map<string, { engine: string; mode: string }>;
   openVoicePanelParticipantId: string | null;
+  pendingRefVoiceParticipantId: string | null;
+  refVoiceDrafts: Map<
+    string,
+    {
+      fileName: string;
+      wavBase64: string;
+      inspection: WavInspectionResult | null;
+      error: string | null;
+      rightsConfirmed: boolean;
+      retainOnPc: boolean;
+      busy: boolean;
+      registerResult: RegisterReferenceVoiceResult | null;
+      registerError: string | null;
+      fallbackCommand: string | null;
+    }
+  >;
   renderedStageKey: string;
   latestAddedPostId: string | null;
   replay: ReplayUiState;
@@ -359,8 +383,12 @@ const state: UiState = {
   pendingCustomAvatarParticipantId: null,
   voicePrefs: null,
   irodoriProbe: null,
+  wslIrodoriEnv: null,
   participantVoicePrefs: new Map(),
+  voicePanelDrafts: new Map(),
   openVoicePanelParticipantId: null,
+  pendingRefVoiceParticipantId: null,
+  refVoiceDrafts: new Map(),
   renderedStageKey: "",
   latestAddedPostId: null,
   replay: {
@@ -475,6 +503,11 @@ const els = {
   btnSaveIrodoriConfig: document.getElementById("btn-save-irodori-config") as HTMLButtonElement,
   btnProbeIrodori: document.getElementById("btn-probe-irodori") as HTMLButtonElement,
   irodoriStatusBox: document.getElementById("irodori-status-box") as HTMLElement,
+  irodoriManagedVoicesList: document.getElementById("irodori-managed-voices-list") as HTMLElement,
+  btnCleanupEphemeralVoices: document.getElementById(
+    "btn-cleanup-ephemeral-voices",
+  ) as HTMLButtonElement,
+  refVoiceWavInput: document.getElementById("ref-voice-wav-input") as HTMLInputElement,
   btnCopyIrodoriInstall: document.getElementById("btn-copy-irodori-install") as HTMLButtonElement,
   btnCopyIrodoriVoice: document.getElementById("btn-copy-irodori-voice") as HTMLButtonElement,
   btnCopyIrodoriServe: document.getElementById("btn-copy-irodori-serve") as HTMLButtonElement,
@@ -2379,16 +2412,58 @@ function updateStageStatusOnly(): void {
   }
 }
 
+function findManagedVoiceById(voiceId: string): ManagedReferenceVoice | undefined {
+  return state.voicePrefs?.managed_voices?.find((v) => v.voice_id === voiceId);
+}
+
+function isVoiceLoadedOnServer(voiceName: string): boolean {
+  if (!voiceName || !state.irodoriProbe?.reachable) return false;
+  const stem = voiceName.replace(/\.voice\.gguf$/i, "");
+  return state.irodoriProbe.voices.some(
+    (v) => v === voiceName || v === stem || `${v}.voice.gguf` === voiceName,
+  );
+}
+
 function renderParticipantVoicePanelHtml(
   p: Participant,
   pref?: ParticipantVoicePref,
 ): string {
-  const engine = pref?.engine === "irodori_cpu" ? "irodori_cpu" : "chibi-tts";
-  const mode = pref?.mode === "voice_caption" ? "voice_caption" : "reference_voice";
+  const panelDraft = state.voicePanelDrafts.get(p.participant_id);
+  const engine =
+    panelDraft?.engine === "irodori_cpu" || panelDraft?.engine === "chibi-tts"
+      ? panelDraft.engine
+      : pref?.engine === "irodori_cpu"
+        ? "irodori_cpu"
+        : "chibi-tts";
+  const mode =
+    panelDraft?.mode === "voice_caption" || panelDraft?.mode === "reference_voice"
+      ? panelDraft.mode
+      : pref?.mode === "voice_caption"
+        ? "voice_caption"
+        : "reference_voice";
   const voiceName = pref?.voice_name ?? "";
   const voiceCaption = pref?.voice_caption ?? "";
   const probedVoices = state.irodoriProbe?.voices ?? [];
   const vcSupported = state.irodoriProbe ? state.irodoriProbe.supports_voice_caption : true;
+  const managed = voiceName ? findManagedVoiceById(voiceName) : undefined;
+  const loadedOnServer = isVoiceLoadedOnServer(voiceName);
+  const draft = state.refVoiceDrafts.get(p.participant_id);
+
+  let statusBadgeHtml = `<span class="voice-status-badge unset">⚪ 未設定（既定: chibi-tts）</span>`;
+  if (engine === "irodori_cpu") {
+    if (mode === "reference_voice" && voiceName) {
+      if (loadedOnServer) {
+        statusBadgeHtml = `<span class="voice-status-badge ready">🟢 登録済み・利用可能（${escapeHtml(managed?.label || voiceName)}）</span>`;
+      } else {
+        statusBadgeHtml = `<span class="voice-status-badge pending">🟡 再起動待ち（serve 再起動後に「接続テスト」で確認）</span>`;
+      }
+    } else if (mode === "voice_caption") {
+      statusBadgeHtml = `<span class="voice-status-badge ready">🟢 Voice Caption 設定中</span>`;
+    } else {
+      statusBadgeHtml = `<span class="voice-status-badge pending">🟡 参照音声未選択（サーバー既定 / none）</span>`;
+    }
+  }
+
   const voiceOptionsHtml = [
     `<option value="">（サーバー既定 / none）</option>`,
     ...probedVoices.map(
@@ -2397,8 +2472,68 @@ function renderParticipantVoicePanelHtml(
     ),
   ].join("");
 
+  const wslEnv = state.wslIrodoriEnv;
+  const envMetaHtml = wslEnv
+    ? wslEnv.available
+      ? `<div class="ref-voice-env-meta">対象WSL: <code>${escapeHtml(wslEnv.distro || "既定")}</code> ／ 登録先: <code>${escapeHtml(wslEnv.voices_dir)}</code></div>`
+      : `<div class="ref-voice-inspect-err">⚠ WSL2 検出エラー: ${escapeHtml(wslEnv.error ?? "irodori-cpu 未検出")}</div>`
+    : `<div class="ref-voice-env-meta">WSL2 登録先を確認中…</div>`;
+
+  const draftInspectHtml = draft?.error
+    ? `<div class="ref-voice-inspect-err">❌ ${escapeHtml(draft.error)}</div>`
+    : draft?.inspection
+      ? `<div class="ref-voice-inspect-ok">
+          ✅ 検証OK: <strong>${escapeHtml(draft.fileName)}</strong>（${draft.inspection.duration_secs.toFixed(1)}秒 / ${draft.inspection.sample_rate}Hz / ${draft.inspection.channels}ch）
+          ${draft.inspection.warnings.map((w) => `<div class="voice-pref-warn">⚠ ${escapeHtml(w)}</div>`).join("")}
+        </div>`
+      : "";
+
+  const registerBannerHtml = draft?.registerResult
+    ? `<div class="ref-voice-restart-banner">
+        <div><strong>✅ ${escapeHtml(draft.registerResult.restart_notice)}</strong></div>
+        <div class="voice-pref-actions">
+          <button type="button" class="btn-mini" data-probe-irodori-inline="${escapeHtml(p.participant_id)}">🔌 接続テスト</button>
+          <button type="button" class="btn-mini" data-preview-ref-voice="${escapeHtml(p.participant_id)}" data-preview-voice-name="${escapeHtml(draft.registerResult.voice.voice_id)}" ${isVoiceLoadedOnServer(draft.registerResult.voice.voice_id) ? "" : `disabled title="irodori-cpu serve を再起動し、接続テストで読み込みを確認すると試聴できます"`}>🔊 試聴</button>
+        </div>
+      </div>`
+    : draft?.registerError
+      ? `<div class="ref-voice-inspect-err">
+          <div>❌ ${escapeHtml(draft.registerError)}</div>
+          ${
+            draft.fallbackCommand
+              ? `<button type="button" class="btn-mini" style="margin-top:4px" data-copy-fallback-voice-cmd="${escapeHtml(p.participant_id)}">📋 手動実行コマンドをコピー</button>`
+              : ""
+          }
+        </div>`
+      : "";
+
+  const canRegister = Boolean(
+    draft &&
+      draft.wavBase64 &&
+      draft.inspection &&
+      !draft.error &&
+      draft.rightsConfirmed &&
+      !draft.busy &&
+      (!wslEnv || wslEnv.available),
+  );
+
+  const activeManagedControlsHtml =
+    engine === "irodori_cpu" && mode === "reference_voice" && voiceName
+      ? `<div class="voice-pref-actions" style="margin-bottom:4px">
+          <button type="button" class="btn-mini" data-preview-ref-voice="${escapeHtml(p.participant_id)}" data-preview-voice-name="${escapeHtml(voiceName)}" ${loadedOnServer ? "" : `disabled title="irodori-cpu serve を再起動し、接続テストで読み込みを確認すると試聴できます"`}>🔊 試聴（固定フレーズ）</button>
+          <button type="button" class="btn-mini" data-probe-irodori-inline="${escapeHtml(p.participant_id)}">🔌 接続テスト</button>
+          ${
+            managed
+              ? `<button type="button" class="btn-mini btn-kick" data-delete-managed-voice="${escapeHtml(managed.voice_id)}">🗑 削除</button>`
+              : ""
+          }
+        </div>`
+      : "";
+
   return `
     <div class="voice-pref-panel" data-voice-panel-for="${escapeHtml(p.participant_id)}">
+      <div>${statusBadgeHtml}</div>
+      ${activeManagedControlsHtml}
       <div class="voice-pref-row">
         <label class="voice-pref-label">音声エンジン
           <select class="voice-pref-engine" data-voice-engine-select="${escapeHtml(p.participant_id)}">
@@ -2424,7 +2559,28 @@ function renderParticipantVoicePanelHtml(
               ? `<select class="voice-pref-voice-select">${voiceOptionsHtml}</select>`
               : ""
           }
-          <input type="text" class="voice-pref-voice-input" value="${escapeHtml(voiceName)}" placeholder="声名（例: me / me.voice.gguf / 空欄でnone）" maxlength="128">
+          <input type="text" class="voice-pref-voice-input" value="${escapeHtml(voiceName)}" placeholder="既存の声名（例: stage_xxxx.voice.gguf / 空欄でnone）" maxlength="128">
+          <div class="ref-voice-upload-box" data-ref-voice-dropzone="${escapeHtml(p.participant_id)}">
+            <div class="ref-voice-drop-hint">
+              <span><strong>🎙 WAV から参照音声を登録</strong>（ローカル限定・推奨 3〜15秒）</span>
+              <button type="button" class="btn-mini" data-pick-ref-wav="${escapeHtml(p.participant_id)}">📂 WAV を選択</button>
+            </div>
+            <div style="font-size:10.5px;color:#64748b">ここへ .wav をドラッグ＆ドロップしても登録できます。※追加・完全削除には <code>irodori-cpu serve</code> の再起動が必要です。</div>
+            ${envMetaHtml}
+            ${draftInspectHtml}
+            <label class="ref-voice-check-row">
+              <input type="checkbox" data-ref-rights-check="${escapeHtml(p.participant_id)}" ${draft?.rightsConfirmed ? "checked" : ""}>
+              <span>自分の声、または権利者の許諾がある音声のみ使用します（元 WAV は変換後に即時削除）</span>
+            </label>
+            <label class="ref-voice-check-row">
+              <input type="checkbox" data-ref-retain-check="${escapeHtml(p.participant_id)}" ${draft?.retainOnPc ? "checked" : ""}>
+              <span>このPCに保持して次回も使う（OFF の場合は退室・アプリ終了時に自動削除）</span>
+            </label>
+            <div class="voice-pref-actions">
+              <button type="button" class="btn-mini btn-voice-save" data-register-ref-wav="${escapeHtml(p.participant_id)}" ${canRegister ? "" : "disabled"}>${draft?.busy ? "⏳ 変換・登録中…" : "🎙 WAV を変換して登録"}</button>
+            </div>
+            ${registerBannerHtml}
+          </div>
         </div>
         <div class="voice-pref-caption-box${mode === "voice_caption" ? "" : " hidden"}">
           <input type="text" class="voice-pref-caption-input" value="${escapeHtml(voiceCaption)}" placeholder="例: 落ち着いた低めの男性の声、明瞭に" maxlength="240">
@@ -2441,6 +2597,153 @@ function renderParticipantVoicePanelHtml(
       </div>
     </div>
   `;
+}
+
+async function ensureWslIrodoriEnvLoaded(): Promise<void> {
+  if (state.wslIrodoriEnv) return;
+  try {
+    state.wslIrodoriEnv = await invoke<WslIrodoriEnvInfo>("get_irodori_wsl_env");
+    if (state.openVoicePanelParticipantId) {
+      renderParticipantsSidebar();
+    }
+  } catch (err) {
+    state.wslIrodoriEnv = {
+      available: false,
+      distro: "",
+      home_dir: "",
+      binary_path: "",
+      voices_dir: "",
+      error: String(err),
+    };
+  }
+}
+
+function renderManagedVoicesList(): void {
+  if (!els.irodoriManagedVoicesList) return;
+  const list = state.voicePrefs?.managed_voices ?? [];
+  const hasEphemeral = list.some((v) => !v.retain_on_pc);
+  els.btnCleanupEphemeralVoices?.classList.toggle("hidden", !hasEphemeral);
+
+  if (list.length === 0) {
+    els.irodoriManagedVoicesList.innerHTML = `<div class="irodori-managed-empty">登録済みの参照音声はありません</div>`;
+    return;
+  }
+
+  els.irodoriManagedVoicesList.innerHTML = list
+    .map((v) => {
+      const dt = new Date(v.registered_at_ms);
+      const dateStr = Number.isNaN(dt.getTime())
+        ? ""
+        : dt.toLocaleString("ja-JP", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+      const badgeClass = v.retain_on_pc ? "retained" : "ephemeral";
+      const badgeLabel = v.retain_on_pc ? "PC保持" : "一時（退室時削除）";
+      return `
+        <div class="irodori-managed-item">
+          <div class="irodori-managed-item-top">
+            <span><strong>${escapeHtml(v.label)}</strong> <span class="irodori-managed-badge ${badgeClass}">${badgeLabel}</span></span>
+            <button type="button" class="btn-mini btn-kick" data-delete-managed-voice="${escapeHtml(v.voice_id)}">🗑 削除</button>
+          </div>
+          <div class="irodori-managed-meta">ID: <code>${escapeHtml(v.voice_id)}</code> ／ 登録: ${escapeHtml(dateStr)}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function handleRefVoiceWavFile(participantId: string, file: File): Promise<void> {
+  if (!file.name.toLowerCase().endsWith(".wav") && file.type && !file.type.includes("wav")) {
+    showNotice("WAV（.wav）形式の音声ファイルを選択してください");
+    return;
+  }
+  if (file.size > 16 * 1024 * 1024) {
+    showNotice("WAV ファイルサイズが上限（16 MB）を超えています");
+    return;
+  }
+  const prev = state.refVoiceDrafts.get(participantId);
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = typeof reader.result === "string" ? reader.result : "";
+    if (!dataUrl) {
+      showNotice("WAV ファイルの読み込みに失敗しました");
+      return;
+    }
+    try {
+      const inspection = await invoke<WavInspectionResult>("inspect_reference_voice_wav", {
+        wavBase64: dataUrl,
+      });
+      state.refVoiceDrafts.set(participantId, {
+        fileName: file.name,
+        wavBase64: dataUrl,
+        inspection,
+        error: null,
+        // WAV 差し替え時は権利同意を必ずリセットする
+        rightsConfirmed: false,
+        retainOnPc: prev?.retainOnPc ?? false,
+        busy: false,
+        registerResult: null,
+        registerError: null,
+        fallbackCommand: null,
+      });
+    } catch (err) {
+      state.refVoiceDrafts.set(participantId, {
+        fileName: file.name,
+        wavBase64: "",
+        inspection: null,
+        error: String(err),
+        rightsConfirmed: false,
+        retainOnPc: prev?.retainOnPc ?? false,
+        busy: false,
+        registerResult: null,
+        registerError: null,
+        fallbackCommand: null,
+      });
+    }
+    void ensureWslIrodoriEnvLoaded();
+    renderParticipantsSidebar();
+  };
+  reader.onerror = () => {
+    showNotice("WAV ファイルの読み込みに失敗しました");
+  };
+  reader.readAsDataURL(file);
+}
+
+async function playPreviewSpeechAudio(speech: RenderedMascotSpeech): Promise<void> {
+  const mime = speech.mime || "audio/wav";
+  const audio = new Audio(`data:${mime};base64,${speech.audio_base64}`);
+  await audio.play();
+}
+
+async function runProbeIrodoriServer(): Promise<IrodoriCpuProbeResult> {
+  const endpoint = els.irodoriEndpointInput?.value.trim() || "http://127.0.0.1:8080";
+  const res = await invoke<IrodoriCpuProbeResult>("probe_irodori_cpu_server", {
+    endpointUrl: endpoint,
+  });
+  state.irodoriProbe = res;
+  renderIrodoriStatusBox(res);
+  renderParticipantsSidebar();
+  return res;
+}
+
+async function deleteManagedVoiceWithNotice(voiceId: string): Promise<void> {
+  try {
+    const res = await invoke<DeleteReferenceVoiceResult>("delete_irodori_reference_voice", {
+      voiceId,
+    });
+    const prefs = await invoke<VoicePrefsState>("get_voice_prefs");
+    state.voicePrefs = prefs;
+    for (const [pid, pref] of state.participantVoicePrefs.entries()) {
+      if (pref.voice_name === voiceId) {
+        state.participantVoicePrefs.delete(pid);
+      }
+    }
+    renderManagedVoicesList();
+    renderParticipantsSidebar();
+    state.renderedStageKey = "";
+    renderStage();
+    showNotice(res.warning ? `${res.notice}（詳細: ${res.warning}）` : res.notice);
+  } catch (err) {
+    showNotice(`参照音声の削除に失敗しました: ${String(err)}`);
+  }
 }
 
 async function syncVoicePrefForParticipant(p: Participant): Promise<void> {
@@ -2473,6 +2776,11 @@ async function loadVoicePrefsInitial(): Promise<void> {
     }
     if (els.irodoriModelInput) {
       els.irodoriModelInput.value = prefs.irodori_cpu.model || "";
+    }
+    renderManagedVoicesList();
+    const startupNotice = await invoke<string | null>("take_startup_voice_cleanup_notice");
+    if (startupNotice) {
+      showNotice(startupNotice);
     }
   } catch {
     // ignore
@@ -4357,13 +4665,7 @@ function bindEvents(): void {
     const prevText = els.btnProbeIrodori.textContent;
     els.btnProbeIrodori.textContent = "⏳ 接続確認中…";
     try {
-      const endpoint = els.irodoriEndpointInput.value.trim() || "http://127.0.0.1:8080";
-      const res = await invoke<IrodoriCpuProbeResult>("probe_irodori_cpu_server", {
-        endpointUrl: endpoint,
-      });
-      state.irodoriProbe = res;
-      renderIrodoriStatusBox(res);
-      renderParticipantsSidebar();
+      await runProbeIrodoriServer();
     } catch (err) {
       renderIrodoriStatusBox({
         reachable: false,
@@ -4377,6 +4679,41 @@ function bindEvents(): void {
       els.btnProbeIrodori.disabled = false;
       els.btnProbeIrodori.textContent = prevText || "🔌 接続テスト・声一覧取得";
     }
+  });
+
+  els.irodoriManagedVoicesList?.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement;
+    const delVoiceId = target.dataset.deleteManagedVoice;
+    if (delVoiceId) {
+      await deleteManagedVoiceWithNotice(delVoiceId);
+    }
+  });
+
+  els.btnCleanupEphemeralVoices?.addEventListener("click", async () => {
+    try {
+      const summary = await invoke<EphemeralCleanupSummary>(
+        "cleanup_all_ephemeral_irodori_voices",
+      );
+      const prefs = await invoke<VoicePrefsState>("get_voice_prefs");
+      state.voicePrefs = prefs;
+      renderManagedVoicesList();
+      renderParticipantsSidebar();
+      if (summary.notice) {
+        showNotice(summary.notice);
+      } else {
+        showNotice("削除対象の一時的な参照音声はありませんでした");
+      }
+    } catch (err) {
+      showNotice(`一時音声クリーンアップエラー: ${String(err)}`);
+    }
+  });
+
+  els.refVoiceWavInput?.addEventListener("change", () => {
+    const pid = state.pendingRefVoiceParticipantId;
+    const file = els.refVoiceWavInput.files?.[0];
+    state.pendingRefVoiceParticipantId = null;
+    if (!pid || !file) return;
+    void handleRefVoiceWavFile(pid, file);
   });
 
   els.btnCopyIrodoriInstall?.addEventListener("click", async () => {
@@ -4452,11 +4789,27 @@ function bindEvents(): void {
     if (!panel) return;
     if (target.classList.contains("voice-pref-engine")) {
       const sel = target as HTMLSelectElement;
+      const pid = sel.dataset.voiceEngineSelect;
+      if (pid) {
+        const prev = state.voicePanelDrafts.get(pid);
+        state.voicePanelDrafts.set(pid, {
+          engine: sel.value,
+          mode: prev?.mode ?? state.participantVoicePrefs.get(pid)?.mode ?? "reference_voice",
+        });
+      }
       const box = panel.querySelector<HTMLElement>(".voice-pref-irodori-fields");
       box?.classList.toggle("hidden", sel.value !== "irodori_cpu");
       return;
     }
     if (target instanceof HTMLInputElement && target.type === "radio" && target.name.startsWith("vmode_")) {
+      const pid = target.name.slice("vmode_".length);
+      if (pid) {
+        const prev = state.voicePanelDrafts.get(pid);
+        state.voicePanelDrafts.set(pid, {
+          engine: prev?.engine ?? "irodori_cpu",
+          mode: target.value,
+        });
+      }
       const refBox = panel.querySelector<HTMLElement>(".voice-pref-ref-box");
       const capBox = panel.querySelector<HTMLElement>(".voice-pref-caption-box");
       refBox?.classList.toggle("hidden", target.value !== "reference_voice");
@@ -4467,6 +4820,66 @@ function bindEvents(): void {
       const sel = target as HTMLSelectElement;
       const inp = panel.querySelector<HTMLInputElement>(".voice-pref-voice-input");
       if (inp) inp.value = sel.value;
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.dataset.refRightsCheck) {
+      const pid = target.dataset.refRightsCheck;
+      const prev = state.refVoiceDrafts.get(pid);
+      state.refVoiceDrafts.set(pid, {
+        fileName: prev?.fileName ?? "",
+        wavBase64: prev?.wavBase64 ?? "",
+        inspection: prev?.inspection ?? null,
+        error: prev?.error ?? null,
+        rightsConfirmed: target.checked,
+        retainOnPc: prev?.retainOnPc ?? false,
+        busy: prev?.busy ?? false,
+        registerResult: prev?.registerResult ?? null,
+        registerError: prev?.registerError ?? null,
+        fallbackCommand: prev?.fallbackCommand ?? null,
+      });
+      renderParticipantsSidebar();
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.dataset.refRetainCheck) {
+      const pid = target.dataset.refRetainCheck;
+      const prev = state.refVoiceDrafts.get(pid);
+      state.refVoiceDrafts.set(pid, {
+        fileName: prev?.fileName ?? "",
+        wavBase64: prev?.wavBase64 ?? "",
+        inspection: prev?.inspection ?? null,
+        error: prev?.error ?? null,
+        rightsConfirmed: prev?.rightsConfirmed ?? false,
+        retainOnPc: target.checked,
+        busy: prev?.busy ?? false,
+        registerResult: prev?.registerResult ?? null,
+        registerError: prev?.registerError ?? null,
+        fallbackCommand: prev?.fallbackCommand ?? null,
+      });
+    }
+  });
+
+  els.participantList.addEventListener("dragover", (ev) => {
+    const zone = (ev.target as HTMLElement).closest<HTMLElement>("[data-ref-voice-dropzone]");
+    if (!zone) return;
+    ev.preventDefault();
+    zone.classList.add("dragover");
+  });
+
+  els.participantList.addEventListener("dragleave", (ev) => {
+    const zone = (ev.target as HTMLElement).closest<HTMLElement>("[data-ref-voice-dropzone]");
+    if (!zone) return;
+    zone.classList.remove("dragover");
+  });
+
+  els.participantList.addEventListener("drop", (ev) => {
+    const zone = (ev.target as HTMLElement).closest<HTMLElement>("[data-ref-voice-dropzone]");
+    if (!zone) return;
+    ev.preventDefault();
+    zone.classList.remove("dragover");
+    const pid = zone.dataset.refVoiceDropzone;
+    const file = ev.dataTransfer?.files?.[0];
+    if (pid && file) {
+      void handleRefVoiceWavFile(pid, file);
     }
   });
 
@@ -4476,10 +4889,123 @@ function bindEvents(): void {
     if (toggleVoicePid) {
       state.openVoicePanelParticipantId =
         state.openVoicePanelParticipantId === toggleVoicePid ? null : toggleVoicePid;
+      if (state.openVoicePanelParticipantId) {
+        void ensureWslIrodoriEnvLoaded();
+      }
       renderParticipantsSidebar();
       return;
     }
+    const pickWavPid = target.dataset.pickRefWav;
+    if (pickWavPid) {
+      state.pendingRefVoiceParticipantId = pickWavPid;
+      if (els.refVoiceWavInput) {
+        els.refVoiceWavInput.value = "";
+        els.refVoiceWavInput.click();
+      }
+      return;
+    }
+    const registerWavPid = target.dataset.registerRefWav;
+    if (registerWavPid) {
+      const draft = state.refVoiceDrafts.get(registerWavPid);
+      if (!draft || !draft.wavBase64 || !draft.rightsConfirmed || draft.busy) return;
+      draft.busy = true;
+      draft.registerError = null;
+      draft.fallbackCommand = null;
+      renderParticipantsSidebar();
+      try {
+        const res = await invoke<RegisterReferenceVoiceResult>(
+          "register_irodori_reference_voice",
+          {
+            participantId: registerWavPid,
+            wavBase64: draft.wavBase64,
+            retainOnPc: draft.retainOnPc,
+            rightsConfirmed: draft.rightsConfirmed,
+          },
+        );
+        draft.busy = false;
+        draft.wavBase64 = "";
+        draft.registerResult = res;
+        state.participantVoicePrefs.set(registerWavPid, {
+          engine: "irodori_cpu",
+          mode: "reference_voice",
+          voice_name: res.voice.voice_id,
+          voice_caption: "",
+          model: "",
+          speed: null,
+        });
+        const prefs = await invoke<VoicePrefsState>("get_voice_prefs");
+        state.voicePrefs = prefs;
+        renderManagedVoicesList();
+        renderParticipantsSidebar();
+        state.renderedStageKey = "";
+        renderStage();
+        showNotice(res.restart_notice);
+      } catch (err) {
+        const errStr = String(err);
+        draft.busy = false;
+        draft.registerError = errStr;
+        const marker = "手動実行コマンド例: ";
+        const idx = errStr.indexOf(marker);
+        draft.fallbackCommand = idx >= 0 ? errStr.slice(idx + marker.length).trim() : null;
+        renderParticipantsSidebar();
+      }
+      return;
+    }
+    const copyFallbackPid = target.dataset.copyFallbackVoiceCmd;
+    if (copyFallbackPid) {
+      const cmd = state.refVoiceDrafts.get(copyFallbackPid)?.fallbackCommand;
+      if (cmd) {
+        try {
+          await navigator.clipboard.writeText(cmd);
+          showNotice("手動実行用 irodori-cpu voice コマンドをコピーしました");
+        } catch {
+          showNotice("クリップボードへのコピーに失敗しました");
+        }
+      }
+      return;
+    }
+    const probeInlinePid = target.dataset.probeIrodoriInline;
+    if (probeInlinePid) {
+      try {
+        const res = await runProbeIrodoriServer();
+        showNotice(
+          res.reachable
+            ? `接続OK（登録済み声: ${res.voices.length}件）`
+            : `接続できませんでした: ${res.error ?? "サーバー未起動"}`,
+        );
+      } catch (err) {
+        showNotice(`接続テストエラー: ${String(err)}`);
+      }
+      return;
+    }
+    const previewPid = target.dataset.previewRefVoice;
+    if (previewPid) {
+      const voiceName = target.dataset.previewVoiceName || undefined;
+      const btn = target as HTMLButtonElement;
+      btn.disabled = true;
+      const prevTxt = btn.textContent;
+      btn.textContent = "⏳ 試聴生成中…";
+      try {
+        const speech = await invoke<RenderedMascotSpeech>("preview_irodori_reference_voice", {
+          participantId: previewPid,
+          voiceName,
+        });
+        await playPreviewSpeechAudio(speech);
+      } catch (err) {
+        showNotice(`試聴エラー（serve 再起動後に再度お試しください）: ${String(err)}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevTxt || "🔊 試聴";
+      }
+      return;
+    }
+    const delVoiceId = target.dataset.deleteManagedVoice;
+    if (delVoiceId) {
+      await deleteManagedVoiceWithNotice(delVoiceId);
+      return;
+    }
     if (target.dataset.closeVoicePanel) {
+      state.voicePanelDrafts.delete(target.dataset.closeVoicePanel);
       state.openVoicePanelParticipantId = null;
       renderParticipantsSidebar();
       return;
@@ -4516,6 +5042,7 @@ function bindEvents(): void {
         });
         state.voicePrefs = snap;
         state.participantVoicePrefs.set(saveVoicePid, pref);
+        state.voicePanelDrafts.delete(saveVoicePid);
         state.openVoicePanelParticipantId = null;
         state.renderedStageKey = "";
         renderParticipantsSidebar();
@@ -6021,6 +6548,12 @@ async function subscribeTauriEvents(): Promise<void> {
       }
     },
   );
+
+  await listen<VoicePrefsState>("stage:voice_prefs_updated", (ev) => {
+    state.voicePrefs = ev.payload;
+    renderManagedVoicesList();
+    renderParticipantsSidebar();
+  });
 
   await listen<{ participant_id: string; display_name: string; kicked?: boolean }>(
     "stage:participant_left",

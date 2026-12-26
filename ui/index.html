@@ -29,6 +29,7 @@
       </div>
       <div class="participant-list" id="participant-list"></div>
       <input type="file" id="custom-avatar-file-input" accept="image/png,image/webp,image/jpeg" class="hidden">
+      <input type="file" id="ref-voice-wav-input" accept=".wav,audio/wav,audio/x-wav" class="hidden">
     </section>
 
     <section class="card mcp-card" id="join-guide-card" aria-label="AIを舞台へ招待（MCP一本化）">
@@ -126,7 +127,7 @@
       <summary class="card-h">🎙 ローカルCPU音声（irodori-cpu・任意）</summary>
       <div class="irodori-body">
         <div class="irodori-note">
-          既定の <code>chibi-tts</code> に加え、WSL2 等で動く <code>nyosegawa/irodori-cpu</code> へ接続すると、参照音声（<code>.voice.gguf</code>）や Voice Caption で高品質な声を参加者ごとに設定できます（未起動時は自動で <code>chibi-tts</code> へフォールバック）。
+          既定の <code>chibi-tts</code> に加え、WSL2 等で動く <code>nyosegawa/irodori-cpu</code> へ接続すると、参照音声（<code>.voice.gguf</code>）や Voice Caption で高品質な声を参加者ごとに設定できます（未起動時は自動で <code>chibi-tts</code> へフォールバック／※ローカル版・同一PC限定の任意拡張）。
         </div>
         <label class="field-label" for="irodori-endpoint-input">ローカル接続先（loopback 限定）</label>
         <input type="text" id="irodori-endpoint-input" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080">
@@ -137,6 +138,15 @@
           <button type="button" class="btn-secondary" id="btn-probe-irodori" style="flex:1">🔌 接続テスト・声一覧取得</button>
         </div>
         <div class="irodori-status-box hidden" id="irodori-status-box" role="status"></div>
+        <div class="irodori-managed-voices-section" id="irodori-managed-voices-section">
+          <div class="irodori-managed-header">
+            <span class="field-label" style="margin:0">保存中の声（参照音声管理）</span>
+            <button type="button" class="btn-mini hidden" id="btn-cleanup-ephemeral-voices" title="退室時削除に設定された一時的な声を今すぐ一括削除">🧹 一時音声を掃除</button>
+          </div>
+          <div class="irodori-managed-voices-list" id="irodori-managed-voices-list">
+            <div class="irodori-managed-empty">登録済みの参照音声はありません</div>
+          </div>
+        </div>
         <details class="irodori-guide-details">
           <summary>📖 初回セットアップ手順（WSL2・モデル 1.65〜1.76GB）</summary>
           <div class="irodori-guide-body">
