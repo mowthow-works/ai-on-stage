@@ -21,7 +21,7 @@ use stage_core::prefix::{
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{ConversationStore, NewPostInput, PostRecord, StoppedRecord};
-use stage_core::{MAX_MAX_ROUNDS, MIN_MAX_ROUNDS};
+use stage_core::{DEFAULT_MAX_ROUNDS, MAX_MAX_ROUNDS, MIN_MAX_ROUNDS};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,7 +50,7 @@ impl Default for RelayRuntimeStatus {
             active_speaker_name: None,
             phase: "idle".to_string(),
             current_round: 0,
-            max_rounds: 5,
+            max_rounds: DEFAULT_MAX_ROUNDS,
             cooldown_remaining_secs: None,
             waiting_elapsed_secs: None,
             last_stop_reason: None,

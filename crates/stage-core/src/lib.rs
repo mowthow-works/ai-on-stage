@@ -11,9 +11,9 @@ pub mod timeline;
 use std::path::PathBuf;
 
 pub const EVENT_VERSION: u32 = 1;
-pub const DEFAULT_MAX_ROUNDS: u32 = 5;
+pub const DEFAULT_MAX_ROUNDS: u32 = 20;
 pub const MIN_MAX_ROUNDS: u32 = 1;
-pub const MAX_MAX_ROUNDS: u32 = 10;
+pub const MAX_MAX_ROUNDS: u32 = 50;
 
 /// Desktop Mascot とは完全に独立した AI on Stage 専用データルートを返す。
 pub fn default_data_root() -> PathBuf {

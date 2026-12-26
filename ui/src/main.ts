@@ -13,6 +13,14 @@ import {
   type DiaryViewMode,
 } from "./diary/helpers";
 import {
+  buildJoinPresetPermissions,
+  clampRelayMaxRounds,
+  DEFAULT_RELAY_MAX_ROUNDS,
+  resolveCreateThreadActionState,
+  resolveParticipantVisualState,
+  type AvatarVisualState,
+} from "./stage/phase1Helpers";
+import {
   filterManualComposerParticipants,
   HUMAN_HOST_DISPLAY_NAME,
   HUMAN_HOST_PARTICIPANT_ID,
@@ -178,6 +186,20 @@ interface UiState {
   pendingApproval: PostApprovalRequestEvent | null;
   pendingCapApproval: CapabilityApprovalRequestEvent | null;
   dismissedApprovals: Map<string, number>;
+  joinToasts: Array<{
+    participant_id: string;
+    display_name: string;
+    owner_label?: string | null;
+    accent_color: string;
+    collapsed: boolean;
+    interacted: boolean;
+    customPerms: ParticipantPermissions;
+    collapseTimer: number | null;
+  }>;
+  pendingKickParticipantId: string | null;
+  participantVisualPrev: Record<string, AvatarVisualState>;
+  enteringUntil: Record<string, number>;
+  reconnectingUntil: Record<string, number>;
   demoRunning: boolean;
   demoMode: boolean;
   lipSyncLevels: Record<string, number>;
@@ -272,7 +294,7 @@ const state: UiState = {
     running: false,
     phase: "idle",
     current_round: 0,
-    max_rounds: 5,
+    max_rounds: DEFAULT_RELAY_MAX_ROUNDS,
   },
   mcpStatus: null,
   bridgeSetup: null,
@@ -282,6 +304,11 @@ const state: UiState = {
   pendingApproval: null,
   pendingCapApproval: null,
   dismissedApprovals: new Map(),
+  joinToasts: [],
+  pendingKickParticipantId: null,
+  participantVisualPrev: {},
+  enteringUntil: {},
+  reconnectingUntil: {},
   demoRunning: false,
   demoMode: false,
   lipSyncLevels: {},
@@ -395,10 +422,14 @@ const els = {
   createThreadForm: document.getElementById("create-thread-form") as HTMLFormElement,
   topicInput: document.getElementById("topic-input") as HTMLTextAreaElement,
   relayFirstSelect: document.getElementById("relay-first-select") as HTMLSelectElement,
+  relayAdvancedDetails: document.getElementById("relay-advanced-details") as HTMLDetailsElement,
+  relayAdvancedSummary: document.getElementById("relay-advanced-summary") as HTMLElement,
   relayMaxRounds: document.getElementById("relay-max-rounds") as HTMLInputElement,
-  btnCreateThread: document.getElementById("btn-create-thread") as HTMLButtonElement,
   btnCreateAndRelay: document.getElementById("btn-create-and-relay") as HTMLButtonElement,
+  btnCreateThreadOnly: document.getElementById("btn-create-thread-only") as HTMLButtonElement,
+  relayReadyHint: document.getElementById("relay-ready-hint") as HTMLElement,
   formError: document.getElementById("form-error") as HTMLElement,
+  joinToastStack: document.getElementById("join-toast-stack") as HTMLElement,
   btnRefreshThreads: document.getElementById("btn-refresh-threads") as HTMLButtonElement,
   threadList: document.getElementById("thread-list") as HTMLElement,
   dataDirNote: document.getElementById("data-dir-note") as HTMLElement,
@@ -943,6 +974,7 @@ function applyCastPlacementsToDom(): void {
     if (img && displayInfo.spriteUrl && img.src !== displayInfo.spriteUrl) {
       img.src = displayInfo.spriteUrl;
     }
+    syncScanlineMask(card, displayInfo.effectiveMode === "bust" ? displayInfo.spriteUrl : null);
     card.classList.toggle("is-selected", Boolean(state.editMode && state.selectedCastId === pid));
   }
 
@@ -1609,13 +1641,137 @@ function renderMascotAdapterList(): void {
 
 function renderApprovalBanner(): void {
   const req = state.pendingApproval;
-  if (!req) {
+  // 右下入室ポップアップを主導線とし、同一参加者（または展開中ポップアップ）がある場合はトップバーの二重表示を抑止する
+  const coveredByToast = Boolean(
+    req && state.joinToasts.some((t) => t.participant_id === req.participant_id),
+  );
+  if (!req || coveredByToast) {
     els.approvalBanner.classList.add("hidden");
     els.approvalBannerText.textContent = "";
     return;
   }
   els.approvalBannerText.textContent = `⚠ 外部参加者「${req.display_name}」(${req.participant_id}) が投稿権限（${req.requested_permission}）を要求しています（本文は未保持・承認後に再送されます）`;
   els.approvalBanner.classList.remove("hidden");
+}
+
+function removeJoinToast(participantId: string): void {
+  const idx = state.joinToasts.findIndex((t) => t.participant_id === participantId);
+  if (idx < 0) return;
+  const [removed] = state.joinToasts.splice(idx, 1);
+  if (removed.collapseTimer !== null) {
+    window.clearTimeout(removed.collapseTimer);
+  }
+  renderJoinToasts();
+  renderApprovalBanner();
+}
+
+function upsertJoinToast(p: {
+  participant_id: string;
+  display_name: string;
+  owner_label?: string | null;
+  accent_color?: string | null;
+  permissions?: ParticipantPermissions;
+}): void {
+  const existing = state.joinToasts.find((t) => t.participant_id === p.participant_id);
+  if (existing) {
+    existing.display_name = p.display_name;
+    existing.collapsed = false;
+    renderJoinToasts();
+    renderApprovalBanner();
+    return;
+  }
+  const toastItem = {
+    participant_id: p.participant_id,
+    display_name: p.display_name,
+    owner_label: p.owner_label ?? null,
+    accent_color: p.accent_color || "#38bdf8",
+    collapsed: false,
+    interacted: false,
+    customPerms: {
+      can_read: p.permissions?.can_read ?? true,
+      can_post: p.permissions?.can_post ?? true,
+      can_relay: p.permissions?.can_relay ?? true,
+      tts_enabled: p.permissions?.tts_enabled ?? true,
+    },
+    collapseTimer: null as number | null,
+  };
+  toastItem.collapseTimer = window.setTimeout(() => {
+    toastItem.collapseTimer = null;
+    if (!toastItem.interacted && !toastItem.collapsed) {
+      toastItem.collapsed = true;
+      renderJoinToasts();
+    }
+  }, 20_000);
+  state.joinToasts.push(toastItem);
+  renderJoinToasts();
+  renderApprovalBanner();
+}
+
+function renderJoinToasts(): void {
+  if (!els.joinToastStack) return;
+  els.joinToastStack.innerHTML = "";
+  for (const item of state.joinToasts) {
+    const card = document.createElement("div");
+    card.className = "join-toast";
+    card.dataset.toastPid = item.participant_id;
+    card.style.setProperty("--toast-accent", item.accent_color || "#38bdf8");
+    const ownerChip = formatOwnerLabelChip(item.owner_label);
+    const ownerSub = ownerChip ? `（${escapeHtml(ownerChip)}）` : "";
+
+    if (item.collapsed) {
+      card.innerHTML = `
+        <div class="join-toast-collapsed">
+          <span>🚪 <strong>${escapeHtml(item.display_name)}</strong> 入室（権限待ち）</span>
+          <span>
+            <button type="button" class="btn-mini" data-toast-expand="${escapeHtml(item.participant_id)}">設定</button>
+            <button type="button" class="join-toast-close" data-toast-dismiss="${escapeHtml(item.participant_id)}" title="閉じる">×</button>
+          </span>
+        </div>
+      `;
+    } else {
+      card.innerHTML = `
+        <div class="join-toast-head">
+          <div>
+            <div class="join-toast-title">🚪 ${escapeHtml(item.display_name)} さんが入室しました</div>
+            <div class="join-toast-sub">現在は「見学のみ（参照）」で待機中です${ownerSub}。渡す権限を選んでください。</div>
+          </div>
+          <button type="button" class="join-toast-close" data-toast-dismiss="${escapeHtml(item.participant_id)}" title="後で決める（閉じる）">×</button>
+        </div>
+        <div class="join-toast-presets">
+          <button type="button" class="btn-approve" data-toast-preset="full" data-toast-pid="${escapeHtml(item.participant_id)}">✓ フル参加</button>
+          <button type="button" class="btn-toast-observer" data-toast-preset="observer" data-toast-pid="${escapeHtml(item.participant_id)}">👀 見学のみ</button>
+        </div>
+        <details class="join-toast-details" data-toast-details="${escapeHtml(item.participant_id)}">
+          <summary>⚙ 詳細権限を個別設定</summary>
+          <div class="join-toast-custom-grid">
+            <label><input type="checkbox" data-toast-perm="can_read" data-toast-pid="${escapeHtml(item.participant_id)}" ${item.customPerms.can_read ? "checked" : ""}> 参照</label>
+            <label><input type="checkbox" data-toast-perm="can_post" data-toast-pid="${escapeHtml(item.participant_id)}" ${item.customPerms.can_post ? "checked" : ""}> 投稿</label>
+            <label><input type="checkbox" data-toast-perm="can_relay" data-toast-pid="${escapeHtml(item.participant_id)}" ${item.customPerms.can_relay ? "checked" : ""}> リレー</label>
+            <label><input type="checkbox" data-toast-perm="tts_enabled" data-toast-pid="${escapeHtml(item.participant_id)}" ${item.customPerms.tts_enabled ? "checked" : ""}> 声</label>
+          </div>
+          <button type="button" class="btn-secondary btn-full" data-toast-apply-custom="${escapeHtml(item.participant_id)}">✓ この権限で確定</button>
+        </details>
+      `;
+    }
+    els.joinToastStack.appendChild(card);
+  }
+}
+
+function syncCreateThreadActionUi(): void {
+  const action = resolveCreateThreadActionState(state.participants);
+  els.btnCreateAndRelay.textContent = action.primaryLabel;
+  if (action.hint) {
+    els.relayReadyHint.textContent = action.hint;
+    els.relayReadyHint.classList.remove("hidden");
+  } else {
+    els.relayReadyHint.textContent = "";
+    els.relayReadyHint.classList.add("hidden");
+  }
+  const rounds = clampRelayMaxRounds(els.relayMaxRounds.value);
+  els.relayAdvancedSummary.textContent =
+    rounds === DEFAULT_RELAY_MAX_ROUNDS
+      ? `⚙ 上限設定（既定 ${DEFAULT_RELAY_MAX_ROUNDS} 回）`
+      : `⚙ 上限設定（現在 ${rounds} 回）`;
 }
 
 function renderCapabilityApprovalBanner(): void {
@@ -1746,6 +1902,23 @@ function renderParticipantsSidebar(): void {
       </div>
     `;
 
+    const canKick = p.client_kind !== "local_demo";
+    const isKickConfirming = canKick && state.pendingKickParticipantId === p.participant_id;
+    const kickBtnHtml = canKick
+      ? `<div class="participant-row-actions">
+          <button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を舞台から強制退出させます（確認あり）">🚪 退出</button>
+        </div>`
+      : "";
+    const kickConfirmHtml = isKickConfirming
+      ? `<div class="kick-confirm-bar" role="alertdialog" aria-label="強制退出の確認">
+          <span>「${escapeHtml(p.display_name)}」を退出させますか？</span>
+          <span class="kick-confirm-actions">
+            <button type="button" class="btn-kick-execute" data-kick-confirm="${escapeHtml(p.participant_id)}">実行</button>
+            <button type="button" class="btn-mini" data-kick-cancel="${escapeHtml(p.participant_id)}">キャンセル</button>
+          </span>
+        </div>`
+      : "";
+
     row.innerHTML = `
       <div class="participant-row-top">
         <div class="participant-row-main">
@@ -1755,7 +1928,9 @@ function renderParticipantsSidebar(): void {
           ${ownerHtml}
           ${badgeHtml}
         </div>
+        ${kickBtnHtml}
       </div>
+      ${kickConfirmHtml}
       ${capRowHtml}
       ${permsRowHtml}
     `;
@@ -1763,6 +1938,7 @@ function renderParticipantsSidebar(): void {
   }
 
   renderMcpCard();
+  syncCreateThreadActionUi();
 
   // 発言者セレクト同期（--demo 起動時のみ表示。外部 AI なりすまし防止のため人間＋local_demo のみ許可）
   const prevSpeaker = els.speakerSelect.value;
@@ -1806,7 +1982,11 @@ function renderParticipantsSidebar(): void {
   }
 }
 
-function getStageStatusText(p: Participant): { text: string; isSpeaking: boolean } {
+function getStageStatusText(p: Participant): {
+  text: string;
+  isSpeaking: boolean;
+  visualState: AvatarVisualState;
+} {
   if (state.replay.active && state.replay.timeline) {
     const activeCue =
       state.replay.activeCueIndex !== null
@@ -1816,6 +1996,7 @@ function getStageStatusText(p: Participant): { text: string; isSpeaking: boolean
     return {
       text: isReplaySpeaking ? "🎞 振り返り発話中…" : "🎞 振り返り待機中",
       isSpeaking: isReplaySpeaking,
+      visualState: isReplaySpeaking ? "speaking" : "online",
     };
   }
   const speakingId = state.speechStatus.speaking_speaker;
@@ -1830,18 +2011,80 @@ function getStageStatusText(p: Participant): { text: string; isSpeaking: boolean
     mascotAdapter?.supports_stage_participation &&
       state.mascotLeaseActive[p.participant_id] === false,
   );
+  const visualState = resolveParticipantVisualState({
+    isSpeaking,
+    isWaitingReply,
+    presence: p.presence,
+    clientKind: p.client_kind,
+    canPost: p.permissions.can_post,
+    leaseReleased,
+  });
   const text = isSpeaking
     ? "🔊 発話中…"
     : isWaitingReply
       ? `⏳ 返信待ち中 (${state.relayStatus.waiting_elapsed_secs ?? 0}s)`
       : leaseReleased
         ? "🔓 単体復帰中（🔄で舞台へ戻せます）"
-        : p.presence === "online"
-          ? p.client_kind !== "local_demo" && !p.permissions.can_post
-            ? "👀 参照のみ（承認待ち）"
-            : "● 待機中（オンライン）"
-          : `○ ${p.presence}`;
-  return { text, isSpeaking };
+        : p.presence === "offline"
+          ? "◌ オフライン（通信断）"
+          : p.presence === "online"
+            ? p.client_kind !== "local_demo" && !p.permissions.can_post
+              ? "👀 参照のみ（承認待ち）"
+              : "● 待機中（オンライン）"
+            : `○ ${p.presence}`;
+  return { text, isSpeaking, visualState };
+}
+
+function syncScanlineMask(card: HTMLElement, spriteUrl: string | null): void {
+  const scan = card.querySelector<HTMLElement>(".stage-scanlines");
+  if (!scan) return;
+  if (spriteUrl) {
+    const safeUrl = spriteUrl.replace(/"/g, '\\"');
+    scan.style.setProperty("--scanline-mask", `url("${safeUrl}")`);
+  } else {
+    scan.style.removeProperty("--scanline-mask");
+  }
+}
+
+function renderStageStatusInnerHtml(text: string, isSpeaking: boolean): string {
+  if (!isSpeaking) return escapeHtml(text);
+  return `${escapeHtml(text)}<span class="comm-wave" aria-hidden="true"><span></span><span></span><span></span><span></span></span>`;
+}
+
+function syncCardVisualState(card: HTMLElement, p: Participant): void {
+  const { text, isSpeaking, visualState } = getStageStatusText(p);
+  const prevState = state.participantVisualPrev[p.participant_id];
+  if (
+    prevState === "offline" &&
+    (visualState === "online" || visualState === "waiting_reply" || visualState === "speaking")
+  ) {
+    const until = Date.now() + 780;
+    state.reconnectingUntil[p.participant_id] = until;
+    window.setTimeout(() => {
+      if ((state.reconnectingUntil[p.participant_id] ?? 0) <= Date.now()) {
+        delete state.reconnectingUntil[p.participant_id];
+        updateStageStatusOnly();
+      }
+    }, 820);
+  }
+  state.participantVisualPrev[p.participant_id] = visualState;
+
+  const now = Date.now();
+  const isEntering = (state.enteringUntil[p.participant_id] ?? 0) > now;
+  const isReconnecting = (state.reconnectingUntil[p.participant_id] ?? 0) > now;
+
+  card.dataset.visualState = visualState;
+  card.classList.toggle("speaking", isSpeaking);
+  card.classList.toggle("is-entering", isEntering);
+  card.classList.toggle("is-reconnecting", isReconnecting);
+
+  const stEl = card.querySelector<HTMLElement>(".stage-card-status");
+  if (stEl) {
+    const html = renderStageStatusInnerHtml(text, isSpeaking);
+    if (stEl.innerHTML !== html) {
+      stEl.innerHTML = html;
+    }
+  }
 }
 
 function getEffectiveStageParticipants(): Participant[] {
@@ -1885,12 +2128,7 @@ function updateStageStatusOnly(): void {
     if (!pid) continue;
     const p = pMap.get(pid);
     if (!p) continue;
-    const { text, isSpeaking } = getStageStatusText(p);
-    card.classList.toggle("speaking", isSpeaking);
-    const stEl = card.querySelector<HTMLElement>(".stage-card-status");
-    if (stEl && stEl.textContent !== text) {
-      stEl.textContent = text;
-    }
+    syncCardVisualState(card, p);
   }
 }
 
@@ -1997,12 +2235,13 @@ function renderStage(): void {
   els.stageGrid.innerHTML = "";
 
   for (const p of effective) {
-    const { text: statusLabel, isSpeaking } = getStageStatusText(p);
+    const { text: statusLabel, isSpeaking, visualState } = getStageStatusText(p);
     const card = document.createElement("div");
     card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}`;
     card.style.setProperty("--card-accent", p.manifest.accent_color || "#38bdf8");
     card.dataset.participantId = p.participant_id;
     card.dataset.displayMode = "circle";
+    card.dataset.visualState = visualState;
 
     const displayInfo = resolveParticipantSpriteDisplay(p.participant_id, "auto");
     const spriteUrl = displayInfo.spriteUrl;
@@ -2043,6 +2282,7 @@ function renderStage(): void {
       <div class="stage-avatar">
         <div class="stage-avatar-mask">
           ${avatarInnerHtml}
+          <div class="stage-scanlines" aria-hidden="true"></div>
         </div>
       </div>
       <div class="stage-ground-shadow" aria-hidden="true"></div>
@@ -2052,11 +2292,12 @@ function renderStage(): void {
           <span>${escapeHtml(p.display_name)}</span>
         </div>
         ${stageOwnerHtml}
-        <div class="stage-card-status">${escapeHtml(statusLabel)}</div>
+        <div class="stage-card-status">${renderStageStatusInnerHtml(statusLabel, isSpeaking)}</div>
         <div class="stage-card-voice">${escapeHtml(voiceLabel)}</div>
       </div>
       <div class="card-resize-handle" data-resize-for="${escapeHtml(p.participant_id)}" title="ドラッグで拡大縮小">⤡</div>
     `;
+    syncCardVisualState(card, p);
     els.stageGrid.appendChild(card);
   }
   updateMouthSvgs();
@@ -2108,6 +2349,9 @@ function updateMouthSvgs(): void {
     }
     if (displayInfo.spriteUrl && img.src !== displayInfo.spriteUrl) {
       img.src = displayInfo.spriteUrl;
+    }
+    if (card) {
+      syncScanlineMask(card, displayInfo.effectiveMode === "bust" ? displayInfo.spriteUrl : null);
     }
   }
 }
@@ -2277,6 +2521,7 @@ function renderTopbarStatus(): void {
   els.btnStop.disabled = !active;
   els.btnImmersiveStop.disabled = !active;
   els.btnStartRelay.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
+  els.btnStartRelay.textContent = hasPosts ? "▶ リレー再開" : "▶ リレー開始";
   els.btnDemoDialogue.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
   els.btnReplayToggle.disabled = !hasPosts || relayRunning || state.demoRunning;
   els.btnReplayToggle.textContent = replayRunning ? "🎞 振り返り中…" : "🎞 振り返り再生";
@@ -3016,7 +3261,7 @@ async function startRelayForCurrentThread(): Promise<void> {
     showNotice("リレー可能な先攻参加者がいません（can_relay=true の参加者が 2 名以上必要です）");
     return;
   }
-  const maxRounds = Math.max(1, Math.min(10, Number(els.relayMaxRounds.value) || 5));
+  const maxRounds = clampRelayMaxRounds(els.relayMaxRounds.value);
   try {
     await invoke("start_relay_conversation", {
       payload: {
@@ -3039,7 +3284,7 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
     showFormError("お題を入力してください。");
     return;
   }
-  const maxRounds = Math.max(1, Math.min(10, Number(els.relayMaxRounds.value) || 5));
+  const maxRounds = clampRelayMaxRounds(els.relayMaxRounds.value);
   try {
     const detail = await invoke<ThreadDetail>("create_thread", {
       topic,
@@ -3067,6 +3312,11 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
     renderTopbarStatus();
     if (andRelay) {
       await startRelayForCurrentThread();
+    } else {
+      const action = resolveCreateThreadActionState(state.participants);
+      if (!action.canStartRelay && action.hint) {
+        showNotice(`スレッドを作成しました。${action.hint}`);
+      }
     }
   } catch (err) {
     showFormError(String(err));
@@ -3354,6 +3604,35 @@ function bindEvents(): void {
 
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const kickReqPid = target.dataset.kickRequest;
+    if (kickReqPid) {
+      state.pendingKickParticipantId =
+        state.pendingKickParticipantId === kickReqPid ? null : kickReqPid;
+      renderParticipantsSidebar();
+      return;
+    }
+    const kickCancelPid = target.dataset.kickCancel;
+    if (kickCancelPid) {
+      state.pendingKickParticipantId = null;
+      renderParticipantsSidebar();
+      return;
+    }
+    const kickConfirmPid = target.dataset.kickConfirm;
+    if (kickConfirmPid) {
+      state.pendingKickParticipantId = null;
+      try {
+        await invoke("kick_participant", {
+          participantId: kickConfirmPid,
+          threadId: state.currentThread?.meta.thread_id ?? null,
+        });
+        avatarCutoutManager.clearParticipant(kickConfirmPid);
+        state.avatarSprites.delete(kickConfirmPid);
+      } catch (err) {
+        showNotice(`強制退出エラー: ${String(err)}`);
+      }
+      renderParticipantsSidebar();
+      return;
+    }
     const reviewCapPid = target.dataset.reviewCap;
     if (reviewCapPid) {
       const p = state.participants.find((item) => item.participant_id === reviewCapPid);
@@ -3477,11 +3756,121 @@ function bindEvents(): void {
 
   els.createThreadForm.addEventListener("submit", (ev) => {
     ev.preventDefault();
+    const action = resolveCreateThreadActionState(state.participants);
+    void createThreadFlow(action.canStartRelay);
+  });
+
+  els.btnCreateThreadOnly.addEventListener("click", () => {
     void createThreadFlow(false);
   });
 
-  els.btnCreateAndRelay.addEventListener("click", () => {
-    void createThreadFlow(true);
+  els.relayMaxRounds.addEventListener("input", () => {
+    syncCreateThreadActionUi();
+  });
+
+  els.relayMaxRounds.addEventListener("change", () => {
+    els.relayMaxRounds.value = String(clampRelayMaxRounds(els.relayMaxRounds.value));
+    syncCreateThreadActionUi();
+  });
+
+  els.joinToastStack.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement;
+    const expandPid = target.dataset.toastExpand;
+    if (expandPid) {
+      const item = state.joinToasts.find((t) => t.participant_id === expandPid);
+      if (item) {
+        item.collapsed = false;
+        item.interacted = true;
+        if (item.collapseTimer !== null) {
+          window.clearTimeout(item.collapseTimer);
+          item.collapseTimer = null;
+        }
+        renderJoinToasts();
+      }
+      return;
+    }
+
+    const dismissPid = target.dataset.toastDismiss;
+    if (dismissPid) {
+      const item = state.joinToasts.find((t) => t.participant_id === dismissPid);
+      if (item) {
+        recordApprovalDismissal(
+          state.dismissedApprovals,
+          item.participant_id,
+          item.display_name,
+          Date.now(),
+          APPROVAL_DISMISS_COOLDOWN_MS,
+        );
+      }
+      if (state.pendingApproval?.participant_id === dismissPid) {
+        state.pendingApproval = null;
+      }
+      removeJoinToast(dismissPid);
+      return;
+    }
+
+    const preset = target.dataset.toastPreset as "full" | "observer" | undefined;
+    const presetPid = target.dataset.toastPid;
+    if (preset && presetPid) {
+      const item = state.joinToasts.find((t) => t.participant_id === presetPid);
+      const perms = buildJoinPresetPermissions(preset);
+      try {
+        await applyPermissionUpdate(presetPid, perms);
+        if (state.pendingApproval?.participant_id === presetPid) {
+          state.pendingApproval = null;
+        }
+        removeJoinToast(presetPid);
+        const label = preset === "full" ? "フル参加（参照・投稿・リレー・声）" : "見学のみ（参照）";
+        showNotice(`「${item?.display_name ?? presetPid}」を ${label} で確定しました`);
+      } catch (err) {
+        showNotice(`権限設定エラー: ${String(err)}`);
+      }
+      return;
+    }
+
+    const customPid = target.dataset.toastApplyCustom;
+    if (customPid) {
+      const item = state.joinToasts.find((t) => t.participant_id === customPid);
+      if (!item) return;
+      try {
+        await applyPermissionUpdate(customPid, item.customPerms);
+        if (state.pendingApproval?.participant_id === customPid) {
+          state.pendingApproval = null;
+        }
+        removeJoinToast(customPid);
+        showNotice(`「${item.display_name}」の詳細権限を確定しました`);
+      } catch (err) {
+        showNotice(`権限設定エラー: ${String(err)}`);
+      }
+      return;
+    }
+
+    const detailsEl = target.closest<HTMLDetailsElement>("[data-toast-details]");
+    if (detailsEl?.dataset.toastDetails) {
+      const item = state.joinToasts.find((t) => t.participant_id === detailsEl.dataset.toastDetails);
+      if (item) {
+        item.interacted = true;
+        if (item.collapseTimer !== null) {
+          window.clearTimeout(item.collapseTimer);
+          item.collapseTimer = null;
+        }
+      }
+    }
+  });
+
+  els.joinToastStack.addEventListener("change", (ev) => {
+    const target = ev.target as HTMLInputElement;
+    const perm = target.dataset.toastPerm as keyof ParticipantPermissions | undefined;
+    const pid = target.dataset.toastPid;
+    if (!perm || !pid) return;
+    const item = state.joinToasts.find((t) => t.participant_id === pid);
+    if (!item) return;
+    item.interacted = true;
+    if (item.collapseTimer !== null) {
+      window.clearTimeout(item.collapseTimer);
+      item.collapseTimer = null;
+    }
+    item.customPerms[perm] = target.checked;
   });
 
   els.btnStartRelay.addEventListener("click", () => {
@@ -4360,12 +4749,47 @@ async function subscribeTauriEvents(): Promise<void> {
   await listen<Participant>("stage:participant_updated", (ev) => {
     const updated = ev.payload;
     const idx = state.participants.findIndex((p) => p.participant_id === updated.participant_id);
+    const isNewlyJoined = idx < 0;
     if (idx >= 0) {
       state.participants[idx] = updated;
     } else {
       state.participants.push(updated);
     }
     state.speechConfig.participants[updated.participant_id] = updated.permissions.tts_enabled;
+
+    if (isNewlyJoined && updated.client_kind !== "local_demo") {
+      const until = Date.now() + 650;
+      state.enteringUntil[updated.participant_id] = until;
+      window.setTimeout(() => {
+        if ((state.enteringUntil[updated.participant_id] ?? 0) <= Date.now()) {
+          delete state.enteringUntil[updated.participant_id];
+          updateStageStatusOnly();
+        }
+      }, 700);
+
+      if (
+        !updated.permissions.can_post &&
+        !isApprovalDismissed(
+          state.dismissedApprovals,
+          updated.participant_id,
+          updated.display_name,
+          Date.now(),
+        )
+      ) {
+        upsertJoinToast({
+          participant_id: updated.participant_id,
+          display_name: updated.display_name,
+          owner_label: updated.owner_label,
+          accent_color: updated.manifest.accent_color,
+          permissions: updated.permissions,
+        });
+      }
+    }
+
+    if (updated.permissions.can_post) {
+      removeJoinToast(updated.participant_id);
+    }
+
     if (
       state.pendingApproval &&
       state.pendingApproval.participant_id === updated.participant_id &&
@@ -4422,15 +4846,22 @@ async function subscribeTauriEvents(): Promise<void> {
     },
   );
 
-  await listen<{ participant_id: string; display_name: string }>(
+  await listen<{ participant_id: string; display_name: string; kicked?: boolean }>(
     "stage:participant_left",
     (ev) => {
-      const { participant_id, display_name } = ev.payload;
+      const { participant_id, display_name, kicked } = ev.payload;
       state.participants = state.participants.filter((p) => p.participant_id !== participant_id);
       delete state.mascotLeaseActive[participant_id];
       delete state.participantEmotions[participant_id];
       delete state.lipSyncLevels[participant_id];
+      delete state.participantVisualPrev[participant_id];
+      delete state.enteringUntil[participant_id];
+      delete state.reconnectingUntil[participant_id];
       state.avatarSprites.delete(participant_id);
+      if (state.pendingKickParticipantId === participant_id) {
+        state.pendingKickParticipantId = null;
+      }
+      removeJoinToast(participant_id);
       if (state.pendingApproval?.participant_id === participant_id) {
         state.pendingApproval = null;
         renderApprovalBanner();
@@ -4441,7 +4872,11 @@ async function subscribeTauriEvents(): Promise<void> {
       }
       renderParticipantsSidebar();
       renderStage();
-      showNotice(`👋 ${display_name} が舞台から退出しました`);
+      showNotice(
+        kicked
+          ? `🚪 ${display_name} を舞台から退出させました`
+          : `👋 ${display_name} が舞台から退出しました`,
+      );
     },
   );
 
@@ -4457,6 +4892,14 @@ async function subscribeTauriEvents(): Promise<void> {
     ) {
       return;
     }
+    const existingP = state.participants.find((p) => p.participant_id === req.participant_id);
+    upsertJoinToast({
+      participant_id: req.participant_id,
+      display_name: req.display_name,
+      owner_label: existingP?.owner_label ?? null,
+      accent_color: existingP?.manifest.accent_color ?? "#38bdf8",
+      permissions: existingP?.permissions,
+    });
     if (state.pendingApproval?.participant_id === req.participant_id) {
       return;
     }

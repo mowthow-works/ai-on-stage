@@ -1299,6 +1299,112 @@ async fn handle_ui_api(
                 }
             }
         }
+
+        if let Some(rest) = path.strip_prefix("/api/v1/participants/") {
+            if let Some(raw_pid) = rest.strip_suffix("/kick") {
+                if !raw_pid.is_empty() && !raw_pid.contains('/') {
+                    let participant_id = percent_decode_basic(raw_pid);
+                    let parsed: Value = if body.is_empty() {
+                        json!({})
+                    } else {
+                        match serde_json::from_slice(body) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                write_json_response_with_cors(
+                                    stream,
+                                    400,
+                                    "Bad Request",
+                                    &json!({ "error": format!("JSON 解析エラー: {}", e) }),
+                                    cors_origin.as_deref(),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    };
+                    let req_thread_id = parsed
+                        .get("thread_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+
+                    let kick_res: Result<stage_participants::Participant, (u16, &'static str, &'static str)> = {
+                        match ctx.registry.lock() {
+                            Err(_) => Err((500, "Internal Server Error", "registry poisoned")),
+                            Ok(mut reg) => match reg.get(&participant_id) {
+                                None => Err((404, "Not Found", "対象の参加者が見つかりません")),
+                                Some(p) if p.client_kind == stage_participants::ClientKind::LocalDemo => {
+                                    Err((403, "Forbidden", "FORBIDDEN: デモ参加者は強制退出できません"))
+                                }
+                                Some(_) => reg
+                                    .remove_participant(&participant_id)
+                                    .ok_or((404, "Not Found", "対象の参加者が見つかりません")),
+                            },
+                        }
+                    };
+                    let departed = match kick_res {
+                        Ok(p) => p,
+                        Err((code, status_txt, msg)) => {
+                            write_json_response_with_cors(
+                                stream,
+                                code,
+                                status_txt,
+                                &json!({ "error": msg }),
+                                cors_origin.as_deref(),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+
+                    ctx.turn_hub.cancel_participant(
+                        &departed.participant_id,
+                        "participant_kicked",
+                        "管理者により舞台から退出されました",
+                    );
+                    if let Ok(mut adp) = ctx.adapters.lock() {
+                        adp.remove(&departed.participant_id);
+                    }
+
+                    let target_thread_id = req_thread_id.or_else(|| {
+                        ctx.store
+                            .list_threads(None)
+                            .first()
+                            .map(|t| t.thread_id.clone())
+                    });
+                    if let Some(tid) = target_thread_id.as_deref() {
+                        let _ = ctx.store.append_presence(
+                            tid,
+                            &departed.participant_id,
+                            &departed.display_name,
+                            "left",
+                            "offline",
+                        );
+                    }
+
+                    (ctx.sink)(McpServerEvent::ParticipantLeft {
+                        participant_id: departed.participant_id.clone(),
+                        display_name: departed.display_name.clone(),
+                    });
+
+                    write_json_response_with_cors(
+                        stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "participant_id": departed.participant_id,
+                            "display_name": departed.display_name,
+                            "kicked": true,
+                            "thread_id": target_thread_id,
+                        }),
+                        cors_origin.as_deref(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
     }
 
     write_json_response_with_cors(
@@ -1665,10 +1771,19 @@ async fn dispatch_tool_call(
                     retry_after_secs: Some(2),
                 })?;
 
-            // 待機終了時にも生存時刻を更新して TTL 切れを防ぐ
-            if let Ok(mut reg) = ctx.registry.lock() {
-                let _ = reg.touch_session(&req.session_id);
-            }
+            // 待機終了時にも生存時刻を更新して TTL 切れを防ぎ、待機中の権限変更を最新状態で取得する
+            let latest_participant = if let Ok(mut reg) = ctx.registry.lock() {
+                reg.touch_session(&req.session_id)
+                    .unwrap_or_else(|| participant.clone())
+            } else {
+                participant.clone()
+            };
+            let current_role = if latest_participant.permissions.can_post {
+                "participant"
+            } else {
+                "observer"
+            };
+            let awaiting_approval = !latest_participant.permissions.can_post;
 
             match outcome {
                 WaitTurnOutcome::Turn(prompt) => Ok(json!({
@@ -1683,6 +1798,8 @@ async fn dispatch_tool_call(
                     "prompt": prompt.prompt,
                     "available_targets": prompt.available_targets,
                     "recent_posts": prompt.recent_posts,
+                    "permissions": latest_participant.permissions,
+                    "role": current_role,
                     "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
                 })),
                 WaitTurnOutcome::Idle => Ok(json!({
@@ -1690,6 +1807,9 @@ async fn dispatch_tool_call(
                     "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
                     "status": "idle",
                     "has_pending_turn": ctx.turn_hub.has_pending_turn(&participant.participant_id),
+                    "permissions": latest_participant.permissions,
+                    "role": current_role,
+                    "awaiting_approval": awaiting_approval,
                     "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
                 })),
                 WaitTurnOutcome::Stopped { reason, detail } => Ok(json!({
@@ -1698,6 +1818,8 @@ async fn dispatch_tool_call(
                     "status": "stopped",
                     "reason": reason,
                     "detail": detail,
+                    "permissions": latest_participant.permissions,
+                    "role": current_role,
                     "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
                 })),
                 WaitTurnOutcome::Superseded => Ok(json!({
@@ -1705,6 +1827,8 @@ async fn dispatch_tool_call(
                     "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
                     "status": "superseded",
                     "detail": "同一参加者からの新しい board_wait_for_turn 待機により置き換えられました",
+                    "permissions": latest_participant.permissions,
+                    "role": current_role,
                     "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
                 })),
             }
@@ -4093,6 +4217,280 @@ mod tests {
         )
         .await;
         assert_eq!(rejoin["result"]["structuredContent"]["permissions"]["can_post"], false);
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ui_api_kick_participant_evicts_external_cancels_waiter_and_blocks_demo() {
+        let dir = std::env::temp_dir().join(format!("stage_mcp_kick_{}", Uuid::new_v4()));
+        let store = ConversationStore::new(dir.join("threads"));
+        let meta = store
+            .create_thread(
+                "強制退出テスト",
+                "stage_relay",
+                vec![],
+                std::collections::HashMap::new(),
+                stage_core::DEFAULT_MAX_ROUNDS,
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(stage_core::DEFAULT_MAX_ROUNDS, 20);
+        assert_eq!(stage_core::MAX_MAX_ROUNDS, 50);
+
+        let registry = Arc::new(Mutex::new(ParticipantRegistry::with_m1_default_duo()));
+        let adapters = Arc::new(Mutex::new(AdapterStore::new()));
+        let turn_hub = PullTurnHub::new();
+        let events: Arc<Mutex<Vec<McpServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_c = Arc::clone(&events);
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&registry),
+            McpServerConfig {
+                preferred_port: 0,
+                info_file_path: None,
+                background_cache_dir: None,
+                avatar_cache_dir: None,
+                scene_layouts_path: None,
+                adapters: Some(Arc::clone(&adapters)),
+                turn_hub: Some(turn_hub.clone()),
+                presence_ttl_secs: 30,
+                pacer_config: RatePacerConfig::disabled_for_test(),
+                demo_mode: true,
+            },
+            Arc::new(move |ev| {
+                events_c.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let host = format!("127.0.0.1:{}", port);
+        let tok = handle.auth_token().to_string();
+        let ui_tok = handle.ui_auth_token().to_string();
+
+        // 1. Codex 相当の外部参加者が board_join
+        let (_, join_res) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "Codex",
+                        "client_kind": "agent"
+                    }
+                }
+            })),
+        )
+        .await;
+        let codex_pid = join_res["result"]["structuredContent"]["participant_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let codex_sid = join_res["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1b. 承認前（observer）の board_wait_for_turn idle 応答に現在権限と awaiting_approval=true が含まれること
+        let (_, idle_before) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_wait_for_turn",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": codex_sid,
+                        "wait_seconds": 1
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(idle_before["result"]["structuredContent"]["status"], "idle");
+        assert_eq!(idle_before["result"]["structuredContent"]["role"], "observer");
+        assert_eq!(idle_before["result"]["structuredContent"]["awaiting_approval"], true);
+        assert_eq!(idle_before["result"]["structuredContent"]["permissions"]["can_post"], false);
+        assert_eq!(idle_before["result"]["structuredContent"]["permissions"]["can_relay"], false);
+
+        // 承認後（full participant）の idle 応答では最新権限と awaiting_approval=false が返ること
+        {
+            let mut reg = registry.lock().unwrap();
+            let _ = reg.update_permissions(
+                &codex_pid,
+                stage_participants::ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: true,
+                    tts_enabled: true,
+                },
+            );
+        }
+        let (_, idle_after) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_wait_for_turn",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": codex_sid,
+                        "wait_seconds": 1
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(idle_after["result"]["structuredContent"]["status"], "idle");
+        assert_eq!(idle_after["result"]["structuredContent"]["role"], "participant");
+        assert_eq!(idle_after["result"]["structuredContent"]["awaiting_approval"], false);
+        assert_eq!(idle_after["result"]["structuredContent"]["permissions"]["can_post"], true);
+        assert_eq!(idle_after["result"]["structuredContent"]["permissions"]["can_relay"], true);
+
+        // 2. 参加者トークンで /api/v1/participants/{id}/kick を叩くと必ず 401 拒否
+        let kick_path = format!("/api/v1/participants/{}/kick", codex_pid);
+        let (st_unauth, _) = raw_http_call(
+            port,
+            "POST",
+            &kick_path,
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({ "thread_id": meta.thread_id })),
+        )
+        .await;
+        assert_eq!(st_unauth, 401);
+
+        // 3. UI トークンでも local_demo (p_mio) は 403 FORBIDDEN で保護
+        let (st_demo, _) = raw_http_call(
+            port,
+            "POST",
+            "/api/v1/participants/p_mio/kick",
+            &host,
+            None,
+            Some(&ui_tok),
+            Some(&json!({ "thread_id": meta.thread_id })),
+        )
+        .await;
+        assert_eq!(st_demo, 403);
+
+        // 4. Codex が board_wait_for_turn で待機中に、UI トークンで強制退出を実行
+        let host_c = host.clone();
+        let tok_c = tok.clone();
+        let sid_c = codex_sid.clone();
+        let wait_task = tokio::spawn(async move {
+            raw_http_call(
+                port,
+                "POST",
+                "/mcp",
+                &host_c,
+                None,
+                Some(&tok_c),
+                Some(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "board_wait_for_turn",
+                        "arguments": {
+                            "stage_protocol_version": "0.2",
+                            "session_id": sid_c,
+                            "timeout_secs": 20
+                        }
+                    }
+                })),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let (st_kick, kick_json) = raw_http_call(
+            port,
+            "POST",
+            &kick_path,
+            &host,
+            None,
+            Some(&ui_tok),
+            Some(&json!({ "thread_id": meta.thread_id })),
+        )
+        .await;
+        assert_eq!(st_kick, 200);
+        assert_eq!(kick_json["kicked"], true);
+        assert_eq!(kick_json["participant_id"], codex_pid);
+
+        // 待機中 board_wait_for_turn が即座に stopped で抜けること
+        let (_, wait_res) = tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("wait_for_turn must unblock immediately on kick")
+            .unwrap();
+        assert_eq!(wait_res["result"]["structuredContent"]["status"], "stopped");
+
+        // 旧 session_id 再利用は ERR_SESSION_NOT_FOUND
+        let (_, hb_err) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_heartbeat",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": codex_sid
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(hb_err["result"]["isError"], true);
+        assert_eq!(
+            hb_err["result"]["structuredContent"]["code"],
+            ERR_SESSION_NOT_FOUND
+        );
+
+        // JSONL に left/offline が res_no 非消費で記録され、ParticipantLeft イベントが発火すること
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(detail.posts.len(), 0);
+        assert!(detail.presence_events.iter().any(|p| {
+            p.participant_id == codex_pid && p.event_kind == "left" && p.state == "offline"
+        }));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            McpServerEvent::ParticipantLeft { participant_id, display_name }
+                if participant_id == &codex_pid && display_name == "Codex"
+        )));
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);
