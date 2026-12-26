@@ -25,13 +25,13 @@ use stage_mcp::server::{
 use stage_mcp::DEFAULT_MCP_PORT;
 use stage_participants::adapter::{
     AdapterStore, MascotAdapterPublicInfo, MascotMcpAdapter, MascotMcpAdapterConfig,
-    ParticipantAdapter, RenderedMascotSpeech, DEFAULT_STAGE_LEASE_TTL_SECS,
+    ParticipantAdapter, PullTurnAdapter, RenderedMascotSpeech, DEFAULT_STAGE_LEASE_TTL_SECS,
     MAX_RENDER_DURATION_SECS, STAGE_LEASE_RENEW_INTERVAL_SECS,
 };
 use stage_participants::avatar_cache::{AvatarCacheStore, AvatarSpriteDataUrl};
 use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedStageManifest};
 use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
-use stage_participants::turn_hub::PullTurnHub;
+use stage_participants::turn_hub::{PullTurnHub, TurnRoutingDirective};
 use stage_participants::{
     ClientKind, Participant, ParticipantManifest, ParticipantPermissions, ParticipantRegistry,
     PresenceState,
@@ -1601,6 +1601,126 @@ pub struct InitialScenePayload {
     pub log_layout: LogPanelLayout,
 }
 
+#[derive(Deserialize)]
+pub struct HumanTurnReplyPayload {
+    pub turn_id: String,
+    pub body: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub next_speaker: Option<String>,
+}
+
+/// UI 自体をクライアントとして人間（`p_human`：あなた）が舞台へ対等参加／離席する。
+#[tauri::command]
+fn set_human_participation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    joined: bool,
+    display_name: Option<String>,
+) -> Result<Vec<Participant>, String> {
+    let name = display_name
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(HUMAN_HOST_DISPLAY_NAME);
+
+    if joined {
+        let p = {
+            let mut reg = state
+                .registry
+                .lock()
+                .map_err(|_| "registry lock poisoned".to_string())?;
+            reg.register_human_participant(HUMAN_HOST_PARTICIPANT_ID, name)
+        };
+        if let Ok(mut adp) = state.adapters.lock() {
+            adp.insert(
+                p.participant_id.clone(),
+                ParticipantAdapter::PullTurn(PullTurnAdapter {
+                    participant_id: p.participant_id.clone(),
+                    display_name: p.display_name.clone(),
+                    mascot_enhancement: None,
+                }),
+            );
+        }
+        let _ = app.emit("stage:participant_updated", &p);
+    } else {
+        state.turn_hub.cancel_participant(
+            HUMAN_HOST_PARTICIPANT_ID,
+            "human_left_stage",
+            "あなたが舞台から離席しました",
+        );
+        let removed = state
+            .registry
+            .lock()
+            .ok()
+            .and_then(|mut r| r.remove_participant(HUMAN_HOST_PARTICIPANT_ID));
+        if let Ok(mut adp) = state.adapters.lock() {
+            adp.remove(HUMAN_HOST_PARTICIPANT_ID);
+        }
+        if let Some(p) = removed {
+            let _ = app.emit(
+                "stage:participant_left",
+                json!({
+                    "participant_id": p.participant_id,
+                    "display_name": p.display_name,
+                }),
+            );
+        }
+    }
+
+    let participants = state
+        .registry
+        .lock()
+        .map(|r| r.list())
+        .unwrap_or_default();
+    let _ = app.emit("stage:participants_replaced", &participants);
+    Ok(participants)
+}
+
+/// 人間のターン返答・パス・司会閉会を UI 専用経路から `PullTurnHub` へ引き渡す（外部 MCP からは不可）。
+#[tauri::command]
+async fn submit_human_turn_reply(
+    state: State<'_, AppState>,
+    payload: HumanTurnReplyPayload,
+) -> Result<(), String> {
+    let norm_action = payload
+        .action
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let norm_next = payload
+        .next_speaker
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let rx = state
+        .turn_hub
+        .submit_turn_reply_with_routing(
+            HUMAN_HOST_PARTICIPANT_ID,
+            &payload.turn_id,
+            payload.body,
+            TurnRoutingDirective {
+                action: norm_action.clone(),
+                next_speaker: norm_next,
+            },
+        )
+        .map_err(|e| e.message().to_string())?;
+
+    if norm_action.as_deref() == Some("pass") {
+        // パス時は空投稿を作らないため、チャネル応答で PASSED 通知が返るのを軽く待って完了扱いとする
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+        return Ok(());
+    }
+
+    let res = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .map_err(|_| "人間ターン投稿の保存確認がタイムアウトしました".to_string())?
+        .map_err(|_| "リレー調停側が終了しました".to_string())?;
+    res.map(|_| ())
+}
+
 #[tauri::command]
 fn create_thread(
     app: AppHandle,
@@ -1609,6 +1729,7 @@ fn create_thread(
     mode: Option<String>,
     max_rounds: Option<u32>,
     initial_scene: Option<InitialScenePayload>,
+    initial_post_body: Option<String>,
 ) -> Result<ThreadDetail, String> {
     let participants = state
         .registry
@@ -1693,6 +1814,32 @@ fn create_thread(
         log_layout: init_log_layout,
         actor: "system".to_string(),
     });
+
+    // Antigravity 設計相談フロー向け：任意の前提メモをスレッド作成時の 1 レス目として自動投入
+    if let Some(premise) = initial_post_body
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let _ = state.store.append_post(NewPostInput {
+            thread_id: meta.thread_id.clone(),
+            speaker: HUMAN_HOST_PARTICIPANT_ID.to_string(),
+            speaker_name: HUMAN_HOST_DISPLAY_NAME.to_string(),
+            target: None,
+            reply_to_post_id: None,
+            mentions: vec![],
+            body: premise.to_string(),
+            raw_text: premise.to_string(),
+            voice_snapshot: json!({ "engine": "none", "voice_id": "" }),
+            speech_enabled: false,
+            prefix_decision: "premise_note".to_string(),
+            detected_first_line: String::new(),
+            round: 0,
+            idempotency_key: None,
+            is_demo: false,
+            source_kind: "direct".to_string(),
+        });
+    }
 
     let detail = state.store.load_thread(&meta.thread_id)?;
     let _ = app.emit("stage:thread_created", &detail.meta);
@@ -2308,6 +2455,8 @@ pub fn run() {
             get_participant_avatars,
             render_mascot_speech,
             start_relay_conversation,
+            set_human_participation,
+            submit_human_turn_reply,
             list_threads,
             load_thread,
             get_replay_timeline,

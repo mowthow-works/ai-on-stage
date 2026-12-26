@@ -822,7 +822,7 @@ button:disabled {
 /* 没入ステージモード（会話中に Topbar・Left Sidebar・下部入力欄を自動収納） */
 body.immersive-mode .sidebar,
 body.immersive-mode .topbar,
-body.immersive-mode .composer {
+body.immersive-mode .composer:not(.human-turn-active) {
   display: none !important;
 }
 
@@ -2813,6 +2813,163 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 .stop-banner.moderator-closed .stop-code {
   background: #d1fae5;
   color: #047857;
+}
+
+/* Issue #18 人間の対等参加・人間ターンUI・複数行入力・前提メモ */
+.participant-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-human-join.active {
+  background: #dbeafe;
+  border-color: #60a5fa;
+  color: #1d4ed8;
+  font-weight: 700;
+}
+
+.topic-premise-details {
+  margin: 4px 0 6px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 4px 8px;
+  background: rgba(248, 250, 252, 0.72);
+}
+
+.topic-premise-details summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.topic-premise-details textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 52px;
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text);
+}
+
+.composer.human-turn-active {
+  border-top: 2px solid #10b981;
+  background: #ecfdf5;
+  box-shadow: 0 -6px 20px rgba(16, 185, 129, 0.16);
+}
+
+.human-turn-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed rgba(16, 185, 129, 0.45);
+}
+
+.human-turn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.human-turn-badge {
+  font-size: 12px;
+  font-weight: 800;
+  color: #065f46;
+  background: #d1fae5;
+  border: 1px solid #6ee7b7;
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.human-turn-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-human-pass {
+  border-color: #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 700;
+}
+
+.btn-human-close {
+  border-color: #34d399;
+  background: #059669;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.btn-human-close:hover {
+  background: #047857;
+}
+
+.human-target-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.human-target-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: #047857;
+}
+
+.human-target-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.target-chip {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.target-chip.active {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+textarea.post-input {
+  min-height: 44px;
+  max-height: 168px;
+  resize: vertical;
+  line-height: 1.45;
+  font-family: inherit;
+  padding: 8px 10px;
+  align-self: stretch;
+}
+
+.composer-row {
+  align-items: flex-end;
+}
+
+.composer-hint {
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: right;
+  margin-top: -2px;
 }
 
 /* 狭幅レスポンシブ：左ペイン畳み込み＆キャラサイズ最適化 */

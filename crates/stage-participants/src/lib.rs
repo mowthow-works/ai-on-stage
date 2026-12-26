@@ -332,6 +332,48 @@ impl ParticipantRegistry {
         p
     }
 
+    /// UI 自体をクライアントとして舞台へ対等参加する人間参加者（`p_human`）を登録する。
+    /// `session_id` は常に `None` であり、外部 MCP（`/mcp`）からは絶対に操作・なりすましできない。
+    pub fn register_human_participant(
+        &mut self,
+        participant_id: &str,
+        raw_display_name: &str,
+    ) -> Participant {
+        let now = Local::now();
+        let resolved_name = sanitize_display_name(raw_display_name);
+        let p = Participant {
+            participant_id: participant_id.to_string(),
+            session_id: None,
+            display_name: resolved_name,
+            owner_label: None,
+            identity_key: None,
+            client_kind: ClientKind::Human,
+            permissions: ParticipantPermissions {
+                can_read: true,
+                can_post: true,
+                can_relay: true,
+                tts_enabled: false,
+            },
+            presence: PresenceState::Online,
+            manifest: ParticipantManifest {
+                avatar_label: "あなた".to_string(),
+                accent_color: "#2563eb".to_string(),
+                voice_id: "yamato".to_string(),
+                voice_engine: "chibi-tts".to_string(),
+                role_tagline: "人間参加者".to_string(),
+                ..ParticipantManifest::default()
+            },
+            declared_capabilities: None,
+            last_seen_at: now.to_rfc3339(),
+        };
+        if !self.participants.contains_key(participant_id) {
+            self.order.insert(0, participant_id.to_string());
+        }
+        self.participants.insert(participant_id.to_string(), p.clone());
+        self.last_seen_times.insert(participant_id.to_string(), now);
+        p
+    }
+
     pub fn register_mascot_participant(
         &mut self,
         participant_id: Option<&str>,

@@ -240,13 +240,14 @@ impl PullTurnHub {
         }
     }
 
-    /// `RelayCoordinator` が `PullTurn` 参加者へターンを配布し、`board_post(turn_id)` の返答を待つ。
-    pub async fn dispatch_and_await_reply(
+    /// `RelayCoordinator` が `PullTurn` / 人間 UI 参加者へターンを配布し、返答を待つ。
+    /// `total_timeout = None` の場合は無期限待機（人間ターン用：`■ 停止` または `⏭ 今回はパス` で即時解除）。
+    pub async fn dispatch_and_await_reply_opt_timeout(
         &self,
         participant_id: &str,
         display_name: &str,
         prompt: PullTurnPrompt,
-        total_timeout: Duration,
+        total_timeout: Option<Duration>,
         mut stop_rx: watch::Receiver<bool>,
     ) -> Result<
         (
@@ -309,7 +310,12 @@ impl PullTurnHub {
                     Err(AdapterSendFailure::UserStopped)
                 }
             }
-            res = tokio::time::timeout(total_timeout, reply_rx) => {
+            res = async {
+                match total_timeout {
+                    Some(dur) => tokio::time::timeout(dur, reply_rx).await.map_err(|_| dur),
+                    None => Ok(reply_rx.await),
+                }
+            } => {
                 match res {
                     Ok(Ok(submission)) => {
                         if let Ok(mut g) = self.inner.lock() {
@@ -338,7 +344,7 @@ impl PullTurnHub {
                             detail: format!("{} からのターン応答待機が中断されました", display_name),
                         })
                     }
-                    Err(_) => {
+                    Err(dur) => {
                         let was_dispatched = self.cleanup_turn_and_notify_stopped(
                             participant_id,
                             &turn_id,
@@ -352,7 +358,7 @@ impl PullTurnHub {
                             detail: format!(
                                 "{} からのターン返答待ちが上限（{}秒）を超過しました{}",
                                 display_name,
-                                total_timeout.as_secs(),
+                                dur.as_secs(),
                                 if was_dispatched { "（自動再送しません）" } else { "" }
                             ),
                         })
@@ -360,6 +366,32 @@ impl PullTurnHub {
                 }
             }
         }
+    }
+
+    /// 既存呼び出し向け（タイムアウト付き）。
+    pub async fn dispatch_and_await_reply(
+        &self,
+        participant_id: &str,
+        display_name: &str,
+        prompt: PullTurnPrompt,
+        total_timeout: Duration,
+        stop_rx: watch::Receiver<bool>,
+    ) -> Result<
+        (
+            String,
+            TurnRoutingDirective,
+            oneshot::Sender<Result<PostRecord, String>>,
+        ),
+        AdapterSendFailure,
+    > {
+        self.dispatch_and_await_reply_opt_timeout(
+            participant_id,
+            display_name,
+            prompt,
+            Some(total_timeout),
+            stop_rx,
+        )
+        .await
     }
 
     /// `board_post` 受付前にアクティブなターンの司会権限・スレッド・有効候補を検査する（消費しない）。

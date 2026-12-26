@@ -414,6 +414,12 @@ export interface CapabilityApprovalRequestEvent {
   declared_at: string;
 }
 
+export interface RelayTurnTarget {
+  participant_id: string;
+  display_name: string;
+  reply_prefix: string;
+}
+
 export interface RelayRuntimeStatus {
   running: boolean;
   thread_id?: string | null;
@@ -427,6 +433,10 @@ export interface RelayRuntimeStatus {
   cooldown_remaining_secs?: number | null;
   waiting_elapsed_secs?: number | null;
   last_stop_reason?: string | null;
+  human_turn_active?: boolean;
+  human_turn_id?: string | null;
+  human_turn_is_moderator?: boolean;
+  human_turn_targets?: RelayTurnTarget[];
 }
 
 export interface MascotAdapterPublicInfo {

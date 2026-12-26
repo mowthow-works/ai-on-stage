@@ -197,6 +197,7 @@ interface UiState {
     collapseTimer: number | null;
   }>;
   pendingKickParticipantId: string | null;
+  humanSelectedTargetId: string | null;
   participantVisualPrev: Record<string, AvatarVisualState>;
   enteringUntil: Record<string, number>;
   reconnectingUntil: Record<string, number>;
@@ -306,6 +307,7 @@ const state: UiState = {
   dismissedApprovals: new Map(),
   joinToasts: [],
   pendingKickParticipantId: null,
+  humanSelectedTargetId: null,
   participantVisualPrev: {},
   enteringUntil: {},
   reconnectingUntil: {},
@@ -387,6 +389,7 @@ const els = {
   demoModeBadge: document.getElementById("demo-mode-badge") as HTMLElement,
   btnToggleSidebar: document.getElementById("btn-toggle-sidebar") as HTMLButtonElement,
   speechGlobalToggle: document.getElementById("speech-global-toggle") as HTMLInputElement,
+  btnToggleHumanJoin: document.getElementById("btn-toggle-human-join") as HTMLButtonElement,
   participantList: document.getElementById("participant-list") as HTMLElement,
   mcpStatusTag: document.getElementById("mcp-status-tag") as HTMLElement,
   inviteTabGroup: document.getElementById("invite-tab-group") as HTMLElement,
@@ -421,6 +424,8 @@ const els = {
   mascotAdapterList: document.getElementById("mascot-adapter-list") as HTMLElement,
   createThreadForm: document.getElementById("create-thread-form") as HTMLFormElement,
   topicInput: document.getElementById("topic-input") as HTMLTextAreaElement,
+  topicPremiseDetails: document.getElementById("topic-premise-details") as HTMLDetailsElement,
+  topicPremiseInput: document.getElementById("topic-premise-input") as HTMLTextAreaElement,
   relayFirstSelect: document.getElementById("relay-first-select") as HTMLSelectElement,
   relayAdvancedDetails: document.getElementById("relay-advanced-details") as HTMLDetailsElement,
   relayAdvancedSummary: document.getElementById("relay-advanced-summary") as HTMLElement,
@@ -525,10 +530,15 @@ const els = {
   stageSubtitleTag: document.getElementById("stage-subtitle-tag") as HTMLElement,
   stageSubtitleText: document.getElementById("stage-subtitle-text") as HTMLElement,
   postForm: document.getElementById("post-form") as HTMLFormElement,
+  humanTurnBar: document.getElementById("human-turn-bar") as HTMLElement,
+  humanTurnBadge: document.getElementById("human-turn-badge") as HTMLElement,
+  btnHumanPass: document.getElementById("btn-human-pass") as HTMLButtonElement,
+  btnHumanClose: document.getElementById("btn-human-close") as HTMLButtonElement,
+  humanTargetChips: document.getElementById("human-target-chips") as HTMLElement,
   humanSpeakerBadge: document.getElementById("human-speaker-badge") as HTMLElement,
   speakerSelectWrap: document.getElementById("speaker-select-wrap") as HTMLElement,
   speakerSelect: document.getElementById("speaker-select") as HTMLSelectElement,
-  postBodyInput: document.getElementById("post-body-input") as HTMLInputElement,
+  postBodyInput: document.getElementById("post-body-input") as HTMLTextAreaElement,
   btnSubmitPost: document.getElementById("btn-submit-post") as HTMLButtonElement,
   composerSub: document.getElementById("composer-sub") as HTMLElement,
   simulateTtsFail: document.getElementById("simulate-tts-fail") as HTMLInputElement,
@@ -1828,6 +1838,12 @@ function applyDemoModeUi(): void {
 
 function renderParticipantsSidebar(): void {
   els.speechGlobalToggle.checked = state.speechConfig.enabled;
+  const humanJoined = state.participants.some((p) => p.participant_id === HUMAN_HOST_PARTICIPANT_ID);
+  if (els.btnToggleHumanJoin) {
+    els.btnToggleHumanJoin.textContent = humanJoined ? "✓ 参加中（離席）" : "🙋 自分も参加";
+    els.btnToggleHumanJoin.classList.toggle("active", humanJoined);
+    els.btnToggleHumanJoin.setAttribute("aria-pressed", humanJoined ? "true" : "false");
+  }
   els.participantList.innerHTML = "";
 
   if (state.participants.length === 0) {
@@ -2527,6 +2543,69 @@ function renderThreadDetail(): void {
   }
 }
 
+function autoResizePostInput(): void {
+  els.postBodyInput.style.height = "auto";
+  const next = Math.min(168, Math.max(44, els.postBodyInput.scrollHeight));
+  els.postBodyInput.style.height = `${next}px`;
+}
+
+function renderHumanTurnBar(): void {
+  const rs = state.relayStatus;
+  const active = Boolean(rs.running && rs.human_turn_active && rs.human_turn_id);
+  els.postForm.classList.toggle("human-turn-active", active);
+  els.humanTurnBar.classList.toggle("hidden", !active);
+
+  if (!active) {
+    state.humanSelectedTargetId = null;
+    const cfg = resolveComposerUiConfig(state.demoMode);
+    els.postBodyInput.placeholder = cfg.placeholder;
+    els.btnSubmitPost.textContent = cfg.submitLabel;
+    return;
+  }
+
+  const isMod = Boolean(rs.human_turn_is_moderator);
+  const elapsed = rs.waiting_elapsed_secs ?? 0;
+  els.humanTurnBadge.textContent = isMod
+    ? `🟢 あなたの番です・司会（経過 ${elapsed}s）`
+    : `🟢 あなたの番です（経過 ${elapsed}s）`;
+  els.btnHumanClose.classList.toggle("hidden", !isMod);
+  els.postBodyInput.disabled = false;
+  els.btnSubmitPost.disabled = false;
+  els.postBodyInput.placeholder = isMod
+    ? "司会として発言を入力（Enterで改行 / Ctrl+Enterで送信）…"
+    : "あなたの発言を入力（Enterで改行 / Ctrl+Enterで送信）…";
+  els.btnSubmitPost.textContent = "発言を送信";
+
+  const targets = rs.human_turn_targets ?? [];
+  if (
+    state.humanSelectedTargetId &&
+    !targets.some((t) => t.participant_id === state.humanSelectedTargetId)
+  ) {
+    state.humanSelectedTargetId = null;
+  }
+  if (isMod && !state.humanSelectedTargetId && targets.length > 0) {
+    state.humanSelectedTargetId = targets[0].participant_id;
+  }
+
+  els.humanTargetChips.innerHTML = "";
+  if (!isMod) {
+    const autoModChip = document.createElement("button");
+    autoModChip.type = "button";
+    autoModChip.className = `target-chip${state.humanSelectedTargetId === null ? " active" : ""}`;
+    autoModChip.dataset.humanTarget = "";
+    autoModChip.textContent = `司会へ（${rs.moderator_name || "自動"}）`;
+    els.humanTargetChips.appendChild(autoModChip);
+  }
+  for (const t of targets) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `target-chip${state.humanSelectedTargetId === t.participant_id ? " active" : ""}`;
+    chip.dataset.humanTarget = t.participant_id;
+    chip.textContent = t.display_name;
+    els.humanTargetChips.appendChild(chip);
+  }
+}
+
 function renderTopbarStatus(): void {
   const isSpeaking = Boolean(state.speechStatus.speaking_speech_id);
   const hasQueued = state.speechStatus.queue_len > 0;
@@ -2561,6 +2640,7 @@ function renderTopbarStatus(): void {
   }
 
   syncAutoImmersiveState();
+  renderHumanTurnBar();
 
   if (replayRunning) {
     els.stageStatePill.textContent = state.replay.playing
@@ -2572,6 +2652,9 @@ function renderTopbarStatus(): void {
     if (state.relayStatus.phase === "cooldown") {
       els.stageStatePill.textContent = `⏱ クールダウン (${who}・残り ${state.relayStatus.cooldown_remaining_secs ?? 0}s)`;
       els.stageStatePill.className = "pill tts-loading";
+    } else if (state.relayStatus.phase === "waiting_human") {
+      els.stageStatePill.textContent = `🟢 あなたの番です (${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
+      els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "waiting_reply") {
       els.stageStatePill.textContent = `⏳ 返信待ち中 (${who}・${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
       els.stageStatePill.className = "pill running";
@@ -3316,6 +3399,7 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
     return;
   }
   const maxRounds = clampRelayMaxRounds(els.relayMaxRounds.value);
+  const initialPostBody = els.topicPremiseInput.value.trim();
   try {
     const detail = await invoke<ThreadDetail>("create_thread", {
       topic,
@@ -3331,8 +3415,11 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
         cast_placements: state.liveScene.cast_placements,
         log_layout: state.liveScene.log_layout,
       },
+      initialPostBody: initialPostBody || null,
     });
     els.topicInput.value = "";
+    els.topicPremiseInput.value = "";
+    els.topicPremiseDetails.open = false;
     state.currentThread = detail;
     state.logDrawer.autoFollow = true;
     els.btnJumpLatest.classList.add("hidden");
@@ -3921,6 +4008,87 @@ function bindEvents(): void {
     void invoke("update_speech_config", { config: state.speechConfig });
   });
 
+  els.btnToggleHumanJoin.addEventListener("click", async () => {
+    const currentlyJoined = state.participants.some(
+      (p) => p.participant_id === HUMAN_HOST_PARTICIPANT_ID,
+    );
+    try {
+      await invoke("set_human_participation", {
+        joined: !currentlyJoined,
+        displayName: HUMAN_HOST_DISPLAY_NAME,
+      });
+      showNotice(
+        !currentlyJoined
+          ? "🙋 あなた（司会・参加者）が舞台に参加しました"
+          : "👋 あなたは舞台から離席しました",
+      );
+    } catch (err) {
+      showNotice(`参加切替エラー: ${String(err)}`);
+    }
+  });
+
+  els.humanTargetChips.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-human-target]");
+    if (!btn) return;
+    const raw = btn.dataset.humanTarget ?? "";
+    state.humanSelectedTargetId = raw || null;
+    renderHumanTurnBar();
+  });
+
+  els.btnHumanPass.addEventListener("click", async () => {
+    const turnId = state.relayStatus.human_turn_id;
+    if (!turnId || !state.relayStatus.human_turn_active) return;
+    try {
+      // 下書き（els.postBodyInput.value）をそのまま残して順番だけ返す（Codex 助言反映）
+      await invoke("submit_human_turn_reply", {
+        payload: {
+          turn_id: turnId,
+          body: "",
+          action: "pass",
+          next_speaker: state.humanSelectedTargetId,
+        },
+      });
+      showNotice("⏭ 今回のターンをパスしました（下書きは保持されています）");
+    } catch (err) {
+      showNotice(`パス送信エラー: ${String(err)}`);
+    }
+  });
+
+  els.btnHumanClose.addEventListener("click", async () => {
+    const turnId = state.relayStatus.human_turn_id;
+    if (!turnId || !state.relayStatus.human_turn_active || !state.relayStatus.human_turn_is_moderator) {
+      return;
+    }
+    const body =
+      els.postBodyInput.value.trim() || "議論が出揃ったので、このあたりで閉会します。";
+    els.postBodyInput.value = "";
+    autoResizePostInput();
+    try {
+      await invoke("submit_human_turn_reply", {
+        payload: {
+          turn_id: turnId,
+          body,
+          action: "close",
+          next_speaker: null,
+        },
+      });
+    } catch (err) {
+      showNotice(`閉会エラー: ${String(err)}`);
+    }
+  });
+
+  els.postBodyInput.addEventListener("input", () => {
+    autoResizePostInput();
+  });
+
+  els.postBodyInput.addEventListener("keydown", (ev) => {
+    // 通常の Enter は改行、Ctrl+Enter / Cmd+Enter で送信
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      els.postForm.requestSubmit();
+    }
+  });
+
   els.participantList.addEventListener("change", (ev) => {
     const target = ev.target as HTMLInputElement;
     const pid = target.dataset.participantId;
@@ -3943,11 +4111,37 @@ function bindEvents(): void {
     if (!state.currentThread) return;
     const body = els.postBodyInput.value.trim();
     if (!body) return;
+
+    // 人間のリレーターン待機中は PullTurnHub へ構造化返答（next_speaker チップ指定付き）として送信
+    if (state.relayStatus.running && state.relayStatus.human_turn_active && state.relayStatus.human_turn_id) {
+      const turnId = state.relayStatus.human_turn_id;
+      const isMod = Boolean(state.relayStatus.human_turn_is_moderator);
+      const nextSpeaker = state.humanSelectedTargetId;
+      els.postBodyInput.value = "";
+      autoResizePostInput();
+      try {
+        await invoke("submit_human_turn_reply", {
+          payload: {
+            turn_id: turnId,
+            body,
+            action: isMod || nextSpeaker ? "continue" : null,
+            next_speaker: nextSpeaker,
+          },
+        });
+      } catch (err) {
+        els.postBodyInput.value = body;
+        autoResizePostInput();
+        showNotice(`発言送信エラー: ${String(err)}`);
+      }
+      return;
+    }
+
     const speakerId = state.demoMode
       ? els.speakerSelect.value || HUMAN_HOST_PARTICIPANT_ID
       : HUMAN_HOST_PARTICIPANT_ID;
 
     els.postBodyInput.value = "";
+    autoResizePostInput();
     try {
       await invoke<PostRecord>("submit_post", {
         payload: {

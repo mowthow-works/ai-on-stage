@@ -19,10 +19,13 @@
     <section class="card" aria-label="参加者と読み上げ設定">
       <div class="card-h-row">
         <span class="card-h">参加者・権限・読み上げ</span>
-        <label class="toggle-inline">
-          <input type="checkbox" id="speech-global-toggle" checked>
-          <span>🔊 全体ON</span>
-        </label>
+        <div class="participant-head-actions">
+          <button type="button" class="btn-mini btn-human-join" id="btn-toggle-human-join" aria-pressed="false" title="あなた自身を舞台の対等な参加者・司会として着席／離席させます">🙋 自分も参加</button>
+          <label class="toggle-inline">
+            <input type="checkbox" id="speech-global-toggle" checked>
+            <span>🔊 全体ON</span>
+          </label>
+        </div>
       </div>
       <div class="participant-list" id="participant-list"></div>
     </section>
@@ -164,6 +167,17 @@
         placeholder="例：コーヒーと紅茶、作業のお供に最高なのはどっち？"
         required
       ></textarea>
+      <details class="topic-premise-details" id="topic-premise-details">
+        <summary>📝 前提メモ（初回投稿・任意）</summary>
+        <div class="relay-advanced-body">
+          <textarea
+            id="topic-premise-input"
+            rows="3"
+            maxlength="2000"
+            placeholder="例：設計相談の背景・確認したい論点など（作成時に1レス目として自動投入されます）"
+          ></textarea>
+        </div>
+      </details>
       <div class="relay-row">
         <label class="inline-label" style="flex:1">司会
           <select id="relay-first-select"></select>
@@ -404,22 +418,36 @@
     </div>
 
     <form class="composer" id="post-form">
+      <div class="human-turn-bar hidden" id="human-turn-bar" role="status" aria-live="polite">
+        <div class="human-turn-head">
+          <span class="human-turn-badge" id="human-turn-badge">🟢 あなたの番です（0s）</span>
+          <div class="human-turn-actions">
+            <button type="button" class="btn-mini btn-human-pass" id="btn-human-pass" title="入力中の下書きを残したまま司会（または次の相手）へ順番を戻します">⏭ 今回はパス</button>
+            <button type="button" class="btn-mini btn-human-close hidden" id="btn-human-close" title="司会権限でこの会話を締めくくります">🏁 会話を締める</button>
+          </div>
+        </div>
+        <div class="human-target-row">
+          <span class="human-target-label">次の指名:</span>
+          <div class="human-target-chips" id="human-target-chips"></div>
+        </div>
+      </div>
       <div class="composer-row">
         <span class="human-speaker-badge" id="human-speaker-badge" title="司会（人間）として会話ログへ記録します">💬 あなた（司会）</span>
         <label class="inline-label hidden" id="speaker-select-wrap">
           <span>発言者</span>
           <select id="speaker-select"></select>
         </label>
-        <input
-          type="text"
+        <textarea
           id="post-body-input"
           class="post-input"
-          placeholder="司会コメントをログへ記録（AIの自動返信は行いません）…"
-          maxlength="1000"
+          rows="2"
+          placeholder="司会コメントをログへ記録（Enterで改行 / Ctrl+Enterで送信）…"
+          maxlength="2000"
           disabled
-        >
+        ></textarea>
         <button type="submit" class="btn-primary" id="btn-submit-post" disabled>コメントを記録</button>
       </div>
+      <div class="composer-hint" id="composer-hint">Enterで改行 / Ctrl+Enter（MacはCmd+Enter）で送信</div>
       <div class="composer-sub hidden" id="composer-sub">
         <label class="check-subtle">
           <input type="checkbox" id="simulate-tts-fail">
