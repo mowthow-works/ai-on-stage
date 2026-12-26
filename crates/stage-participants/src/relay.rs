@@ -532,9 +532,9 @@ impl RelayCoordinator {
             }
 
             let targets_now = self.current_prefix_targets();
-            let prefix_targets: Vec<PrefixTarget> =
+            let mut prefix_targets: Vec<PrefixTarget> =
                 targets_now.iter().map(|(_, _, pt)| pt.clone()).collect();
-            let other_targets: Vec<(String, String)> = targets_now
+            let mut other_targets: Vec<(String, String)> = targets_now
                 .iter()
                 .filter(|(pid, _, _)| pid != &recipient.participant_id)
                 .map(|(pid, name, _)| (pid.clone(), name.clone()))
@@ -661,9 +661,10 @@ impl RelayCoordinator {
                 };
             });
 
-            // 返信待ち経過秒数を 1 秒ごとに UI へ通知する裏タスク
+            // 返信待ち経過秒数を 1 秒ごとに UI へ通知する裏タスク（人間ターン中は指名先候補も最新メンバーへ動的同期）
             let (elapsed_done_tx, mut elapsed_done_rx) = watch::channel(false);
             let coord_timer = Arc::clone(&self);
+            let self_pid_timer = recipient.participant_id.clone();
             let wait_started = Instant::now();
             let timer_handle = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -672,9 +673,28 @@ impl RelayCoordinator {
                         _ = elapsed_done_rx.changed() => break,
                         _ = tick.tick() => {
                             let secs = wait_started.elapsed().as_secs();
+                            let refreshed_targets: Option<Vec<PullTurnTarget>> = if is_human_turn {
+                                Some(
+                                    coord_timer
+                                        .current_prefix_targets()
+                                        .into_iter()
+                                        .filter(|(pid, _, _)| pid != &self_pid_timer)
+                                        .map(|(pid, name, _)| PullTurnTarget {
+                                            participant_id: pid,
+                                            reply_prefix: format!("{}に返信して", name),
+                                            display_name: name,
+                                        })
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            };
                             coord_timer.emit_status_update(|rt| {
                                 if rt.phase == "waiting_reply" || rt.phase == "waiting_human" {
                                     rt.waiting_elapsed_secs = Some(secs);
+                                    if let Some(ref targets) = refreshed_targets {
+                                        rt.human_turn_targets = targets.clone();
+                                    }
                                 }
                             });
                         }
@@ -817,6 +837,18 @@ impl RelayCoordinator {
                     break;
                 }
             };
+
+            // 人間ターンは無期限待機中に UI の指名先チップを動的同期しているため、受理時も最新メンバーで判定する。
+            // AI ターンはプロンプトで提示済みのリストで判定し、権限変更時は次ターンの安全検査（relay_permission_revoked）へ正しく通す。
+            if is_human_turn {
+                let latest_targets = self.current_prefix_targets();
+                prefix_targets = latest_targets.iter().map(|(_, _, pt)| pt.clone()).collect();
+                other_targets = latest_targets
+                    .iter()
+                    .filter(|(pid, _, _)| pid != &recipient.participant_id)
+                    .map(|(pid, name, _)| (pid.clone(), name.clone()))
+                    .collect();
+            }
 
             // ルーティング判定：構造化 action / next_speaker 優先、未指定時は厳密 Prefix パースへフォールバック
             enum TurnNextAction {
@@ -2476,6 +2508,187 @@ mod tests {
         assert!(!coord.is_running());
         let d = store.load_thread(&meta.thread_id).unwrap();
         assert_eq!(d.stopped.as_ref().unwrap().reason, "human_stop");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn waiting_human_updates_targets_dynamically_on_join_and_leave_and_routes_to_late_joiner() {
+        let dir = temp_dir("dynamic_targets_issue20");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("動的指名テスト", "stage_demo", vec![], HashMap::new(), 5, serde_json::json!({}))
+            .unwrap();
+
+        let mut reg = ParticipantRegistry::default();
+        reg.register_human_participant("p_human", "あなた");
+        let mut p_b = reg.register_human_participant("p_b", "Antigravity");
+        p_b.permissions.tts_enabled = false;
+        let _ = reg.update_permissions("p_b", p_b.permissions.clone());
+
+        let turn_hub = PullTurnHub::new();
+        let mut adp = AdapterStore::default();
+        adp.insert(
+            "p_human".to_string(),
+            ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                participant_id: "p_human".to_string(),
+                display_name: "あなた".to_string(),
+                mascot_enhancement: None,
+            }),
+        );
+        adp.insert(
+            "p_b".to_string(),
+            ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                participant_id: "p_b".to_string(),
+                display_name: "Antigravity".to_string(),
+                mascot_enhancement: None,
+            }),
+        );
+
+        let reg_arc = Arc::new(Mutex::new(reg));
+        let adp_arc = Arc::new(Mutex::new(adp));
+        let seen_human_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen_human_targets);
+
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::clone(&reg_arc),
+            Arc::clone(&adp_arc),
+            turn_hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(move |ev| {
+                if let RelayEvent::Status(s) = ev {
+                    if s.human_turn_active {
+                        let names: Vec<String> = s
+                            .human_turn_targets
+                            .iter()
+                            .map(|t| t.display_name.clone())
+                            .collect();
+                        if let Ok(mut g) = seen_cb.lock() {
+                            *g = names;
+                        }
+                    }
+                }
+            }),
+        );
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "動的指名テスト".to_string(),
+                "p_human".to_string(),
+                5,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        // 最初の人間ターン取得
+        let crate::turn_hub::WaitTurnOutcome::Turn(t1) =
+            turn_hub.wait_for_turn("p_human", 5).await.unwrap()
+        else {
+            panic!("expected human turn");
+        };
+
+        // 人間が考えている途中で、Antigravity(p_b) が離脱し、ラッキー(p_lucky) が途中参加
+        {
+            let mut r = reg_arc.lock().unwrap();
+            let _ = r.update_presence("p_b", PresenceState::Offline);
+            let mut lucky = r.register_human_participant("p_lucky", "ラッキー");
+            lucky.permissions.tts_enabled = false;
+            let _ = r.update_permissions("p_lucky", lucky.permissions.clone());
+        }
+        {
+            let mut a = adp_arc.lock().unwrap();
+            a.remove("p_b");
+            a.insert(
+                "p_lucky".to_string(),
+                ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                    participant_id: "p_lucky".to_string(),
+                    display_name: "ラッキー".to_string(),
+                    mascot_enhancement: None,
+                }),
+            );
+        }
+
+        // 1秒タイマーで human_turn_targets が [ラッキー] に更新されるのを待つ
+        let mut updated_ok = false;
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let cur = seen_human_targets.lock().unwrap().clone();
+            if cur == vec!["ラッキー".to_string()] {
+                updated_ok = true;
+                break;
+            }
+        }
+        assert!(updated_ok, "human_turn_targets should dynamically reflect join & leave");
+
+        // 途中参加したラッキーを指名して投稿 → ラッキーへ正常にターンが渡り、閉会できる
+        let hub_lucky = turn_hub.clone();
+        let lucky_task = tokio::spawn(async move {
+            let crate::turn_hub::WaitTurnOutcome::Turn(tl) =
+                hub_lucky.wait_for_turn("p_lucky", 5).await.unwrap()
+            else {
+                panic!("expected turn for late joiner p_lucky");
+            };
+            let rx = hub_lucky
+                .submit_turn_reply_with_routing(
+                    "p_lucky",
+                    &tl.turn_id,
+                    "途中参加だけど呼ばれたよ！".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("continue".to_string()),
+                        next_speaker: Some("p_human".to_string()),
+                    },
+                )
+                .unwrap();
+            let _ = rx.await.unwrap().unwrap();
+        });
+
+        let rx1 = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_human",
+                &t1.turn_id,
+                "ラッキー、どう思う？".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_lucky".to_string()),
+                },
+            )
+            .unwrap();
+        let _ = rx1.await.unwrap().unwrap();
+        lucky_task.await.unwrap();
+
+        // 戻ってきた人間司会で閉会
+        let crate::turn_hub::WaitTurnOutcome::Turn(t2) =
+            turn_hub.wait_for_turn("p_human", 5).await.unwrap()
+        else {
+            panic!("expected closing human turn");
+        };
+        let rx2 = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_human",
+                &t2.turn_id,
+                "ありがとう、おしまい！".to_string(),
+                TurnRoutingDirective {
+                    action: Some("close".to_string()),
+                    next_speaker: None,
+                },
+            )
+            .unwrap();
+        let _ = rx2.await.unwrap().unwrap();
+
+        for _ in 0..40 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d.posts.len(), 3);
+        assert_eq!(d.posts[1].speaker, "p_lucky");
+        assert_eq!(d.stopped.as_ref().unwrap().reason, "moderator_closed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
