@@ -1214,6 +1214,24 @@ async fn release_mascot_stage_lease(
     // leave 送信（最大2秒タイムアウト）＋ AI on Stage 側のリース自動更新停止（応答不能でも再隠蔽されない）
     release_stage_participation_lease(&state.stage_leases, &participant_id).await;
 
+    // 待機中のリレーターンがあれば即時キャンセルし、離脱済みマスコットへ以降ターンが回らないよう権限制御＆offline化
+    state.turn_hub.cancel_participant(
+        &participant_id,
+        "mascot_manual_restore",
+        "マスコットを単体へ戻したため舞台ターンを解除しました",
+    );
+    if let Ok(mut reg) = state.registry.lock() {
+        if let Some(existing) = reg.get(&participant_id).cloned() {
+            let mut perms = existing.permissions;
+            perms.can_relay = false;
+            perms.can_post = false;
+            let _ = reg.update_permissions(&participant_id, perms);
+        }
+        if let Ok(updated) = reg.update_presence(&participant_id, PresenceState::Offline) {
+            let _ = app.emit("stage:participant_updated", &updated);
+        }
+    }
+
     let _ = app.emit(
         "stage:mascot_lease_changed",
         json!({
