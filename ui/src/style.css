@@ -2925,6 +2925,145 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   border-color: #f59e0b;
 }
 
+/* Issue #29: ローカル CPU 音声（irodori-cpu）設定カード＆参加者ごとの声設定パネル */
+.btn-voice-pref {
+  border-color: #c7d2fe;
+  color: #3730a3;
+  background: #eef2ff;
+}
+
+.btn-voice-pref:hover,
+.btn-voice-pref.active {
+  background: #e0e7ff;
+  border-color: #818cf8;
+}
+
+.voice-pref-panel {
+  margin-top: 6px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.voice-pref-label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.voice-pref-panel select,
+.voice-pref-panel input[type="text"] {
+  width: 100%;
+  font-size: 11px;
+  padding: 4px 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+}
+
+.voice-pref-mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.voice-pref-ref-box,
+.voice-pref-caption-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.voice-pref-warn {
+  font-size: 10px;
+  color: #b45309;
+  line-height: 1.4;
+}
+
+.voice-pref-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.btn-voice-save {
+  background: #4f46e5;
+  color: #ffffff;
+  border-color: #4338ca;
+}
+
+.btn-voice-save:hover {
+  background: #4338ca;
+}
+
+.irodori-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.irodori-note,
+.irodori-guide-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #475569;
+}
+
+.irodori-status-box {
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 6px 8px;
+  border-radius: 6px;
+  word-break: break-word;
+}
+
+.irodori-status-box.ok {
+  background: #ecfdf5;
+  border: 1px solid #6ee7b7;
+  color: #065f46;
+}
+
+.irodori-status-box.err {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.irodori-troubleshoot {
+  margin-top: 4px;
+  color: #7f1d1d;
+}
+
+.irodori-guide-details {
+  font-size: 11px;
+  color: #334155;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 5px 7px;
+}
+
+.irodori-guide-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.irodori-guide-step {
+  font-weight: 600;
+  color: #1e293b;
+}
+
 .btn-kick {
   border-color: #fecaca;
   color: #b91c1c;

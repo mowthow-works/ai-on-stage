@@ -25,6 +25,7 @@ export interface SpeechPlayerCallbacks {
     speakerId: string,
     text: string,
     emotion: string,
+    engine?: string,
   ) => Promise<RenderedMascotSpeech>;
   onReportProgress: (
     speechId: string,
@@ -168,7 +169,7 @@ export class ChibiSpeechPlayer {
       if (isCancelled()) return;
 
       const preferMascot = Boolean(
-        payload.engine === "mascot_render" &&
+        (payload.engine === "mascot_render" || payload.engine === "irodori_cpu") &&
           !shouldFail &&
           this.callbacks.onRenderMascotSpeech,
       );
@@ -183,6 +184,7 @@ export class ChibiSpeechPlayer {
                 payload.speaker,
                 seg.text,
                 seg.emotion || "neutral",
+                payload.engine,
               );
               const rawBin = window.atob(rendered.audio_base64);
               const bytes = new Uint8Array(rawBin.length);

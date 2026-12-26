@@ -511,6 +511,41 @@ export interface RenderedMascotSpeech {
   lip_sync_envelope?: number[] | null;
 }
 
+export interface IrodoriCpuGlobalConfig {
+  endpoint_url: string;
+  model: string;
+}
+
+export interface ParticipantVoicePref {
+  engine: "chibi-tts" | "irodori_cpu" | string;
+  mode: "reference_voice" | "voice_caption" | string;
+  voice_name: string;
+  voice_caption: string;
+  model: string;
+  speed?: number | null;
+}
+
+export interface VoicePrefsState {
+  schema_version: number;
+  irodori_cpu: IrodoriCpuGlobalConfig;
+  participants: Record<string, ParticipantVoicePref>;
+}
+
+export interface IrodoriCpuModelInfo {
+  id: string;
+  supports_voice_caption: boolean;
+  voices: string[];
+}
+
+export interface IrodoriCpuProbeResult {
+  reachable: boolean;
+  endpoint_url: string;
+  models: IrodoriCpuModelInfo[];
+  voices: string[];
+  supports_voice_caption: boolean;
+  error?: string | null;
+}
+
 export interface BridgeSetupInfo {
   bridge_command_path: string;
   bridge_available: boolean;
