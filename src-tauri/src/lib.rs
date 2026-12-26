@@ -480,6 +480,7 @@ fn default_accent_color() -> String {
 pub struct StartRelayPayload {
     pub thread_id: String,
     pub topic: String,
+    #[serde(alias = "moderator_id")]
     pub first_speaker_id: String,
     pub max_rounds: u32,
 }

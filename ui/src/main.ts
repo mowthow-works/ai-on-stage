@@ -434,6 +434,7 @@ const els = {
   threadList: document.getElementById("thread-list") as HTMLElement,
   dataDirNote: document.getElementById("data-dir-note") as HTMLElement,
   stageStatePill: document.getElementById("stage-state-pill") as HTMLElement,
+  relayModeratorPill: document.getElementById("relay-moderator-pill") as HTMLElement,
   relayRoundPill: document.getElementById("relay-round-pill") as HTMLElement,
   ttsEnginePill: document.getElementById("tts-engine-pill") as HTMLElement,
   queuePill: document.getElementById("queue-pill") as HTMLElement,
@@ -1964,7 +1965,7 @@ function renderParticipantsSidebar(): void {
     els.speakerSelect.value = HUMAN_HOST_PARTICIPANT_ID;
   }
 
-  // リレー先攻セレクト同期
+  // 司会（Moderator）セレクト同期
   const prevFirst = els.relayFirstSelect.value;
   els.relayFirstSelect.innerHTML = "";
   for (const p of state.participants) {
@@ -1980,6 +1981,7 @@ function renderParticipantsSidebar(): void {
   ) {
     els.relayFirstSelect.value = prevFirst;
   }
+  updateStageStatusOnly();
 }
 
 function getStageStatusText(p: Participant): {
@@ -2077,6 +2079,15 @@ function syncCardVisualState(card: HTMLElement, p: Participant): void {
   card.classList.toggle("speaking", isSpeaking);
   card.classList.toggle("is-entering", isEntering);
   card.classList.toggle("is-reconnecting", isReconnecting);
+
+  const activeModeratorId = state.relayStatus.running
+    ? state.relayStatus.moderator_id ?? null
+    : els.relayFirstSelect.value || state.currentThread?.meta.moderator_id || null;
+  const isModerator = Boolean(activeModeratorId && activeModeratorId === p.participant_id);
+  const modBadge = card.querySelector<HTMLElement>(".stage-moderator-badge");
+  if (modBadge) {
+    modBadge.classList.toggle("hidden", !isModerator);
+  }
 
   const stEl = card.querySelector<HTMLElement>(".stage-card-status");
   if (stEl) {
@@ -2290,6 +2301,7 @@ function renderStage(): void {
         <div class="stage-card-name">
           <span class="stage-card-dot"></span>
           <span>${escapeHtml(p.display_name)}</span>
+          <span class="stage-moderator-badge hidden" title="このスレッドの司会（進行・指名・閉会役）">🎙 司会</span>
         </div>
         ${stageOwnerHtml}
         <div class="stage-card-status">${renderStageStatusInnerHtml(statusLabel, isSpeaking)}</div>
@@ -2496,12 +2508,17 @@ function renderThreadDetail(): void {
 
   if (detail.stopped) {
     els.stopBanner.classList.remove("hidden");
+    const isModeratorClosed = detail.stopped.reason === "moderator_closed";
+    els.stopBanner.classList.toggle("moderator-closed", isModeratorClosed);
     const possibleNote = detail.stopped.possible_sent ? "（送信済み可能性あり・非再送）" : "";
-    els.stopBannerText.textContent = `■ 停止: ${detail.stopped.detail}${possibleNote}`;
+    els.stopBannerText.textContent = isModeratorClosed
+      ? `🏁 閉会: ${detail.stopped.detail}`
+      : `■ 停止: ${detail.stopped.detail}${possibleNote}`;
     els.stopBannerCode.textContent = detail.stopped.sub_reason
       ? `${detail.stopped.reason} / ${detail.stopped.sub_reason}`
       : detail.stopped.reason;
   } else {
+    els.stopBanner.classList.remove("moderator-closed");
     els.stopBanner.classList.add("hidden");
   }
 
@@ -2528,6 +2545,20 @@ function renderTopbarStatus(): void {
   els.btnExportHtml.disabled = !state.currentThread;
   els.queuePill.textContent = `キュー ${state.speechStatus.queue_len} / ${state.speechStatus.max_queue_len}`;
   els.relayRoundPill.textContent = `各 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds} 回`;
+  const activeModName =
+    state.relayStatus.moderator_name ||
+    (state.currentThread?.meta.moderator_id
+      ? state.participants.find((p) => p.participant_id === state.currentThread?.meta.moderator_id)
+          ?.display_name ??
+        state.currentThread.meta.display_names[state.currentThread.meta.moderator_id] ??
+        null
+      : null);
+  if (activeModName && (relayRunning || state.currentThread?.meta.moderator_id)) {
+    els.relayModeratorPill.textContent = `🎙 司会: ${activeModName}`;
+    els.relayModeratorPill.classList.remove("hidden");
+  } else {
+    els.relayModeratorPill.classList.add("hidden");
+  }
 
   syncAutoImmersiveState();
 
@@ -3256,9 +3287,9 @@ async function startRelayForCurrentThread(): Promise<void> {
   if (!state.currentThread) return;
   if (state.replay.active) exitReplayMode();
   showNotice(null);
-  const firstSpeakerId = els.relayFirstSelect.value;
-  if (!firstSpeakerId) {
-    showNotice("リレー可能な先攻参加者がいません（can_relay=true の参加者が 2 名以上必要です）");
+  const moderatorId = els.relayFirstSelect.value;
+  if (!moderatorId) {
+    showNotice("リレー可能な司会参加者がいません（can_relay=true の参加者が 2 名以上必要です）");
     return;
   }
   const maxRounds = clampRelayMaxRounds(els.relayMaxRounds.value);
@@ -3267,7 +3298,7 @@ async function startRelayForCurrentThread(): Promise<void> {
       payload: {
         thread_id: state.currentThread.meta.thread_id,
         topic: state.currentThread.meta.topic,
-        first_speaker_id: firstSpeakerId,
+        moderator_id: moderatorId,
         max_rounds: maxRounds,
       },
     });
@@ -3762,6 +3793,10 @@ function bindEvents(): void {
 
   els.btnCreateThreadOnly.addEventListener("click", () => {
     void createThreadFlow(false);
+  });
+
+  els.relayFirstSelect.addEventListener("change", () => {
+    updateStageStatusOnly();
   });
 
   els.relayMaxRounds.addEventListener("input", () => {

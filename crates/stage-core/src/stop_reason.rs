@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 // 終了理由 8 分類（正本 JSONL・UI 共通コード）
 pub const STOP_REASON_HUMAN_STOP: &str = "human_stop";
+pub const STOP_REASON_MODERATOR_CLOSED: &str = "moderator_closed";
 pub const STOP_REASON_NO_PREFIX: &str = "no_prefix";
 pub const STOP_REASON_MAX_ROUNDS: &str = "max_rounds";
 pub const STOP_REASON_SEND_UNCERTAIN: &str = "send_uncertain";
@@ -14,6 +15,7 @@ pub const STOP_REASON_HOST_ERROR: &str = "host_error";
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     HumanStop,
+    ModeratorClosed,
     NoPrefix,
     MaxRounds,
     SendUncertain,
@@ -27,6 +29,7 @@ impl StopReason {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::HumanStop => STOP_REASON_HUMAN_STOP,
+            Self::ModeratorClosed => STOP_REASON_MODERATOR_CLOSED,
             Self::NoPrefix => STOP_REASON_NO_PREFIX,
             Self::MaxRounds => STOP_REASON_MAX_ROUNDS,
             Self::SendUncertain => STOP_REASON_SEND_UNCERTAIN,
@@ -47,6 +50,7 @@ impl StopReason {
 pub fn normalize_stop_reason(raw: &str) -> (StopReason, Option<&'static str>, bool) {
     match raw {
         STOP_REASON_HUMAN_STOP => (StopReason::HumanStop, None, false),
+        STOP_REASON_MODERATOR_CLOSED => (StopReason::ModeratorClosed, None, false),
         STOP_REASON_NO_PREFIX => (StopReason::NoPrefix, None, false),
         STOP_REASON_MAX_ROUNDS => (StopReason::MaxRounds, None, false),
         STOP_REASON_SEND_UNCERTAIN => (StopReason::SendUncertain, None, true),

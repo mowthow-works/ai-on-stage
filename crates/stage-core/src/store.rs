@@ -27,6 +27,8 @@ pub struct ThreadMeta {
     pub title: String,
     pub topic: String,
     pub max_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderator_id: Option<String>,
     #[serde(default)]
     pub display_names: HashMap<String, String>,
     pub created_at: String,
@@ -261,6 +263,8 @@ pub struct ThreadPage {
     pub posts: Vec<PostRecord>,
     pub has_more: bool,
     pub next_cursor: Option<u32>,
+    pub latest_res_no: u32,
+    pub latest_seq: u64,
     pub thread_state: String,
 }
 
@@ -422,6 +426,7 @@ impl ConversationStore {
             title,
             topic: trimmed.to_string(),
             max_rounds,
+            moderator_id: None,
             display_names,
             created_at: created_at.clone(),
         };
@@ -447,6 +452,31 @@ impl ConversationStore {
             .map_err(|_| "store mutex poisoned".to_string())?;
         self.append_event_locked(&thread_id, &ev)?;
         Ok(meta)
+    }
+
+    /// 司会（Moderator）割当を追記専用 JSONL イベントとして記録する（`res_no` 非消費）。
+    pub fn append_moderator_assigned(
+        &self,
+        thread_id: &str,
+        moderator_id: &str,
+        moderator_name: &str,
+    ) -> Result<(), String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, _) = self.scan_counters_locked(thread_id)?;
+        let seq = last_seq + 1;
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "moderator_assigned",
+            "seq": seq,
+            "thread_id": thread_id,
+            "moderator_id": moderator_id,
+            "moderator_name": moderator_name,
+            "created_at": Local::now().to_rfc3339(),
+        });
+        self.append_event_locked(thread_id, &ev)
     }
 
     /// 既存 JSONL から最大 `seq` と最大 `res_no` を安全に計算したうえで投稿を追記する。
@@ -1245,6 +1275,16 @@ impl ConversationStore {
                         meta = Some(m);
                     }
                 }
+                "moderator_assigned" => {
+                    if let (Some(ref mut m), Some(mod_id)) = (
+                        meta.as_mut(),
+                        val.get("moderator_id").and_then(|v| v.as_str()),
+                    ) {
+                        if !mod_id.trim().is_empty() {
+                            m.moderator_id = Some(mod_id.trim().to_string());
+                        }
+                    }
+                }
                 "post" => {
                     if let Ok(mut p) = serde_json::from_value::<PostRecord>(val.clone()) {
                         if p.post_id.is_empty() {
@@ -1446,17 +1486,42 @@ impl ConversationStore {
         limit: usize,
         is_running: bool,
     ) -> Result<ThreadPage, String> {
+        self.read_thread_page_filtered(thread_id, after_res_no, None, limit, is_running)
+    }
+
+    /// `after_res_no` または `since_seq` による差分ページ取得。最新連番（`latest_res_no` / `latest_seq`）を常に返す。
+    pub fn read_thread_page_filtered(
+        &self,
+        thread_id: &str,
+        after_res_no: Option<u32>,
+        since_seq: Option<u64>,
+        limit: usize,
+        is_running: bool,
+    ) -> Result<ThreadPage, String> {
         let detail = self.load_thread(thread_id)?;
         let clamped_limit = limit.clamp(1, 100);
-        let start_after = after_res_no.unwrap_or(0);
+        let latest_res_no = detail.posts.last().map(|p| p.res_no).unwrap_or(0);
+        let latest_seq = detail.last_seq;
         let filtered: Vec<PostRecord> = detail
             .posts
             .into_iter()
-            .filter(|p| p.res_no > start_after)
+            .filter(|p| {
+                let res_ok = after_res_no.map(|a| p.res_no > a).unwrap_or(true);
+                let seq_ok = since_seq.map(|s| p.seq > s).unwrap_or(true);
+                res_ok && seq_ok
+            })
             .collect();
         let has_more = filtered.len() > clamped_limit;
         let page_posts: Vec<PostRecord> = filtered.into_iter().take(clamped_limit).collect();
-        let next_cursor = page_posts.last().map(|p| p.res_no);
+        let next_cursor = page_posts
+            .last()
+            .map(|p| p.res_no)
+            .or(after_res_no)
+            .or(if latest_res_no > 0 {
+                Some(latest_res_no)
+            } else {
+                None
+            });
         let thread_state = if is_running {
             "running"
         } else if detail.stopped.is_some() {
@@ -1469,6 +1534,62 @@ impl ConversationStore {
             posts: page_posts,
             has_more,
             next_cursor,
+            latest_res_no,
+            latest_seq,
+            thread_state: thread_state.to_string(),
+        })
+    }
+
+    /// 途中参加キャッチアップ用：指定スレッドの直近 `limit` 件（最新側）を連番カーソル付きで返す。
+    pub fn read_recent_history(
+        &self,
+        thread_id: &str,
+        since_res_no: Option<u32>,
+        limit: usize,
+        is_running: bool,
+    ) -> Result<ThreadPage, String> {
+        let detail = self.load_thread(thread_id)?;
+        let clamped_limit = limit.clamp(1, 100);
+        let latest_res_no = detail.posts.last().map(|p| p.res_no).unwrap_or(0);
+        let latest_seq = detail.last_seq;
+        let filtered: Vec<PostRecord> = detail
+            .posts
+            .into_iter()
+            .filter(|p| since_res_no.map(|s| p.res_no > s).unwrap_or(true))
+            .collect();
+        let (has_more, page_posts) = if since_res_no.is_some() {
+            // 差分取得時は先頭から昇順で返す
+            let more = filtered.len() > clamped_limit;
+            (more, filtered.into_iter().take(clamped_limit).collect::<Vec<_>>())
+        } else {
+            // 初回キャッチアップ時は最新側から直近 N 件を昇順で返す
+            let more = filtered.len() > clamped_limit;
+            let start = filtered.len().saturating_sub(clamped_limit);
+            (more, filtered[start..].to_vec())
+        };
+        let next_cursor = page_posts
+            .last()
+            .map(|p| p.res_no)
+            .or(since_res_no)
+            .or(if latest_res_no > 0 {
+                Some(latest_res_no)
+            } else {
+                None
+            });
+        let thread_state = if is_running {
+            "running"
+        } else if detail.stopped.is_some() {
+            "stopped"
+        } else {
+            "open"
+        };
+        Ok(ThreadPage {
+            meta: detail.meta,
+            posts: page_posts,
+            has_more,
+            next_cursor,
+            latest_res_no,
+            latest_seq,
             thread_state: thread_state.to_string(),
         })
     }

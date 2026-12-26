@@ -50,6 +50,51 @@ pub struct PullTurnPrompt {
     pub prompt: String,
     pub available_targets: Vec<PullTurnTarget>,
     pub recent_posts: Vec<PullTurnRecentPost>,
+    #[serde(default)]
+    pub is_moderator: bool,
+    #[serde(default)]
+    pub moderator_id: String,
+    #[serde(default)]
+    pub moderator_name: String,
+    #[serde(default)]
+    pub remaining_turns: u32,
+    #[serde(default)]
+    pub unread_posts: Vec<PullTurnRecentPost>,
+    #[serde(default)]
+    pub latest_res_no: u32,
+}
+
+/// 司会制・構造化指名（`board_post` の `action` / `next_speaker`）指示。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnRoutingDirective {
+    pub action: Option<String>,
+    pub next_speaker: Option<String>,
+}
+
+/// `board_post(turn_id=...)` 受付前検証用のアクティブターンメタ情報。
+#[derive(Debug, Clone)]
+pub struct ActiveTurnMeta {
+    pub thread_id: String,
+    pub is_moderator: bool,
+    pub moderator_id: String,
+    pub available_target_ids: Vec<String>,
+}
+
+/// `submit_turn_reply` / `inspect_active_turn` の失敗分類。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnSubmitError {
+    /// 人間停止・タイムアウト・既使用等で失効（Codex 助言：`TURN_CANCELLED` として安全却下）
+    CancelledOrExpired(String),
+    /// 引数不正・ターン不一致等
+    Invalid(String),
+}
+
+impl TurnSubmitError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::CancelledOrExpired(m) | Self::Invalid(m) => m.as_str(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +107,7 @@ pub enum WaitTurnOutcome {
 
 pub struct TurnSubmission {
     pub raw_text: String,
+    pub routing: TurnRoutingDirective,
     pub result_tx: oneshot::Sender<Result<PostRecord, String>>,
 }
 
@@ -202,7 +248,14 @@ impl PullTurnHub {
         prompt: PullTurnPrompt,
         total_timeout: Duration,
         mut stop_rx: watch::Receiver<bool>,
-    ) -> Result<(String, oneshot::Sender<Result<PostRecord, String>>), AdapterSendFailure> {
+    ) -> Result<
+        (
+            String,
+            TurnRoutingDirective,
+            oneshot::Sender<Result<PostRecord, String>>,
+        ),
+        AdapterSendFailure,
+    > {
         if *stop_rx.borrow() {
             return Err(AdapterSendFailure::UserStopped);
         }
@@ -269,7 +322,7 @@ impl PullTurnHub {
                             }
                             g.record_consumed_turn(turn_id);
                         }
-                        Ok((submission.raw_text, submission.result_tx))
+                        Ok((submission.raw_text, submission.routing, submission.result_tx))
                     }
                     Ok(Err(_)) => {
                         let was_dispatched = self.cleanup_turn_and_notify_stopped(
@@ -309,37 +362,99 @@ impl PullTurnHub {
         }
     }
 
-    /// `board_post` で `turn_id` が指定された際に使い捨て検証してリレー調停コアへ引き渡す。
-    pub fn submit_turn_reply(
+    /// `board_post` 受付前にアクティブなターンの司会権限・スレッド・有効候補を検査する（消費しない）。
+    pub fn inspect_active_turn(
+        &self,
+        participant_id: &str,
+        turn_id: &str,
+    ) -> Result<ActiveTurnMeta, TurnSubmitError> {
+        let trimmed_tid = turn_id.trim();
+        if trimmed_tid.is_empty() {
+            return Err(TurnSubmitError::Invalid("turn_id が空です".to_string()));
+        }
+        let g = self
+            .inner
+            .lock()
+            .map_err(|_| TurnSubmitError::Invalid("turn hub mutex poisoned".to_string()))?;
+
+        if g.is_consumed_turn(trimmed_tid) {
+            return Err(TurnSubmitError::CancelledOrExpired(
+                "この turn_id は停止・タイムアウトまたは既使用のため失効しています（受理不可）"
+                    .to_string(),
+            ));
+        }
+        let Some(turn) = g.pending_turns.get(participant_id) else {
+            return Err(TurnSubmitError::CancelledOrExpired(
+                "現在アクティブなターンがありません（停止済みまたは期限切れです）".to_string(),
+            ));
+        };
+        if turn.turn_id != trimmed_tid {
+            return Err(TurnSubmitError::Invalid(
+                "turn_id が現在のアクティブターンと一致しません".to_string(),
+            ));
+        }
+        if turn.used || turn.reply_tx.is_none() {
+            return Err(TurnSubmitError::CancelledOrExpired(
+                "この turn_id の返答受付は既に終了しています".to_string(),
+            ));
+        }
+        Ok(ActiveTurnMeta {
+            thread_id: turn.prompt.thread_id.clone(),
+            is_moderator: turn.prompt.is_moderator,
+            moderator_id: turn.prompt.moderator_id.clone(),
+            available_target_ids: turn
+                .prompt
+                .available_targets
+                .iter()
+                .map(|t| t.participant_id.clone())
+                .collect(),
+        })
+    }
+
+    /// `board_post` で `turn_id` が指定された際に使い捨て検証してリレー調停コアへ引き渡す（構造化ルーティング対応）。
+    pub fn submit_turn_reply_with_routing(
         &self,
         participant_id: &str,
         turn_id: &str,
         raw_text: String,
-    ) -> Result<oneshot::Receiver<Result<PostRecord, String>>, String> {
+        routing: TurnRoutingDirective,
+    ) -> Result<oneshot::Receiver<Result<PostRecord, String>>, TurnSubmitError> {
         let trimmed_tid = turn_id.trim();
         if trimmed_tid.is_empty() {
-            return Err("turn_id が空です".to_string());
+            return Err(TurnSubmitError::Invalid("turn_id が空です".to_string()));
         }
         let mut g = self
             .inner
             .lock()
-            .map_err(|_| "turn hub mutex poisoned".to_string())?;
+            .map_err(|_| TurnSubmitError::Invalid("turn hub mutex poisoned".to_string()))?;
 
         if g.is_consumed_turn(trimmed_tid) {
-            return Err("この turn_id は既に使用済みまたは失効しています（再利用不可）".to_string());
+            return Err(TurnSubmitError::CancelledOrExpired(
+                "この turn_id は既に使用済みまたは停止により失効しています（再利用不可）"
+                    .to_string(),
+            ));
         }
 
         let Some(turn) = g.pending_turns.get_mut(participant_id) else {
-            return Err("現在アクティブなターンがありません（turn_id が無効または期限切れです）".to_string());
+            return Err(TurnSubmitError::CancelledOrExpired(
+                "現在アクティブなターンがありません（turn_id が無効または期限切れです）"
+                    .to_string(),
+            ));
         };
         if turn.turn_id != trimmed_tid {
-            return Err("turn_id が現在のアクティブターンと一致しません".to_string());
+            return Err(TurnSubmitError::Invalid(
+                "turn_id が現在のアクティブターンと一致しません".to_string(),
+            ));
         }
         if turn.used {
-            return Err("この turn_id は既に使用済みです（再利用不可）".to_string());
+            return Err(TurnSubmitError::CancelledOrExpired(
+                "この turn_id は既に使用済みです（再利用不可）".to_string(),
+            ));
         }
         let Some(reply_tx) = turn.reply_tx.take() else {
-            return Err("この turn_id の返答受付は既に終了しています".to_string());
+            return Err(TurnSubmitError::CancelledOrExpired(
+                "この turn_id の返答受付は既に終了しています".to_string(),
+            ));
         };
         turn.used = true;
         turn.dispatched = true;
@@ -348,10 +463,29 @@ impl PullTurnHub {
         reply_tx
             .send(TurnSubmission {
                 raw_text,
+                routing,
                 result_tx,
             })
-            .map_err(|_| "ターン受付側が既に終了しています".to_string())?;
+            .map_err(|_| {
+                TurnSubmitError::CancelledOrExpired("ターン受付側が既に終了しています".to_string())
+            })?;
         Ok(result_rx)
+    }
+
+    /// `board_post` で `turn_id` が指定された際に使い捨て検証してリレー調停コアへ引き渡す（後方互換）。
+    pub fn submit_turn_reply(
+        &self,
+        participant_id: &str,
+        turn_id: &str,
+        raw_text: String,
+    ) -> Result<oneshot::Receiver<Result<PostRecord, String>>, String> {
+        self.submit_turn_reply_with_routing(
+            participant_id,
+            turn_id,
+            raw_text,
+            TurnRoutingDirective::default(),
+        )
+        .map_err(|e| e.message().to_string())
     }
 
     fn cleanup_turn_and_notify_stopped(
@@ -381,7 +515,8 @@ impl PullTurnHub {
         was_dispatched
     }
 
-    /// 人間の停止ボタン・リレー終了時に、待機中の全 `wait_for_turn` を即時解除する。
+    /// 人間の停止ボタン・リレー終了時に、待機中の全 `wait_for_turn` を即時解除し、
+    /// 配布済みのアクティブ `turn_id` も即時無効化して遅延 `board_post` を確実に遮断する（`dispatched` 状態は保全）。
     pub fn notify_all_stopped(&self, reason: &str, detail: &str) {
         if let Ok(mut g) = self.inner.lock() {
             let drained: Vec<(String, ActiveWaiter)> = g.waiters.drain().collect();
@@ -390,6 +525,18 @@ impl PullTurnHub {
                     reason: reason.to_string(),
                     detail: detail.to_string(),
                 });
+            }
+            let cancelled_ids: Vec<String> = g
+                .pending_turns
+                .values_mut()
+                .map(|turn| {
+                    turn.used = true;
+                    let _ = turn.reply_tx.take();
+                    turn.turn_id.clone()
+                })
+                .collect();
+            for tid in cancelled_ids {
+                g.record_consumed_turn(tid);
             }
         }
     }
@@ -439,6 +586,12 @@ mod tests {
                 reply_prefix: "ミオに返信して".to_string(),
             }],
             recent_posts: vec![],
+            is_moderator: false,
+            moderator_id: "p_mio".to_string(),
+            moderator_name: "ミオ".to_string(),
+            remaining_turns: 6,
+            unread_posts: vec![],
+            latest_res_no: 0,
         }
     }
 
@@ -516,7 +669,7 @@ mod tests {
         let (_stop_tx_c, stop_rx_c) = watch::channel(false);
         let hub_c = hub.clone();
         let disp_c = tokio::spawn(async move {
-            let (raw, res_tx) = hub_c
+            let (raw, _routing, res_tx) = hub_c
                 .dispatch_and_await_reply(
                     "p_alice",
                     "アリス",

@@ -61,6 +61,7 @@ export interface ThreadMeta {
   title: string;
   topic: string;
   max_rounds: number;
+  moderator_id?: string | null;
   display_names: Record<string, string>;
   created_at: string;
 }
@@ -416,6 +417,8 @@ export interface CapabilityApprovalRequestEvent {
 export interface RelayRuntimeStatus {
   running: boolean;
   thread_id?: string | null;
+  moderator_id?: string | null;
+  moderator_name?: string | null;
   active_speaker?: string | null;
   active_speaker_name?: string | null;
   phase: string;

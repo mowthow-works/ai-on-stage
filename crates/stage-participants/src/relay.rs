@@ -10,13 +10,15 @@
 use crate::adapter::{
     AdapterSendFailure, AdapterStore, ParticipantAdapter, MCP_REPLY_TOTAL_TIMEOUT_SECS,
 };
-use crate::turn_hub::{PullTurnHub, PullTurnPrompt, PullTurnRecentPost, PullTurnTarget};
+use crate::turn_hub::{
+    PullTurnHub, PullTurnPrompt, PullTurnRecentPost, PullTurnTarget, TurnRoutingDirective,
+};
 use crate::{Participant, ParticipantRegistry, PresenceState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stage_core::prefix::{
-    build_relay_prompt, parse_relay_reply, validate_unique_prefix_targets, PrefixTarget,
-    RelayParseOutcome,
+    build_moderated_relay_prompt, parse_relay_reply, validate_unique_prefix_targets,
+    BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
 };
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::stop_reason::StopReason;
@@ -31,6 +33,8 @@ use tokio::sync::watch;
 pub struct RelayRuntimeStatus {
     pub running: bool,
     pub thread_id: Option<String>,
+    pub moderator_id: Option<String>,
+    pub moderator_name: Option<String>,
     pub active_speaker: Option<String>,
     pub active_speaker_name: Option<String>,
     pub phase: String,
@@ -46,6 +50,8 @@ impl Default for RelayRuntimeStatus {
         Self {
             running: false,
             thread_id: None,
+            moderator_id: None,
+            moderator_name: None,
             active_speaker: None,
             active_speaker_name: None,
             phase: "idle".to_string(),
@@ -211,8 +217,14 @@ impl RelayCoordinator {
             .find(|p| p.participant_id == first_speaker_id)
             .cloned()
             .ok_or_else(|| {
-                "先攻に指定された参加者はリレー可能（can_relay=true・オンライン・アダプタ接続済み）ではありません".to_string()
+                "司会に指定された参加者はリレー可能（can_relay=true・オンライン・アダプタ接続済み）ではありません".to_string()
             })?;
+
+        let _ = self.store.append_moderator_assigned(
+            &thread_id,
+            &first_participant.participant_id,
+            &first_participant.display_name,
+        );
 
         let (stop_tx, stop_rx) = watch::channel(false);
         {
@@ -228,6 +240,8 @@ impl RelayCoordinator {
             }
             rt.running = true;
             rt.thread_id = Some(thread_id.clone());
+            rt.moderator_id = Some(first_participant.participant_id.clone());
+            rt.moderator_name = Some(first_participant.display_name.clone());
             rt.active_speaker = Some(first_participant.participant_id.clone());
             rt.active_speaker_name = Some(first_participant.display_name.clone());
             rt.phase = "sending".to_string();
@@ -241,6 +255,8 @@ impl RelayCoordinator {
 
         // 開始時のリレー参加人数 N をスナップショットとして固定（途中参加による巡目ぶれを防ぐ）
         let turns_per_round = (eligible.len().max(2)) as u32;
+        let moderator_id = first_participant.participant_id.clone();
+        let moderator_name = first_participant.display_name.clone();
 
         let coord = Arc::clone(self);
         spawn_fn(Box::pin(async move {
@@ -248,7 +264,8 @@ impl RelayCoordinator {
                 .run_loop(
                     thread_id,
                     trimmed_topic,
-                    first_participant.participant_id,
+                    moderator_id,
+                    moderator_name,
                     clamped_rounds,
                     turns_per_round,
                     stop_rx,
@@ -348,18 +365,24 @@ impl RelayCoordinator {
         self: Arc<Self>,
         thread_id: String,
         topic: String,
-        first_speaker_id: String,
+        moderator_id: String,
+        moderator_name: String,
         max_rounds: u32,
         turns_per_round: u32,
         mut stop_rx: watch::Receiver<bool>,
     ) {
         let mut introduced: HashMap<String, bool> = HashMap::new();
-        let mut current_speaker_id = first_speaker_id;
-        let mut prev_speaker_id = String::new();
-        let mut prev_speaker_name = String::new();
-        let mut incoming_body: Option<String> = None;
+        let mut last_seen_res_no: HashMap<String, u32> = HashMap::new();
+        let mut current_speaker_id = moderator_id.clone();
         let mut last_post_id: Option<String> = None;
         let mut completed_rounds: u32 = 0;
+
+        // 既存スレッド再開時は現在の最新 res_no を初期既読ベースラインとして記録（今回のセッションからの新着を明確化）
+        if let Ok(existing) = self.store.load_thread(&thread_id) {
+            if let Some(last) = existing.posts.last() {
+                last_post_id = Some(last.post_id.clone());
+            }
+        }
 
         let turns_per_round = turns_per_round.max(2);
         let max_turns = max_rounds.saturating_mul(turns_per_round);
@@ -382,8 +405,22 @@ impl RelayCoordinator {
             }
 
             let round = (turn_idx / turns_per_round) + 1;
+            let remaining_turns = max_turns.saturating_sub(turn_idx);
 
-            // リレー中の権限・presence・アダプタ生存を再チェック
+            // Muse レビュー案A：司会が途中離脱・強制退出・オフラインになった場合は別 AI へ権限移譲せず安全停止する
+            if let Err((reason, _sub, _detail)) = self.check_participant_still_eligible(&moderator_id)
+            {
+                final_reason = reason;
+                final_sub = Some("moderator_unavailable".to_string());
+                final_possible_sent = false;
+                final_detail = format!(
+                    "司会「{}」が離脱（オフライン・退出または権限解除）したため安全停止しました。別の司会を選んで再開してください",
+                    moderator_name
+                );
+                break;
+            }
+
+            // リレー中の現発言者の権限・presence・アダプタ生存を再チェック
             let (recipient, adapter) = match self.check_participant_still_eligible(&current_speaker_id) {
                 Ok(v) => v,
                 Err((reason, sub, detail)) => {
@@ -472,17 +509,76 @@ impl RelayCoordinator {
                 break;
             }
 
+            let is_moderator = recipient.participant_id == moderator_id;
             let is_first = !introduced.get(&recipient.participant_id).copied().unwrap_or(false);
-            let prompt = build_relay_prompt(
+            let supports_structured_routing = matches!(&adapter, ParticipantAdapter::PullTurn(_));
+
+            // ブロードキャスト未読発言まとめ取得（前回この参加者が読んだ連番より後の全員の有効発言・最大直近20件）
+            let seen_res = last_seen_res_no
+                .get(&recipient.participant_id)
+                .copied()
+                .unwrap_or(0);
+            let (all_recent_posts, unread_pull_posts, latest_res_no) = self
+                .store
+                .load_thread(&thread_id)
+                .map(|d| {
+                    let active: Vec<_> = d
+                        .posts
+                        .into_iter()
+                        .filter(|post| !post.retracted)
+                        .collect();
+                    let latest = active.last().map(|p| p.res_no).unwrap_or(0);
+                    let r_start = active.len().saturating_sub(10);
+                    let recent: Vec<PullTurnRecentPost> = active[r_start..]
+                        .iter()
+                        .map(|post| PullTurnRecentPost {
+                            res_no: post.res_no,
+                            post_id: post.post_id.clone(),
+                            speaker: post.speaker.clone(),
+                            speaker_name: post.speaker_name.clone(),
+                            body: post.body.clone(),
+                            created_at: post.created_at.clone(),
+                        })
+                        .collect();
+                    let unread_all: Vec<PullTurnRecentPost> = active
+                        .iter()
+                        .filter(|post| post.res_no > seen_res)
+                        .map(|post| PullTurnRecentPost {
+                            res_no: post.res_no,
+                            post_id: post.post_id.clone(),
+                            speaker: post.speaker.clone(),
+                            speaker_name: post.speaker_name.clone(),
+                            body: post.body.clone(),
+                            created_at: post.created_at.clone(),
+                        })
+                        .collect();
+                    let u_start = unread_all.len().saturating_sub(20);
+                    (recent, unread_all[u_start..].to_vec(), latest)
+                })
+                .unwrap_or_default();
+
+            let unread_snippets: Vec<BroadcastPostSnippet> = unread_pull_posts
+                .iter()
+                .map(|p| BroadcastPostSnippet {
+                    res_no: p.res_no,
+                    speaker: p.speaker.clone(),
+                    speaker_name: p.speaker_name.clone(),
+                    body: p.body.clone(),
+                })
+                .collect();
+
+            let prompt = build_moderated_relay_prompt(
                 &recipient.display_name,
-                &prev_speaker_id,
-                &prev_speaker_name,
+                is_moderator,
+                &moderator_name,
                 &other_targets,
                 &topic,
-                incoming_body.as_deref(),
+                &unread_snippets,
                 is_first,
                 round,
                 max_rounds,
+                remaining_turns,
+                supports_structured_routing,
             );
             introduced.insert(recipient.participant_id.clone(), true);
 
@@ -523,6 +619,7 @@ impl RelayCoordinator {
 
             let mut pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<PostRecord, String>>> =
                 None;
+            let mut pull_routing = TurnRoutingDirective::default();
 
             let reply_res = match &adapter {
                 ParticipantAdapter::MascotMcp(m) => {
@@ -537,26 +634,6 @@ impl RelayCoordinator {
                             reply_prefix: format!("{}に返信して", name),
                         })
                         .collect();
-                    let recent_posts: Vec<PullTurnRecentPost> = self
-                        .store
-                        .load_thread(&thread_id)
-                        .map(|d| {
-                            let active: Vec<_> =
-                                d.posts.into_iter().filter(|post| !post.retracted).collect();
-                            let start = active.len().saturating_sub(10);
-                            active[start..]
-                                .iter()
-                                .map(|post| PullTurnRecentPost {
-                                    res_no: post.res_no,
-                                    post_id: post.post_id.clone(),
-                                    speaker: post.speaker.clone(),
-                                    speaker_name: post.speaker_name.clone(),
-                                    body: post.body.clone(),
-                                    created_at: post.created_at.clone(),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
 
                     let turn_prompt = PullTurnPrompt {
                         turn_id: PullTurnHub::new_turn_id(),
@@ -566,7 +643,13 @@ impl RelayCoordinator {
                         max_rounds,
                         prompt: prompt.clone(),
                         available_targets,
-                        recent_posts,
+                        recent_posts: all_recent_posts,
+                        is_moderator,
+                        moderator_id: moderator_id.clone(),
+                        moderator_name: moderator_name.clone(),
+                        remaining_turns,
+                        unread_posts: unread_pull_posts,
+                        latest_res_no,
                     };
                     match self
                         .turn_hub
@@ -579,7 +662,8 @@ impl RelayCoordinator {
                         )
                         .await
                     {
-                        Ok((raw, tx)) => {
+                        Ok((raw, routing, tx)) => {
+                            pull_routing = routing;
                             pull_result_tx = Some(tx);
                             Ok(raw)
                         }
@@ -662,15 +746,148 @@ impl RelayCoordinator {
                 }
             };
 
-            // 厳密 Prefix パース（fail-closed）
-            let parsed = parse_relay_reply(&reply_text, &recipient.participant_id, &prefix_targets);
+            // ルーティング判定：構造化 action / next_speaker 優先、未指定時は厳密 Prefix パースへフォールバック
+            enum TurnNextAction {
+                RelayTo {
+                    target_participant_id: String,
+                    body: String,
+                    decision: String,
+                    detected_first_line: String,
+                },
+                ModeratorClose {
+                    decision: String,
+                    detail: String,
+                    detected_first_line: String,
+                    body: String,
+                },
+                StopNoPrefix {
+                    decision: &'static str,
+                    detail: String,
+                    detected_first_line: String,
+                    body: String,
+                },
+            }
+
             let voice_snapshot = json!({
                 "engine": recipient.manifest.voice_engine,
                 "voice_id": recipient.manifest.voice_id,
             });
 
-            match parsed {
-                RelayParseOutcome::Relay {
+            let structured_action = pull_routing
+                .action
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let structured_next = pull_routing
+                .next_speaker
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            // 構造化指定時でも 1 行目に Prefix が混ざっていれば本文だけ綺麗に抽出
+            let strip_optional_prefix = |raw: &str| -> (String, String) {
+                match parse_relay_reply(raw, &recipient.participant_id, &prefix_targets) {
+                    RelayParseOutcome::Relay {
+                        body,
+                        detected_first_line,
+                        ..
+                    } => (body, detected_first_line),
+                    RelayParseOutcome::Stop {
+                        body,
+                        detected_first_line,
+                        ..
+                    } => (body, detected_first_line),
+                }
+            };
+
+            let next_action = if structured_action.as_deref() == Some("close") && is_moderator {
+                let (clean_body, first_line) = strip_optional_prefix(&reply_text);
+                TurnNextAction::ModeratorClose {
+                    decision: "moderator_closed".to_string(),
+                    detail: format!("司会「{}」の閉会宣言により会話を終了しました", recipient.display_name),
+                    detected_first_line: first_line,
+                    body: clean_body,
+                }
+            } else if let Some(target_pid) = structured_next {
+                let (clean_body, first_line) = strip_optional_prefix(&reply_text);
+                let target_valid = other_targets.iter().any(|(pid, _)| pid == &target_pid);
+                if target_valid {
+                    TurnNextAction::RelayTo {
+                        target_participant_id: target_pid,
+                        body: clean_body,
+                        decision: "structured_next_speaker".to_string(),
+                        detected_first_line: first_line,
+                    }
+                } else if !is_moderator {
+                    // 一般参加者の指名先が不在になっていた場合は司会へ返却
+                    TurnNextAction::RelayTo {
+                        target_participant_id: moderator_id.clone(),
+                        body: clean_body,
+                        decision: "return_to_moderator".to_string(),
+                        detected_first_line: first_line,
+                    }
+                } else {
+                    TurnNextAction::StopNoPrefix {
+                        decision: "stop_invalid_target",
+                        detail: "司会が指定した次の参加者が不在のため安全停止しました".to_string(),
+                        detected_first_line: first_line,
+                        body: clean_body,
+                    }
+                }
+            } else {
+                // 従来のテキスト厳密 Prefix パース（フォールバック）
+                match parse_relay_reply(&reply_text, &recipient.participant_id, &prefix_targets) {
+                    RelayParseOutcome::Relay {
+                        target_participant_id,
+                        body,
+                        decision,
+                        detected_first_line,
+                    } => TurnNextAction::RelayTo {
+                        target_participant_id,
+                        body,
+                        decision,
+                        detected_first_line,
+                    },
+                    RelayParseOutcome::Stop {
+                        decision,
+                        detail,
+                        detected_first_line,
+                        body,
+                    } => {
+                        if decision == "stop_no_prefix" && !body.trim().is_empty() {
+                            if is_moderator {
+                                TurnNextAction::ModeratorClose {
+                                    decision: "moderator_no_prefix_close".to_string(),
+                                    detail: format!(
+                                        "司会「{}」が合図なしで締めくくったため会話を終了しました",
+                                        recipient.display_name
+                                    ),
+                                    detected_first_line,
+                                    body,
+                                }
+                            } else {
+                                // Muse・Codex・Gemini 合意：一般参加者が指名なしで発言したら自動で司会へ順番を戻す
+                                TurnNextAction::RelayTo {
+                                    target_participant_id: moderator_id.clone(),
+                                    body,
+                                    decision: "return_to_moderator".to_string(),
+                                    detected_first_line,
+                                }
+                            }
+                        } else {
+                            TurnNextAction::StopNoPrefix {
+                                decision,
+                                detail,
+                                detected_first_line,
+                                body,
+                            }
+                        }
+                    }
+                }
+            };
+
+            match next_action {
+                TurnNextAction::RelayTo {
                     target_participant_id,
                     body,
                     decision,
@@ -727,6 +944,8 @@ impl RelayCoordinator {
                         break;
                     }
 
+                    // この参加者は自分の最新発言まで既読とする
+                    last_seen_res_no.insert(recipient.participant_id.clone(), post.res_no);
                     last_post_id = Some(post.post_id.clone());
                     (self.sink)(RelayEvent::PostAdded {
                         post,
@@ -756,12 +975,71 @@ impl RelayCoordinator {
                         break;
                     }
 
-                    prev_speaker_id = recipient.participant_id;
-                    prev_speaker_name = recipient.display_name;
-                    incoming_body = Some(body);
                     current_speaker_id = target_participant_id;
                 }
-                RelayParseOutcome::Stop {
+                TurnNextAction::ModeratorClose {
+                    decision,
+                    detail,
+                    detected_first_line,
+                    body,
+                } => {
+                    let post = match self.store.append_post(NewPostInput {
+                        thread_id: thread_id.clone(),
+                        speaker: recipient.participant_id.clone(),
+                        speaker_name: recipient.display_name.clone(),
+                        target: None,
+                        reply_to_post_id: last_post_id.clone(),
+                        mentions: vec![],
+                        body,
+                        raw_text: reply_text.clone(),
+                        voice_snapshot,
+                        speech_enabled: recipient.permissions.tts_enabled,
+                        prefix_decision: decision.clone(),
+                        detected_first_line,
+                        round,
+                        idempotency_key: None,
+                        is_demo: adapter.is_demo(),
+                        source_kind: adapter.source_kind().to_string(),
+                    }) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Some(tx) = pull_result_tx.take() {
+                                let _ = tx.send(Err(e.clone()));
+                            }
+                            final_reason = StopReason::HostError;
+                            final_sub = Some("storage_write_failed".to_string());
+                            final_possible_sent = false;
+                            final_detail = format!("JSONL 保存に失敗したため停止しました: {}", e);
+                            break;
+                        }
+                    };
+                    if let Some(tx) = pull_result_tx.take() {
+                        let _ = tx.send(Ok(post.clone()));
+                    }
+                    let _ = self.store.append_relay_decision(
+                        &thread_id,
+                        &post.post_id,
+                        post.res_no,
+                        &recipient.participant_id,
+                        &decision,
+                        None,
+                        round,
+                    );
+                    last_seen_res_no.insert(recipient.participant_id.clone(), post.res_no);
+                    (self.sink)(RelayEvent::PostAdded {
+                        post,
+                        participant: recipient.clone(),
+                    });
+                    if (turn_idx + 1) % turns_per_round == 0 {
+                        completed_rounds = round;
+                    }
+                    final_reason = StopReason::ModeratorClosed;
+                    final_sub = Some(decision);
+                    final_possible_sent = false;
+                    final_detail = detail;
+                    break;
+                }
+                TurnNextAction::StopNoPrefix {
                     decision,
                     detail,
                     detected_first_line,
@@ -809,6 +1087,7 @@ impl RelayCoordinator {
                         None,
                         round,
                     );
+                    last_seen_res_no.insert(recipient.participant_id.clone(), post.res_no);
                     (self.sink)(RelayEvent::PostAdded {
                         post,
                         participant: recipient.clone(),
@@ -1062,7 +1341,9 @@ mod tests {
         assert_eq!(detail.posts.len(), 3);
         assert_eq!(detail.posts[0].is_demo, false);
         assert_eq!(detail.posts[0].source_kind, "mascot_mcp");
-        assert_eq!(detail.stopped.as_ref().unwrap().reason, "no_prefix");
+        // 司会（p_muse）が 2 回目に合図なしで締めくくったため moderator_closed で正常終了する
+        assert_eq!(detail.stopped.as_ref().unwrap().reason, "moderator_closed");
+        assert_eq!(detail.meta.moderator_id.as_deref(), Some("p_muse"));
         assert_eq!(detail.stopped.as_ref().unwrap().possible_sent, false);
         assert_eq!(muse_sends.load(Ordering::SeqCst), 2);
         assert_eq!(gemini_sends.load(Ordering::SeqCst), 1);
@@ -1227,7 +1508,7 @@ mod tests {
                 meta4.thread_id.clone(),
                 "3人でおしゃべり".to_string(),
                 "p_mio".to_string(),
-                5,
+                1,
                 |fut| {
                     tokio::spawn(fut);
                 },
@@ -1245,6 +1526,8 @@ mod tests {
         assert_eq!(d4.posts[1].speaker_name, "ヤマト");
         assert_eq!(d4.posts[2].speaker_name, "ラッキー");
         assert_eq!(d4.posts[2].is_demo, false);
+        // 一般参加者が合図なしで返答した場合も司会制では return_to_moderator 扱いとなる
+        assert_eq!(d4.posts[2].prefix_decision, "return_to_moderator");
         assert_eq!(lucky_sends.load(Ordering::SeqCst), 1);
 
         // 5つ目のテスト：3人参加で上限3巡（各3回）なら計9発言（各3回ずつ）回り、2回で止まらないこと
@@ -1487,6 +1770,277 @@ mod tests {
         assert_eq!(
             d7.stopped.as_ref().unwrap().sub_reason.as_deref(),
             Some("max_rounds_reached")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn moderated_broadcast_structured_routing_return_to_moderator_and_moderator_leave_stop() {
+        let dir = PathBuf::from(format!(
+            "{}\\ai_on_stage_mod_test_{}",
+            std::env::temp_dir().display(),
+            Uuid::new_v4()
+        ));
+        let store = ConversationStore::new(dir.join("threads"));
+
+        // 3名の PullTurn 参加者（Alice=司会, Bob, Carol）を登録
+        let mut reg = ParticipantRegistry::new();
+        let mut adp = AdapterStore::new();
+        let mut make_pull = |name: &str| -> String {
+            let p = reg
+                .register_external_hello(
+                    "0.2",
+                    name,
+                    crate::ClientKind::Agent,
+                    ParticipantManifest::default(),
+                )
+                .unwrap();
+            let _ = reg.update_permissions(
+                &p.participant_id,
+                ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: true,
+                    tts_enabled: false,
+                },
+            );
+            adp.insert(
+                p.participant_id.clone(),
+                ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                    participant_id: p.participant_id.clone(),
+                    display_name: name.to_string(),
+                    mascot_enhancement: None,
+                }),
+            );
+            p.participant_id
+        };
+        let alice_id = make_pull("Alice");
+        let bob_id = make_pull("Bob");
+        let carol_id = make_pull("Carol");
+
+        let meta = store
+            .create_thread("司会制ブロードキャストテスト", "stage_relay", vec![], HashMap::new(), 10, json!({}))
+            .unwrap();
+        let reg_arc = Arc::new(Mutex::new(reg));
+        let adp_arc = Arc::new(Mutex::new(adp));
+        let hub = PullTurnHub::new();
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::clone(&reg_arc),
+            Arc::clone(&adp_arc),
+            hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+
+        let a_id = alice_id.clone();
+        let b_id = bob_id.clone();
+        let c_id = carol_id.clone();
+        let hub_a = hub.clone();
+        let alice_task = tokio::spawn(async move {
+            // 1ターン目（司会）: Bob を構造化指名
+            let crate::turn_hub::WaitTurnOutcome::Turn(t1) =
+                hub_a.wait_for_turn(&a_id, 5).await.unwrap()
+            else {
+                panic!("Alice turn 1 expected");
+            };
+            assert!(t1.is_moderator);
+            assert_eq!(t1.moderator_id, a_id);
+            let rx1 = hub_a
+                .submit_turn_reply_with_routing(
+                    &a_id,
+                    &t1.turn_id,
+                    "Bobさん、最初の意見をどうぞ！".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("continue".to_string()),
+                        next_speaker: Some(b_id.clone()),
+                    },
+                )
+                .unwrap();
+            let _ = rx1.await.unwrap().unwrap();
+
+            // 3ターン目（Bob が指名なしで発言 → 自動で司会 Alice へ戻る！）: Carol を指名
+            let crate::turn_hub::WaitTurnOutcome::Turn(t2) =
+                hub_a.wait_for_turn(&a_id, 5).await.unwrap()
+            else {
+                panic!("Alice turn 2 expected");
+            };
+            assert_eq!(t2.unread_posts.len(), 1);
+            assert_eq!(t2.unread_posts[0].speaker, b_id);
+            let rx2 = hub_a
+                .submit_turn_reply_with_routing(
+                    &a_id,
+                    &t2.turn_id,
+                    "ありがとうBobさん。次はCarolさんどうぞ！".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("continue".to_string()),
+                        next_speaker: Some(c_id.clone()),
+                    },
+                )
+                .unwrap();
+            let _ = rx2.await.unwrap().unwrap();
+
+            // 5ターン目（Carol も指名なしで司会へ返却）: 司会が action=close で正常閉会
+            let crate::turn_hub::WaitTurnOutcome::Turn(t3) =
+                hub_a.wait_for_turn(&a_id, 5).await.unwrap()
+            else {
+                panic!("Alice turn 3 expected");
+            };
+            assert_eq!(t3.unread_posts.len(), 1);
+            assert_eq!(t3.unread_posts[0].speaker, c_id);
+            let rx3 = hub_a
+                .submit_turn_reply_with_routing(
+                    &a_id,
+                    &t3.turn_id,
+                    "2人の意見が揃ったので、ここで閉会します！".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("close".to_string()),
+                        next_speaker: None,
+                    },
+                )
+                .unwrap();
+            let _ = rx3.await.unwrap().unwrap();
+        });
+
+        let b_id2 = bob_id.clone();
+        let hub_b = hub.clone();
+        let bob_task = tokio::spawn(async move {
+            let crate::turn_hub::WaitTurnOutcome::Turn(t) =
+                hub_b.wait_for_turn(&b_id2, 5).await.unwrap()
+            else {
+                panic!("Bob turn expected");
+            };
+            assert!(!t.is_moderator);
+            assert_eq!(t.unread_posts.len(), 1);
+            // 指名なし（Prefixなし・next_speakerなし）で発言 → 自動で司会へ戻る
+            let rx = hub_b
+                .submit_turn_reply_with_routing(
+                    &b_id2,
+                    &t.turn_id,
+                    "私はブロードキャスト方式に大賛成だよ。".to_string(),
+                    TurnRoutingDirective::default(),
+                )
+                .unwrap();
+            let _ = rx.await.unwrap().unwrap();
+        });
+
+        let c_id2 = carol_id.clone();
+        let hub_c = hub.clone();
+        let carol_task = tokio::spawn(async move {
+            let crate::turn_hub::WaitTurnOutcome::Turn(t) =
+                hub_c.wait_for_turn(&c_id2, 5).await.unwrap()
+            else {
+                panic!("Carol turn expected");
+            };
+            assert!(!t.is_moderator);
+            // Carol が初起床した時、Alice(1) + Bob(2) + Alice(3) の未読ブロードキャスト3件をまとめて受け取る！
+            assert_eq!(t.unread_posts.len(), 3);
+            let rx = hub_c
+                .submit_turn_reply_with_routing(
+                    &c_id2,
+                    &t.turn_id,
+                    "みんなの発言をまとめて読めたよ、私も賛成！".to_string(),
+                    TurnRoutingDirective::default(),
+                )
+                .unwrap();
+            let _ = rx.await.unwrap().unwrap();
+        });
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "司会制のテスト".to_string(),
+                alice_id.clone(),
+                10,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        alice_task.await.unwrap();
+        bob_task.await.unwrap();
+        carol_task.await.unwrap();
+        for _ in 0..80 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d.posts.len(), 5);
+        assert_eq!(d.meta.moderator_id.as_deref(), Some(alice_id.as_str()));
+        assert_eq!(d.stopped.as_ref().unwrap().reason, "moderator_closed");
+        assert_eq!(d.posts[1].prefix_decision, "return_to_moderator");
+
+        // 2つ目：司会がリレー途中でオフライン（離脱）したら、別AIへ権限移譲せず安全停止すること（Muse案A）
+        let meta2 = store
+            .create_thread("司会離脱安全停止テスト", "stage_relay", vec![], HashMap::new(), 10, json!({}))
+            .unwrap();
+        let a_id2 = alice_id.clone();
+        let b_id3 = bob_id.clone();
+        let hub2 = hub.clone();
+        let reg_drop = Arc::clone(&reg_arc);
+        let t_mod_drop = tokio::spawn(async move {
+            let crate::turn_hub::WaitTurnOutcome::Turn(t1) =
+                hub2.wait_for_turn(&a_id2, 5).await.unwrap()
+            else {
+                panic!("Alice turn expected");
+            };
+            let rx = hub2
+                .submit_turn_reply_with_routing(
+                    &a_id2,
+                    &t1.turn_id,
+                    "Bobさんどうぞ".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("continue".to_string()),
+                        next_speaker: Some(b_id3.clone()),
+                    },
+                )
+                .unwrap();
+            let _ = rx.await.unwrap().unwrap();
+            // 司会 Alice が途中でオフライン（離脱）になる
+            let _ = reg_drop
+                .lock()
+                .unwrap()
+                .update_presence(&a_id2, PresenceState::Offline);
+            // もし Bob のターンが既に配布されていたら 1 回返答し、次ターン先頭で確実に moderator_unavailable 停止させる
+            if let Ok(crate::turn_hub::WaitTurnOutcome::Turn(tb)) =
+                hub2.wait_for_turn(&b_id3, 2).await
+            {
+                if let Ok(rxb) = hub2.submit_turn_reply_with_routing(
+                    &b_id3,
+                    &tb.turn_id,
+                    "司会へ戻すよ".to_string(),
+                    TurnRoutingDirective::default(),
+                ) {
+                    let _ = rxb.await;
+                }
+            }
+        });
+        coord
+            .start_relay(
+                meta2.thread_id.clone(),
+                "司会離脱テスト".to_string(),
+                alice_id.clone(),
+                10,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+        t_mod_drop.await.unwrap();
+        for _ in 0..80 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let d2 = store.load_thread(&meta2.thread_id).unwrap();
+        assert_eq!(
+            d2.stopped.as_ref().unwrap().sub_reason.as_deref(),
+            Some("moderator_unavailable")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
