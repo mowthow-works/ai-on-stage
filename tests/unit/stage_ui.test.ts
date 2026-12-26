@@ -13,6 +13,7 @@ import {
   DEFAULT_HUMAN_ACCENT,
   DEFAULT_HUMAN_AVATAR_URL,
   resolveDefaultAvatar,
+  resolveDefaultAvatarEmotionEffect,
 } from "../../ui/src/stage/defaultAvatar";
 import {
   buildJoinPresetPermissions,
@@ -1040,5 +1041,31 @@ describe("Issue #21 default avatars A/B & voice wave", () => {
     expect(speaking).toHaveLength(7);
     expect(speaking[3]).toBeGreaterThan(speaking[0]);
     expect(speaking[3]).toBeGreaterThan(0.85);
+  });
+
+  it("maps 6 emotions to color, orbit speed, and transient badge symbol while keeping base A/B neutral colors", () => {
+    const humanNeutral = resolveDefaultAvatarEmotionEffect("human", "neutral");
+    expect(humanNeutral.accentColor).toBe(DEFAULT_HUMAN_ACCENT);
+    expect(humanNeutral.badgeSymbol).toBeNull();
+
+    const aiNeutral = resolveDefaultAvatarEmotionEffect("ai", "unknown_tag");
+    expect(aiNeutral.emotion).toBe("neutral");
+    expect(aiNeutral.accentColor).toBe(DEFAULT_AI_ACCENT);
+    expect(aiNeutral.badgeSymbol).toBeNull();
+
+    const happy = resolveDefaultAvatarEmotionEffect("ai", "happy");
+    expect(happy.badgeSymbol).toBe("♪");
+    expect(happy.orbitDurationSec).toBeLessThan(aiNeutral.orbitDurationSec);
+
+    const surprised = resolveDefaultAvatarEmotionEffect("human", "surprised");
+    expect(surprised.badgeSymbol).toBe("!!");
+    expect(surprised.orbitDurationSec).toBeLessThan(happy.orbitDurationSec);
+
+    const sad = resolveDefaultAvatarEmotionEffect("ai", "sad");
+    expect(sad.badgeSymbol).toBe("💧");
+    expect(sad.orbitDurationSec).toBeGreaterThan(aiNeutral.orbitDurationSec);
+
+    expect(resolveDefaultAvatarEmotionEffect("human", "gentle").badgeSymbol).toBe("✦");
+    expect(resolveDefaultAvatarEmotionEffect("ai", "serious").badgeSymbol).toBe("…");
   });
 });

@@ -1,6 +1,13 @@
 import type { Participant } from "../types/stage";
 
 export type DefaultAvatarKind = "human" | "ai";
+export type DefaultAvatarEmotion =
+  | "neutral"
+  | "happy"
+  | "gentle"
+  | "serious"
+  | "surprised"
+  | "sad";
 
 export interface DefaultAvatarSpec {
   kind: DefaultAvatarKind;
@@ -9,10 +16,94 @@ export interface DefaultAvatarSpec {
   waveColor: string;
 }
 
-export const DEFAULT_HUMAN_AVATAR_URL = "/avatars/default-avatar-human.png?v=2";
-export const DEFAULT_AI_AVATAR_URL = "/avatars/default-avatar-ai.png?v=2";
+export interface DefaultAvatarEmotionEffect {
+  emotion: DefaultAvatarEmotion;
+  accentColor: string;
+  waveColor: string;
+  orbitDurationSec: number;
+  badgeSymbol: string | null;
+}
+
+export const DEFAULT_HUMAN_AVATAR_URL = "/avatars/default-avatar-voiceonly-pop.webp?v=1";
+export const DEFAULT_AI_AVATAR_URL = "/avatars/default-avatar-ai-anim.webp?v=2";
 export const DEFAULT_HUMAN_ACCENT = "#38bdf8";
 export const DEFAULT_AI_ACCENT = "#8b5cf6";
+
+export function normalizeDefaultAvatarEmotion(raw: string | null | undefined): DefaultAvatarEmotion {
+  const key = (raw || "").trim().toLowerCase();
+  if (
+    key === "happy" ||
+    key === "gentle" ||
+    key === "serious" ||
+    key === "surprised" ||
+    key === "sad"
+  ) {
+    return key;
+  }
+  return "neutral";
+}
+
+/**
+ * 既定アバター A/B の感情表現 3点セット（色・AI外周リング回転速度・右上感情記号）を解決する。
+ * PoC の調整がしやすいよう、色・周期・記号をこの1関数に集約している。
+ */
+export function resolveDefaultAvatarEmotionEffect(
+  kind: DefaultAvatarKind,
+  rawEmotion: string | null | undefined,
+): DefaultAvatarEmotionEffect {
+  const emotion = normalizeDefaultAvatarEmotion(rawEmotion);
+  switch (emotion) {
+    case "happy":
+      return {
+        emotion,
+        accentColor: "#f3d58d",
+        waveColor: "#f6e0ab",
+        orbitDurationSec: 3.6,
+        badgeSymbol: "♪",
+      };
+    case "gentle":
+      return {
+        emotion,
+        accentColor: "#34d399",
+        waveColor: "#6ee7b7",
+        orbitDurationSec: 7.0,
+        badgeSymbol: "✦",
+      };
+    case "serious":
+      return {
+        emotion,
+        accentColor: "#60a5fa",
+        waveColor: "#93c5fd",
+        orbitDurationSec: 4.5,
+        badgeSymbol: "…",
+      };
+    case "surprised":
+      return {
+        emotion,
+        accentColor: "#22d3ee",
+        waveColor: "#67e8f9",
+        orbitDurationSec: 2.4,
+        badgeSymbol: "!!",
+      };
+    case "sad":
+      return {
+        emotion,
+        accentColor: "#6366f1",
+        waveColor: "#818cf8",
+        orbitDurationSec: 14.0,
+        badgeSymbol: "💧",
+      };
+    case "neutral":
+    default:
+      return {
+        emotion: "neutral",
+        accentColor: kind === "human" ? DEFAULT_HUMAN_ACCENT : DEFAULT_AI_ACCENT,
+        waveColor: kind === "human" ? "#38bdf8" : "#a78bfa",
+        orbitDurationSec: 10.0,
+        badgeSymbol: null,
+      };
+  }
+}
 
 /**
  * 自分の絵（立ち絵・アイコン）を持たない参加者の既定アバター A/B を解決する。

@@ -1616,13 +1616,37 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 }
 
 /* 既定アバター A/B（人間: シアン / AI: 紫、背景透過 PNG を円形枠へ余白なく馴染ませる） */
+.stage-avatar-shell {
+  position: relative;
+  width: 140px;
+  height: 140px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
 .default-avatar-img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
   transform: scale(1.03);
-  transition: filter 0.48s ease, opacity 0.48s ease, transform 0.25s ease;
+  transform-origin: center 75%;
+  transition: filter 0.48s ease, opacity 0.48s ease, transform 0.28s ease;
+}
+
+/* アニメーション WebP 既定アバター（AI / 人間 VOICE ONLY）は外周の縁取り・回転リングが切れないようぴったり収める */
+.stage-card.has-default-avatar .stage-avatar {
+  background: transparent;
+  border-width: 2.5px;
+}
+
+.stage-card.has-default-avatar .default-avatar-img {
+  object-fit: contain;
+  transform: none;
+  transform-origin: center;
 }
 
 .stage-card.has-default-avatar.speaking .stage-avatar {
@@ -1631,6 +1655,183 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
     0 0 0 4px color-mix(in srgb, var(--card-accent, #38bdf8) 62%, transparent),
     0 0 28px color-mix(in srgb, var(--card-accent, #38bdf8) 88%, transparent),
     0 10px 26px rgba(2, 6, 23, 0.55);
+}
+
+/* AI（B）用の独立外周回転リング（中の >_ 記号を回さずに外周だけくるくる回転） */
+.stage-orbit-ring {
+  position: absolute;
+  inset: -11px;
+  width: calc(100% + 22px);
+  height: calc(100% + 22px);
+  pointer-events: none;
+  z-index: 4;
+  animation: default-orbit-spin var(--orbit-duration, 10s) linear infinite;
+  transition: opacity 0.35s ease;
+}
+
+.stage-orbit-arc {
+  stroke: var(--card-accent, #8b5cf6);
+  stroke-linecap: round;
+  transition: stroke 0.35s ease;
+}
+
+.stage-orbit-arc-primary {
+  stroke-width: 2.2;
+  stroke-dasharray: 92 375;
+  opacity: 0.9;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--card-accent, #8b5cf6) 80%, transparent));
+}
+
+.stage-orbit-arc-secondary {
+  stroke-width: 1.5;
+  stroke-dasharray: 42 425;
+  stroke-dashoffset: -232;
+  opacity: 0.62;
+}
+
+.stage-orbit-dot {
+  fill: var(--wave-color, var(--card-accent, #a78bfa));
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--card-accent, #8b5cf6) 90%, transparent));
+  transition: fill 0.35s ease;
+}
+
+.stage-orbit-dot-sub {
+  opacity: 0.72;
+}
+
+.stage-card.has-default-avatar.speaking .stage-orbit-arc-primary {
+  stroke-width: 2.8;
+  opacity: 1;
+}
+
+.stage-card[data-visual-state="spectating"] .stage-orbit-ring {
+  opacity: 0.35;
+}
+
+.stage-card[data-visual-state="offline"] .stage-orbit-ring {
+  opacity: 0;
+  animation-play-state: paused;
+}
+
+@keyframes default-orbit-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* 人型シルエット（A）の感情別・姿勢＆重心モーション（顔を描かずに感情を表現） */
+.stage-card.has-default-avatar[data-default-avatar-kind="human"][data-emotion="neutral"] .default-avatar-img {
+  animation: human-pose-breathe 5.2s ease-in-out infinite;
+}
+
+.stage-card.has-default-avatar[data-default-avatar-kind="human"][data-emotion="happy"] .default-avatar-img {
+  animation: human-pose-happy 0.72s ease-in-out infinite;
+}
+
+.stage-card.has-default-avatar[data-default-avatar-kind="human"][data-emotion="gentle"] .default-avatar-img {
+  animation: human-pose-gentle 2.8s ease-in-out infinite;
+}
+
+.stage-card.has-default-avatar[data-default-avatar-kind="human"][data-emotion="surprised"] .default-avatar-img {
+  animation: human-pose-surprised 0.62s ease-out infinite;
+}
+
+.stage-card.has-default-avatar[data-default-avatar-kind="human"][data-emotion="serious"] .default-avatar-img {
+  animation: human-pose-serious 1.8s ease-in-out infinite;
+}
+
+.stage-card.has-default-avatar[data-default-avatar-kind="human"][data-emotion="sad"] .default-avatar-img {
+  animation: human-pose-sad 2.6s ease-in-out infinite;
+}
+
+.stage-card.has-default-avatar[data-visual-state="offline"] .default-avatar-img {
+  animation: none !important;
+}
+
+@keyframes human-pose-breathe {
+  0%, 100% { transform: scale(1.03) translateY(0); }
+  50% { transform: scale(1.04) translateY(-1.5px); }
+}
+
+@keyframes human-pose-happy {
+  0%, 100% { transform: scale(1.03) translateY(0) rotate(0deg); }
+  35% { transform: scale(1.06) translateY(-5px) rotate(-2deg); }
+  70% { transform: scale(1.04) translateY(-2px) rotate(2deg); }
+}
+
+@keyframes human-pose-gentle {
+  0%, 100% { transform: scale(1.03) translateY(0) rotate(-1.4deg); }
+  50% { transform: scale(1.045) translateY(-3px) rotate(1.4deg); }
+}
+
+@keyframes human-pose-surprised {
+  0% { transform: scale(1.03) translateY(0); }
+  25% { transform: scale(1.08) translateY(-7px); }
+  60% { transform: scale(1.02) translateY(1px); }
+  100% { transform: scale(1.03) translateY(0); }
+}
+
+@keyframes human-pose-serious {
+  0%, 100% { transform: scale(1.04) translateY(1px); }
+  50% { transform: scale(1.055) translateY(0); }
+}
+
+@keyframes human-pose-sad {
+  0%, 100% { transform: scale(1.01) translateY(4px) rotate(-1deg); }
+  50% { transform: scale(1.0) translateY(6.5px) rotate(0.5deg); }
+}
+
+/* 右上の感情記号バッジ（常時出さず、ふわっと出て 2.4 秒で自然に消える） */
+.stage-emotion-badge {
+  position: absolute;
+  top: -6px;
+  right: -8px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1;
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1.5px solid var(--card-accent, #38bdf8);
+  box-shadow:
+    0 4px 12px rgba(2, 6, 23, 0.45),
+    0 0 12px color-mix(in srgb, var(--card-accent, #38bdf8) 65%, transparent);
+  opacity: 0;
+  transform: translateY(6px) scale(0.72);
+  pointer-events: none;
+  z-index: 6;
+}
+
+.stage-emotion-badge.is-pop {
+  animation: emotion-badge-pop 2.4s ease-out forwards;
+}
+
+@keyframes emotion-badge-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.65);
+  }
+  14% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.08);
+  }
+  26% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  74% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.88);
+  }
 }
 
 /* 既定アバター用の音声波形バー（リップシンク画像の代わりに発話中だけアニメーション表示） */
