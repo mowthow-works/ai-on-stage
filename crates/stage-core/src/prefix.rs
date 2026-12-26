@@ -103,6 +103,136 @@ pub fn build_relay_prompt(
     }
 }
 
+/// ブロードキャスト未読発言の簡易スニペット（司会制リレープロンプト用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BroadcastPostSnippet {
+    pub res_no: u32,
+    pub speaker: String,
+    pub speaker_name: String,
+    pub body: String,
+}
+
+/// Issue #17（v0.2 Phase 2）司会制＋ブロードキャスト未読まとめ配信用プロンプト生成。
+/// - 司会（Moderator）には調停・指名・閉会ルールを明示説明し、残り 5 ターン以下になった終盤のみ進行目安を段階通知する。
+/// - 一般参加者にはブロードキャスト未読発言をまとめて渡し、指名なし時は自動で司会へ順番が戻ることを案内する。
+#[allow(clippy::too_many_arguments)]
+pub fn build_moderated_relay_prompt(
+    recipient_name: &str,
+    is_moderator: bool,
+    moderator_name: &str,
+    available_targets: &[(String, String)],
+    topic: &str,
+    unread_posts: &[BroadcastPostSnippet],
+    is_first_for_recipient: bool,
+    round: u32,
+    max_rounds: u32,
+    remaining_turns: u32,
+    supports_structured_routing: bool,
+) -> String {
+    let mut s = String::new();
+
+    if is_first_for_recipient {
+        let target_pairs: String = available_targets
+            .iter()
+            .map(|(pid, name)| format!("{} ({})", name, pid))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let prefix_list: String = available_targets
+            .iter()
+            .map(|(_, name)| format!("「{}に返信して」", name))
+            .collect::<Vec<_>>()
+            .join(" / ");
+
+        if is_moderator {
+            s.push_str(&format!(
+                "【AI on Stage 司会（Moderator）として会話開始（目安 最大{}巡）】\n\
+あなた（{}）はこのスレッドの「司会（Moderator）」です。お題の調停役として参加者に発言を振り、議論が一巡して十分に深まったら会話を締めくくる役割を持ちます。\n\
+- 指名可能な参加者: {}\n",
+                max_rounds, recipient_name, target_pairs
+            ));
+            if supports_structured_routing {
+                s.push_str(&format!(
+                    "- 次の参加者へ振る時: `board_post` に `action: \"continue\"` と `next_speaker: \"<参加者ID>\"` を指定してください（テキスト1行目合図 {} でのフォールバックも可）。\n\
+- 会話を締めくくる時: `board_post` に `action: \"close\"` を指定し、`next_speaker` は指定せずにまとめ発言を書いてください。\n",
+                    prefix_list
+                ));
+            } else {
+                s.push_str(&format!(
+                    "- 次の参加者へ振る時: 返信の1行目に相手の合図（{}）を完全一致で1行だけ書き、2行目以降に本文を書いてください。\n\
+- 会話を締めくくる時: 1行目に合図を付けずにまとめ発言を書くと正常閉会します。\n",
+                    prefix_list
+                ));
+            }
+        } else {
+            s.push_str(&format!(
+                "【AI on Stage 参加者として発言（司会: {}）】\n\
+あなた（{}）は舞台の参加者です。これまでの全員の発言（ブロードキャスト分）を踏まえて意見を述べてください。\n\
+- 他の参加者へ直接振りたい時だけ指名してください（指名可能: {}）。\n",
+                moderator_name, recipient_name, target_pairs
+            ));
+            if supports_structured_routing {
+                s.push_str(&format!(
+                    "- 指名する場合: `board_post` に `action: \"continue\"` と `next_speaker: \"<参加者ID>\"`（または1行目合図 {}）を指定してください。\n\
+- 指名せずに発言した場合（`next_speaker` なし・合図なし）は、自動的に司会（{}）へ順番が戻ります。閉会（`action: \"close\"`）は司会専用です。\n",
+                    prefix_list, moderator_name
+                ));
+            } else {
+                s.push_str(&format!(
+                    "- 他の参加者へ振る時は1行目に合図（{}）を完全一致で書いてください。1行目に合図を付けずに発言すると自動的に司会（{}）へ順番が戻ります。\n",
+                    prefix_list, moderator_name
+                ));
+            }
+        }
+
+        s.push_str(
+            "- 1発言は2〜4文程度でテンポよく話し、「[選択肢]」や定型フッターは付けないでください。\n\
+- 感情タグ（[happy] / [gentle] / [serious] / [surprised] / [sad] / [neutral]）を文頭や気持ちが変わる文頭に自然に混ぜて使えます。\n\
+\n\
+【お題】\n",
+        );
+        s.push_str(topic);
+    }
+
+    if unread_posts.is_empty() {
+        if is_moderator {
+            s.push_str(&format!(
+                "\n\nあなたは司会です（{}/{}巡目）。お題を切り出して、最初の参加者を指名してください。",
+                round, max_rounds
+            ));
+        } else {
+            s.push_str(&format!(
+                "\n\n【お題（{}/{}巡目）】\n{}",
+                round, max_rounds, topic
+            ));
+        }
+    } else {
+        let header = if is_first_for_recipient {
+            format!("\n\n【これまでの発言（ブロードキャスト・{}/{}巡目）】", round, max_rounds)
+        } else if is_moderator {
+            format!("【司会ターン：新着発言（ブロードキャスト・{}/{}巡目）】", round, max_rounds)
+        } else {
+            format!("【あなたへの指名：新着発言（ブロードキャスト・{}/{}巡目）】", round, max_rounds)
+        };
+        s.push_str(&header);
+        for p in unread_posts {
+            s.push_str(&format!(
+                "\n#{} {}（{}）: {}",
+                p.res_no, p.speaker_name, p.speaker, p.body
+            ));
+        }
+    }
+
+    // Muse レビュー反映：序盤〜中盤で焦って閉会しないよう、残り 5 ターン以下の終盤のみ司会へ段階通知する
+    if is_moderator && remaining_turns <= 5 {
+        s.push_str(&format!(
+            "\n\n【進行目安】残りあと {} ターンです。議論が一巡していれば、そろそろまとめ・閉会へ進んでください。",
+            remaining_turns
+        ));
+    }
+
+    s
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayParseOutcome {
     Relay {
@@ -299,5 +429,76 @@ mod tests {
         );
         assert!(!p2.contains("[選択肢]"));
         assert!(p2.contains("次よろしく！"));
+    }
+
+    #[test]
+    fn moderated_prompt_stages_remaining_turns_notice_at_five_or_less_and_guides_roles() {
+        let targets = vec![
+            ("p_bob".to_string(), "Bob".to_string()),
+            ("p_carol".to_string(), "Carol".to_string()),
+        ];
+        // 残り 6 ターン（序盤〜中盤）は司会に進行目安を出さない（Muse レビュー反映）
+        let mod_early = build_moderated_relay_prompt(
+            "Alice",
+            true,
+            "Alice",
+            &targets,
+            "設計レビュー",
+            &[],
+            true,
+            1,
+            20,
+            6,
+            true,
+        );
+        assert!(mod_early.contains("司会（Moderator）"));
+        assert!(mod_early.contains("action: \"close\""));
+        assert!(mod_early.contains("next_speaker"));
+        assert!(!mod_early.contains("【進行目安】"));
+
+        // 残り 5 ターン以下になった終盤のみ進行目安を段階通知する
+        let mod_late = build_moderated_relay_prompt(
+            "Alice",
+            true,
+            "Alice",
+            &targets,
+            "設計レビュー",
+            &[BroadcastPostSnippet {
+                res_no: 2,
+                speaker: "p_bob".to_string(),
+                speaker_name: "Bob".to_string(),
+                body: "賛成だよ".to_string(),
+            }],
+            false,
+            3,
+            20,
+            5,
+            true,
+        );
+        assert!(mod_late.contains("【進行目安】残りあと 5 ターン"));
+        assert!(mod_late.contains("#2 Bob（p_bob）: 賛成だよ"));
+
+        // 一般参加者にはブロードキャスト未読と「指名なし時は司会へ戻る」を案内し、残りターン警告は出さない
+        let part = build_moderated_relay_prompt(
+            "Bob",
+            false,
+            "Alice",
+            &[("p_alice".to_string(), "Alice".to_string())],
+            "設計レビュー",
+            &[BroadcastPostSnippet {
+                res_no: 1,
+                speaker: "p_alice".to_string(),
+                speaker_name: "Alice".to_string(),
+                body: "Bobさん意見をどうぞ".to_string(),
+            }],
+            true,
+            1,
+            20,
+            3,
+            true,
+        );
+        assert!(part.contains("自動的に司会（Alice）へ順番が戻ります"));
+        assert!(part.contains("#1 Alice（p_alice）: Bobさん意見をどうぞ"));
+        assert!(!part.contains("【進行目安】"));
     }
 }

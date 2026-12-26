@@ -129,6 +129,13 @@ docs/                     # 仕様書（protocol-v0.1.md / personal-ai-stage-v0.
 - **外部 MCP 参加者（Codex / Claude 等）の統一強制退出（2 段階確認）**: サイドバーの参加者カードに「🚪 退出」ボタンを統一配置し、誤クリック防止の 2 段階確認（「実行 / キャンセル」）を経て UI・HTTP（`POST /api/v1/participants/{id}/kick`、UI 専用トークン必須・`local_demo` は `403` 保護）から安全に強制退出可能。実行時は旧 `session_id` 即時失効・待機中 `board_wait_for_turn` 即時解除・JSONL へ `left`/`offline` 記録を行う
 - **スレッド作成＆リレー開始の 1 アクション化と上限 20 / 50 化**: 左サイドバー主ボタンを「▶ 会話を始める」（作成して即リレー開始）へ一本化し、リレー可能参加者が 2 名未満のときは「＋ スレッド作成（参加待ち）」へ自動切替（控えめな「開始せずスレッドだけ作成」リンクも併設、既存スレッド再開はトップバーの「▶ リレー開始 / 再開」に役割分離）。リレー上限は既定 **20 回**・最大 **50 回** へ引き上げ、左サイドバーでは折りたたみ詳細設定に収納
 
+## Issue #17（v0.2 Phase 2：司会（Moderator）制・ブロードキャスト指名ルーティング・途中参加 JSON 取得）の機能
+
+- **「先攻」→「司会（Moderator）」移行と役割説明（非破壊 JSONL 互換）**: スレッド作成・リレー開始の指定を「司会」へ移行し、追記専用 `moderator_assigned` イベントで `thread_meta.moderator_id` を永続化（旧 JSONL ログも非破壊で読み込み・振り返り再生可能）。トップバーの司会ピル（`🎙 司会: 〇〇`）と舞台カードの `🎙 司会` バッジで現在の司会を明示し、司会向けプロンプトでは調停・指名・閉会ルールを説明しつつ、残り 5 ターン以下になった終盤のみ進行目安を段階通知する
+- **ブロードキャスト未読まとめ配信＋構造化指名ルーティング**: 参加者ごとの既読連番を追跡し、指名されて起床した参加者へ前回以降の全員の新着発言を `unread_posts` としてまとめて配信（トークン消費を最小化しつつ文脈共有）。`board_post` に構造化フィールド `action`（`"continue"` / `"close"`）と `next_speaker`（`participant_id`）を追加し、受付時点で司会権限（`close` は司会専用・`next_speaker` 指定不可、`continue` は司会なら `next_speaker` 必須）・指名先のオンライン＆リレー可能状態を厳格検証（テキスト専用マスコット向けには従来の 1 行目厳密 Prefix パースをフォールバック維持）
+- **一般参加者指名なしの司会返却・司会閉会・司会離脱安全停止・遅延投稿遮断**: 一般参加者が指名なしで発言すると自動で司会へ順番を戻し（`return_to_moderator`）、終了権限を司会（`moderator_closed`・緑色の `🏁 閉会` バナー）・人間停止・ターン上限へ集約。司会が途中離脱・強制退出した場合は他 AI へ勝手に移譲せず安全停止（`moderator_unavailable`）し、人間停止時は全アクティブ `turn_id` を即時無効化して後から届いた書きかけの `board_post` を `TURN_CANCELLED` で遮断する
+- **途中参加時の過去ログ JSON 取得＆連番カーソル差分**: `board_join` へ任意オプション `include_history`（既定 `false`）・`history_thread_id`・`history_limit`（既定 20 / 上限 100）・`history_since_res_no` を追加し、希望時のみ `history`（`posts`, `latest_res_no`, `latest_seq`, `next_cursor`, `has_more`）を同梱。`board_read_thread` も `after_res_no` / `since_seq` 両対応と `latest_res_no` / `latest_seq` 返却を備え、履歴取得中の新着取りこぼしを防止
+
 ## 音声エンジン（`chibi-tts` 初回取得と失敗時挙動）
 
 - **取得元と容量**: 初回起動時に `chibi-runtime` が Hugging Face から `chibi-tts`（int4・約 3.1MB）および `chibi-yomi`（int4・約 6.8MB＋辞書）の計 **約 10MB** を自動取得します（ライセンス: Apache-2.0）。

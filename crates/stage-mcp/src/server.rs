@@ -4,7 +4,7 @@ use crate::{
     BoardPostRequest, BoardReadPostRequest, BoardReadThreadRequest, BoardRetractPostRequest,
     BoardSearchRequest, BoardWaitForTurnRequest, ProtocolError, DEFAULT_MCP_PORT, ERR_FORBIDDEN,
     ERR_INVALID_REQUEST, ERR_NOT_FOUND, ERR_POST_APPROVAL_REQUIRED,
-    ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED, ERR_SESSION_NOT_FOUND,
+    ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED, ERR_SESSION_NOT_FOUND, ERR_TURN_CANCELLED,
     MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION, STAGE_UNTRUSTED_DATA_NOTICE,
 };
 use chrono::Local;
@@ -31,7 +31,8 @@ use stage_participants::avatar_cache::{
     MAX_AVATAR_BYTES,
 };
 use stage_participants::turn_hub::{
-    PullTurnHub, WaitTurnOutcome, DEFAULT_WAIT_FOR_TURN_SECS, MAX_WAIT_FOR_TURN_SECS,
+    PullTurnHub, TurnRoutingDirective, TurnSubmitError, WaitTurnOutcome,
+    DEFAULT_WAIT_FOR_TURN_SECS, MAX_WAIT_FOR_TURN_SECS,
 };
 use stage_participants::{
     check_protocol_version, DeclaredCapabilitiesRecord, DeclaredMascotEndpoint, Participant,
@@ -1625,6 +1626,11 @@ async fn dispatch_tool_call(
                 retry_after_secs: None,
             })?;
 
+            let include_history = req.include_history;
+            let history_thread_id = req.history_thread_id.clone();
+            let history_limit = req.history_limit.unwrap_or(20).clamp(1, 100);
+            let history_since_res_no = req.history_since_res_no;
+
             // 任意の静止画アバター（avatar_base64）は登録前にヘッダー先読み検証（fail-closed）
             let validated_avatar_b64 = if let Some(ref raw_b64) = req.avatar_base64 {
                 let trimmed = raw_b64.trim();
@@ -1712,6 +1718,40 @@ async fn dispatch_tool_call(
             }
             (ctx.sink)(McpServerEvent::ParticipantUpdated(participant));
 
+            // 途中参加キャッチアップ：参加者が include_history=true を希望した場合のみ過去ログ JSON と最新連番カーソルを同梱
+            let history_val = if include_history {
+                let target_tid = history_thread_id
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| threads.first().map(|t| t.thread_id.clone()));
+                if let Some(tid) = target_tid {
+                    match ctx
+                        .store
+                        .read_recent_history(&tid, history_since_res_no, history_limit, false)
+                    {
+                        Ok(page) => Some(json!({
+                            "thread_id": page.meta.thread_id,
+                            "title": page.meta.title,
+                            "topic": page.meta.topic,
+                            "moderator_id": page.meta.moderator_id,
+                            "posts": page.posts,
+                            "latest_res_no": page.latest_res_no,
+                            "latest_seq": page.latest_seq,
+                            "next_cursor": page.next_cursor,
+                            "has_more": page.has_more,
+                            "thread_state": page.thread_state,
+                        })),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let active_threads: Vec<Value> = threads
                 .into_iter()
                 .take(10)
@@ -1725,7 +1765,7 @@ async fn dispatch_tool_call(
                 })
                 .collect();
 
-            Ok(json!({
+            let mut out = json!({
                 "stage_protocol_version": resp.stage_protocol_version,
                 "extension_version": resp.extension_version,
                 "session_id": resp.session_id,
@@ -1738,7 +1778,13 @@ async fn dispatch_tool_call(
                 "has_avatar_sprites": resp.has_avatar_sprites,
                 "security_notice": resp.security_notice,
                 "active_threads": active_threads,
-            }))
+            });
+            if let Some(hist) = history_val {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("history".to_string(), hist);
+                }
+            }
+            Ok(out)
         }
         "board_wait_for_turn" => {
             let req: BoardWaitForTurnRequest =
@@ -1795,9 +1841,15 @@ async fn dispatch_tool_call(
                     "topic": prompt.topic,
                     "round": prompt.round,
                     "max_rounds": prompt.max_rounds,
+                    "is_moderator": prompt.is_moderator,
+                    "moderator_id": prompt.moderator_id,
+                    "moderator_name": prompt.moderator_name,
+                    "remaining_turns": prompt.remaining_turns,
                     "prompt": prompt.prompt,
                     "available_targets": prompt.available_targets,
                     "recent_posts": prompt.recent_posts,
+                    "unread_posts": prompt.unread_posts,
+                    "latest_res_no": prompt.latest_res_no,
                     "permissions": latest_participant.permissions,
                     "role": current_role,
                     "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
@@ -2271,17 +2323,142 @@ async fn dispatch_tool_call(
                             retry_after_secs: None,
                         });
                     }
+
+                    // 受付時点でアクティブターンの有効性・司会権限・指名先の参加状態を厳格検証する（Codex 実機助言反映）
+                    let turn_meta = ctx
+                        .turn_hub
+                        .inspect_active_turn(&participant.participant_id, trimmed_turn)
+                        .map_err(|err| match err {
+                            TurnSubmitError::CancelledOrExpired(msg) => ProtocolError {
+                                code: ERR_TURN_CANCELLED.to_string(),
+                                message: msg,
+                                retry_after_secs: None,
+                            },
+                            TurnSubmitError::Invalid(msg) => ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: msg,
+                                retry_after_secs: None,
+                            },
+                        })?;
+
+                    let norm_action = req
+                        .action
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let norm_next = req
+                        .next_speaker
+                        .as_deref()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    if let Some(ref act) = norm_action {
+                        if act != "continue" && act != "close" {
+                            return Err(ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: format!(
+                                    "invalid action '{}': expected 'continue' or 'close'",
+                                    act
+                                ),
+                                retry_after_secs: None,
+                            });
+                        }
+                    }
+
+                    if norm_action.as_deref() == Some("close") {
+                        if !turn_meta.is_moderator {
+                            return Err(ProtocolError {
+                                code: ERR_FORBIDDEN.to_string(),
+                                message: "action='close' は司会（Moderator）のみ実行できます"
+                                    .to_string(),
+                                retry_after_secs: None,
+                            });
+                        }
+                        if norm_next.is_some() {
+                            return Err(ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: "action='close' では next_speaker を指定できません"
+                                    .to_string(),
+                                retry_after_secs: None,
+                            });
+                        }
+                    } else if turn_meta.is_moderator && norm_action.as_deref() == Some("continue") {
+                        if norm_next.is_none() {
+                            return Err(ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: "司会の action='continue' では next_speaker（参加者ID）の指定が必須です"
+                                    .to_string(),
+                                retry_after_secs: None,
+                            });
+                        }
+                    }
+
+                    if let Some(ref target_pid) = norm_next {
+                        if target_pid == &participant.participant_id {
+                            return Err(ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: "自分自身を next_speaker に指名できません".to_string(),
+                                retry_after_secs: None,
+                            });
+                        }
+                        let reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                            code: ERR_INVALID_REQUEST.to_string(),
+                            message: "registry poisoned".to_string(),
+                            retry_after_secs: None,
+                        })?;
+                        let adp = ctx.adapters.lock().map_err(|_| ProtocolError {
+                            code: ERR_INVALID_REQUEST.to_string(),
+                            message: "adapters poisoned".to_string(),
+                            retry_after_secs: None,
+                        })?;
+                        let Some(target_p) = reg.get(target_pid) else {
+                            return Err(ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: format!(
+                                    "next_speaker '{}' は舞台に存在しません",
+                                    target_pid
+                                ),
+                                retry_after_secs: None,
+                            });
+                        };
+                        if target_p.presence == PresenceState::Offline
+                            || !target_p.permissions.can_relay
+                            || !target_p.permissions.can_post
+                            || !adp.has_adapter(target_pid)
+                        {
+                            return Err(ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: format!(
+                                    "next_speaker '{}' ({}) は現在リレー可能（オンライン・投稿/リレー許可）ではありません",
+                                    target_p.display_name, target_pid
+                                ),
+                                retry_after_secs: None,
+                            });
+                        }
+                    }
+
                     let result_rx = ctx
                         .turn_hub
-                        .submit_turn_reply(
+                        .submit_turn_reply_with_routing(
                             &participant.participant_id,
                             trimmed_turn,
                             req.body.clone(),
+                            TurnRoutingDirective {
+                                action: norm_action,
+                                next_speaker: norm_next,
+                            },
                         )
-                        .map_err(|msg| ProtocolError {
-                            code: ERR_INVALID_REQUEST.to_string(),
-                            message: msg,
-                            retry_after_secs: None,
+                        .map_err(|err| match err {
+                            TurnSubmitError::CancelledOrExpired(msg) => ProtocolError {
+                                code: ERR_TURN_CANCELLED.to_string(),
+                                message: msg,
+                                retry_after_secs: None,
+                            },
+                            TurnSubmitError::Invalid(msg) => ProtocolError {
+                                code: ERR_INVALID_REQUEST.to_string(),
+                                message: msg,
+                                retry_after_secs: None,
+                            },
                         })?;
 
                     let post = tokio::time::timeout(Duration::from_secs(10), result_rx)
@@ -2438,7 +2615,13 @@ async fn dispatch_tool_call(
             }
             let page = ctx
                 .store
-                .read_thread_page(&req.thread_id, req.after_res_no, req.limit.unwrap_or(50), false)
+                .read_thread_page_filtered(
+                    &req.thread_id,
+                    req.after_res_no,
+                    req.since_seq,
+                    req.limit.unwrap_or(50),
+                    false,
+                )
                 .map_err(|e| ProtocolError {
                     code: ERR_NOT_FOUND.to_string(),
                     message: e,
@@ -2450,6 +2633,8 @@ async fn dispatch_tool_call(
                 "posts": page.posts,
                 "has_more": page.has_more,
                 "next_cursor": page.next_cursor,
+                "latest_res_no": page.latest_res_no,
+                "latest_seq": page.latest_seq,
                 "thread_state": page.thread_state,
             }))
         }
@@ -2534,7 +2719,11 @@ fn mcp_tool_definitions() -> Value {
                     "voice_hint": { "type": "string", "description": "chibi-tts 既定声ヒント（mio / yamato）" },
                     "avatar_base64": { "type": "string", "description": "任意の静止画立ち絵（PNG/WebP/JPEG, 最大2MB・2048px・4MP）" },
                     "capabilities": { "type": "array", "items": { "type": "string" } },
-                    "manifest": { "type": "object" }
+                    "manifest": { "type": "object" },
+                    "include_history": { "type": "boolean", "description": "途中参加時に過去ログ JSON と最新連番カーソルを取得する場合のみ true（既定 false）" },
+                    "history_thread_id": { "type": "string", "description": "取得対象スレッドID（省略時は最新スレッド）" },
+                    "history_limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "取得件数上限（既定20・最大100）" },
+                    "history_since_res_no": { "type": "integer", "description": "指定連番より後の差分ログのみ取得" }
                 }
             }
         },
@@ -2615,7 +2804,9 @@ fn mcp_tool_definitions() -> Value {
                     "reply_to_post_id": { "type": "string" },
                     "mentions": { "type": "array", "items": { "type": "string" } },
                     "idempotency_key": { "type": "string" },
-                    "turn_id": { "type": "string" }
+                    "turn_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["continue", "close"], "description": "司会制ルーティング指定（continue=次指名、close=司会による閉会）" },
+                    "next_speaker": { "type": "string", "description": "次に発言を指名する参加者の participant_id（司会の continue では必須、close では指定不可）" }
                 }
             }
         },
@@ -2660,6 +2851,7 @@ fn mcp_tool_definitions() -> Value {
                     "session_id": { "type": "string" },
                     "thread_id": { "type": "string" },
                     "after_res_no": { "type": "integer" },
+                    "since_seq": { "type": "integer", "description": "指定イベント seq より後の差分投稿を取得" },
                     "limit": { "type": "integer", "maximum": 100 }
                 }
             }
@@ -4491,6 +4683,456 @@ mod tests {
             McpServerEvent::ParticipantLeft { participant_id, display_name }
                 if participant_id == &codex_pid && display_name == "Codex"
         )));
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2_moderator_validation_turn_cancelled_and_join_history_cursor() {
+        let dir = std::env::temp_dir().join(format!("stage_mcp_p2_{}", Uuid::new_v4()));
+        let store = ConversationStore::new(dir.join("threads"));
+        let meta = store
+            .create_thread(
+                "Phase 2 検証スレッド",
+                "stage_relay",
+                vec![],
+                HashMap::new(),
+                stage_core::DEFAULT_MAX_ROUNDS,
+                json!({}),
+            )
+            .unwrap();
+
+        let registry = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let adapters = Arc::new(Mutex::new(AdapterStore::new()));
+        let turn_hub = PullTurnHub::new();
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&registry),
+            McpServerConfig {
+                preferred_port: 0,
+                info_file_path: None,
+                background_cache_dir: None,
+                avatar_cache_dir: None,
+                scene_layouts_path: None,
+                adapters: Some(Arc::clone(&adapters)),
+                turn_hub: Some(turn_hub.clone()),
+                presence_ttl_secs: 30,
+                pacer_config: RatePacerConfig::disabled_for_test(),
+                demo_mode: false,
+            },
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let host = format!("127.0.0.1:{}", port);
+        let tok = handle.auth_token().to_string();
+
+        // Alice（司会）と Bob（参加者）と OfflineDave を参加させ承認
+        let join_and_approve = |name: &str, online: bool| {
+            let host = host.clone();
+            let tok = tok.clone();
+            let reg = Arc::clone(&registry);
+            let name = name.to_string();
+            async move {
+                let (_, res) = raw_http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    &host,
+                    None,
+                    Some(&tok),
+                    Some(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "board_join",
+                            "arguments": {
+                                "stage_protocol_version": "0.2",
+                                "display_name": name,
+                                "client_kind": "agent"
+                            }
+                        }
+                    })),
+                )
+                .await;
+                let sc = &res["result"]["structuredContent"];
+                // デフォルト include_history=false では history が付かないこと
+                assert!(sc.get("history").is_none());
+                let pid = sc["participant_id"].as_str().unwrap().to_string();
+                let sid = sc["session_id"].as_str().unwrap().to_string();
+                {
+                    let mut r = reg.lock().unwrap();
+                    let _ = r.update_permissions(
+                        &pid,
+                        stage_participants::ParticipantPermissions {
+                            can_read: true,
+                            can_post: true,
+                            can_relay: true,
+                            tts_enabled: false,
+                        },
+                    );
+                    if !online {
+                        let _ = r.update_presence(&pid, PresenceState::Offline);
+                    }
+                }
+                (pid, sid)
+            }
+        };
+
+        let (alice_pid, alice_sid) = join_and_approve("Alice", true).await;
+        let (bob_pid, bob_sid) = join_and_approve("Bob", true).await;
+        let (dave_pid, _dave_sid) = join_and_approve("OfflineDave", false).await;
+
+        // 1. 司会 Alice 向けにアクティブターンを配布し、Codex 助言の受付時バリデーションを全検証
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let hub_bg = turn_hub.clone();
+        let mod_turn_id = "turn_mod_check_1".to_string();
+        let a_pid_c = alice_pid.clone();
+        let b_pid_c = bob_pid.clone();
+        let tid_c = meta.thread_id.clone();
+        let mtid_c = mod_turn_id.clone();
+        let dispatch_task = tokio::spawn(async move {
+            let prompt = stage_participants::turn_hub::PullTurnPrompt {
+                turn_id: mtid_c,
+                thread_id: tid_c,
+                topic: "テスト".to_string(),
+                round: 1,
+                max_rounds: 20,
+                prompt: "司会テスト".to_string(),
+                available_targets: vec![stage_participants::turn_hub::PullTurnTarget {
+                    participant_id: b_pid_c,
+                    display_name: "Bob".to_string(),
+                    reply_prefix: "Bobに返信して".to_string(),
+                }],
+                recent_posts: vec![],
+                is_moderator: true,
+                moderator_id: a_pid_c.clone(),
+                moderator_name: "Alice".to_string(),
+                remaining_turns: 20,
+                unread_posts: vec![],
+                latest_res_no: 0,
+            };
+            hub_bg
+                .dispatch_and_await_reply(
+                    &a_pid_c,
+                    "Alice",
+                    prompt,
+                    Duration::from_secs(10),
+                    stop_rx,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 1a. 司会の continue で next_speaker 未指定 → ERR_INVALID_REQUEST
+        let (_, err_missing_next) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "thread_id": meta.thread_id,
+                        "turn_id": mod_turn_id,
+                        "action": "continue",
+                        "body": "指名なし"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(err_missing_next["result"]["isError"], true);
+        assert_eq!(
+            err_missing_next["result"]["structuredContent"]["code"],
+            ERR_INVALID_REQUEST
+        );
+
+        // 1b. 司会の close に next_speaker 同時指定 → ERR_INVALID_REQUEST
+        let (_, err_close_next) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "thread_id": meta.thread_id,
+                        "turn_id": mod_turn_id,
+                        "action": "close",
+                        "next_speaker": bob_pid,
+                        "body": "矛盾指定"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(err_close_next["result"]["isError"], true);
+        assert_eq!(
+            err_close_next["result"]["structuredContent"]["code"],
+            ERR_INVALID_REQUEST
+        );
+
+        // 1c. オフライン参加者や自分自身を next_speaker 指定 → ERR_INVALID_REQUEST
+        for bad_target in [&dave_pid, &alice_pid] {
+            let (_, err_bad) = raw_http_call(
+                port,
+                "POST",
+                "/mcp",
+                &host,
+                None,
+                Some(&tok),
+                Some(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "board_post",
+                        "arguments": {
+                            "stage_protocol_version": "0.2",
+                            "session_id": alice_sid,
+                            "thread_id": meta.thread_id,
+                            "turn_id": mod_turn_id,
+                            "action": "continue",
+                            "next_speaker": bad_target,
+                            "body": "無効指名"
+                        }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(err_bad["result"]["isError"], true);
+            assert_eq!(
+                err_bad["result"]["structuredContent"]["code"],
+                ERR_INVALID_REQUEST
+            );
+        }
+
+        // 1d. 人間停止（notify_all_stopped）後に遅れて届いた board_post は ERR_TURN_CANCELLED で却下
+        turn_hub.notify_all_stopped("human_stop", "停止しました");
+        let (_, err_cancelled) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": alice_sid,
+                        "thread_id": meta.thread_id,
+                        "turn_id": mod_turn_id,
+                        "action": "close",
+                        "body": "停止後に遅れて届いた書きかけ"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(err_cancelled["result"]["isError"], true);
+        assert_eq!(
+            err_cancelled["result"]["structuredContent"]["code"],
+            ERR_TURN_CANCELLED
+        );
+        let _ = dispatch_task.await;
+
+        // 2. 一般参加者 Bob が action="close" を送ると ERR_FORBIDDEN
+        let (_stop_tx2, stop_rx2) = tokio::sync::watch::channel(false);
+        let hub_bg2 = turn_hub.clone();
+        let b_pid_c2 = bob_pid.clone();
+        let a_pid_c2 = alice_pid.clone();
+        let tid_c2 = meta.thread_id.clone();
+        let bob_turn_id = "turn_bob_check_1".to_string();
+        let btid_c = bob_turn_id.clone();
+        let dispatch_bob = tokio::spawn(async move {
+            let prompt = stage_participants::turn_hub::PullTurnPrompt {
+                turn_id: btid_c,
+                thread_id: tid_c2,
+                topic: "テスト".to_string(),
+                round: 1,
+                max_rounds: 20,
+                prompt: "参加者テスト".to_string(),
+                available_targets: vec![],
+                recent_posts: vec![],
+                is_moderator: false,
+                moderator_id: a_pid_c2,
+                moderator_name: "Alice".to_string(),
+                remaining_turns: 19,
+                unread_posts: vec![],
+                latest_res_no: 0,
+            };
+            hub_bg2
+                .dispatch_and_await_reply(&b_pid_c2, "Bob", prompt, Duration::from_secs(10), stop_rx2)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let (_, err_non_mod_close) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": bob_sid,
+                        "thread_id": meta.thread_id,
+                        "turn_id": bob_turn_id,
+                        "action": "close",
+                        "body": "勝手閉会"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(err_non_mod_close["result"]["isError"], true);
+        assert_eq!(
+            err_non_mod_close["result"]["structuredContent"]["code"],
+            ERR_FORBIDDEN
+        );
+        turn_hub.notify_all_stopped("human_stop", "テスト終了");
+        let _ = dispatch_bob.await;
+
+        // 3. 途中参加の過去ログ JSON 取得＆連番カーソル差分取得（取りこぼしゼロ検証）
+        for idx in 1..=3 {
+            let _ = store.append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: alice_pid.clone(),
+                speaker_name: "Alice".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: format!("過去発言 #{}", idx),
+                raw_text: format!("過去発言 #{}", idx),
+                voice_snapshot: json!({}),
+                speech_enabled: false,
+                prefix_decision: "direct".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mcp_pull".to_string(),
+            });
+        }
+
+        let (_, late_join) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "LateCarol",
+                        "client_kind": "agent",
+                        "include_history": true,
+                        "history_thread_id": meta.thread_id,
+                        "history_limit": 2
+                    }
+                }
+            })),
+        )
+        .await;
+        let carol_sc = &late_join["result"]["structuredContent"];
+        let carol_sid = carol_sc["session_id"].as_str().unwrap().to_string();
+        let hist = &carol_sc["history"];
+        assert_eq!(hist["posts"].as_array().unwrap().len(), 2);
+        assert_eq!(hist["posts"][0]["res_no"], 2);
+        assert_eq!(hist["posts"][1]["res_no"], 3);
+        assert_eq!(hist["latest_res_no"], 3);
+        assert_eq!(hist["next_cursor"], 3);
+        assert_eq!(hist["has_more"], true);
+        let cursor = hist["next_cursor"].as_u64().unwrap();
+
+        // 履歴取得後に新着 4 件目が届く → after_res_no=cursor で 4 件目だけ取りこぼしなく取得できる
+        let _ = store.append_post(NewPostInput {
+            thread_id: meta.thread_id.clone(),
+            speaker: bob_pid.clone(),
+            speaker_name: "Bob".to_string(),
+            target: None,
+            reply_to_post_id: None,
+            mentions: vec![],
+            body: "履歴取得中の新着発言 #4".to_string(),
+            raw_text: "履歴取得中の新着発言 #4".to_string(),
+            voice_snapshot: json!({}),
+            speech_enabled: false,
+            prefix_decision: "direct".to_string(),
+            detected_first_line: String::new(),
+            round: 2,
+            idempotency_key: None,
+            is_demo: false,
+            source_kind: "mcp_pull".to_string(),
+        });
+
+        let (_, diff_read) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_read_thread",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": carol_sid,
+                        "thread_id": meta.thread_id,
+                        "after_res_no": cursor,
+                        "limit": 10
+                    }
+                }
+            })),
+        )
+        .await;
+        let diff_sc = &diff_read["result"]["structuredContent"];
+        assert_eq!(diff_sc["posts"].as_array().unwrap().len(), 1);
+        assert_eq!(diff_sc["posts"][0]["res_no"], 4);
+        assert_eq!(diff_sc["latest_res_no"], 4);
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);

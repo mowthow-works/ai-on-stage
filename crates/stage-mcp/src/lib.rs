@@ -24,6 +24,7 @@ pub const ERR_FORBIDDEN: &str = "FORBIDDEN";
 pub const ERR_RATE_LIMITED: &str = "RATE_LIMITED";
 pub const ERR_SESSION_NOT_FOUND: &str = "SESSION_NOT_FOUND";
 pub const ERR_NOT_FOUND: &str = "NOT_FOUND";
+pub const ERR_TURN_CANCELLED: &str = "TURN_CANCELLED";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardHelloRequest {
@@ -43,6 +44,15 @@ pub struct BoardHelloRequest {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub manifest: ParticipantManifest,
+    /// 途中参加時の過去ログ JSON 取得オプション（既定 false でトークン節約）
+    #[serde(default)]
+    pub include_history: bool,
+    #[serde(default)]
+    pub history_thread_id: Option<String>,
+    #[serde(default)]
+    pub history_limit: Option<usize>,
+    #[serde(default)]
+    pub history_since_res_no: Option<u32>,
 }
 
 pub type BoardJoinRequest = BoardHelloRequest;
@@ -171,6 +181,12 @@ pub struct BoardPostRequest {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub turn_id: Option<String>,
+    /// 司会制・構造化ルーティング（"continue" | "close"）
+    #[serde(default)]
+    pub action: Option<String>,
+    /// 次の発言指名先（participant_id）。司会の continue では必須、close では指定不可。
+    #[serde(default)]
+    pub next_speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +196,8 @@ pub struct BoardReadThreadRequest {
     pub thread_id: String,
     #[serde(default)]
     pub after_res_no: Option<u32>,
+    #[serde(default)]
+    pub since_seq: Option<u64>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -386,6 +404,10 @@ mod tests {
                 avatar_base64: None,
                 capabilities: vec!["read".to_string(), "post".to_string()],
                 manifest: ParticipantManifest::default(),
+                include_history: false,
+                history_thread_id: None,
+                history_limit: None,
+                history_since_res_no: None,
             },
         )
         .unwrap();
@@ -403,6 +425,8 @@ mod tests {
             mentions: vec![],
             idempotency_key: None,
             turn_id: None,
+            action: None,
+            next_speaker: None,
         };
         let err = authorize_board_post(&reg, &post_req).unwrap_err();
         assert_eq!(err.code, ERR_POST_APPROVAL_REQUIRED);
