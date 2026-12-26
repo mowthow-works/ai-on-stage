@@ -25,6 +25,7 @@ use stage_core::stop_reason::StopReason;
 use stage_core::store::{ConversationStore, NewPostInput, PostRecord, StoppedRecord};
 use stage_core::{DEFAULT_MAX_ROUNDS, MAX_MAX_ROUNDS, MIN_MAX_ROUNDS};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -95,6 +96,14 @@ pub type PreTurnLeaseGuard = Arc<
         + Sync,
 >;
 
+/// 前の発言の読み上げ（TTS）完了まで待機するためのフック。
+/// `stop_rx` が true になった場合やタイムアウト時は false を返す。
+pub type SpeechIdleWaiter = Arc<
+    dyn Fn(watch::Receiver<bool>) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct RelayCoordinator {
     store: ConversationStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
@@ -105,6 +114,8 @@ pub struct RelayCoordinator {
     runtime: Arc<Mutex<RelayRuntimeStatus>>,
     stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pre_turn_guard: Arc<Mutex<Option<PreTurnLeaseGuard>>>,
+    speech_waiter: Arc<Mutex<Option<SpeechIdleWaiter>>>,
+    wait_for_speech: Arc<AtomicBool>,
     sink: RelayEventSink,
 }
 
@@ -144,6 +155,8 @@ impl RelayCoordinator {
             runtime: Arc::new(Mutex::new(RelayRuntimeStatus::default())),
             stop_tx: Arc::new(Mutex::new(None)),
             pre_turn_guard: Arc::new(Mutex::new(None)),
+            speech_waiter: Arc::new(Mutex::new(None)),
+            wait_for_speech: Arc::new(AtomicBool::new(true)),
             sink,
         })
     }
@@ -156,6 +169,16 @@ impl RelayCoordinator {
         if let Ok(mut slot) = self.pre_turn_guard.lock() {
             *slot = Some(guard);
         }
+    }
+
+    pub fn set_speech_waiter(&self, waiter: SpeechIdleWaiter) {
+        if let Ok(mut slot) = self.speech_waiter.lock() {
+            *slot = Some(waiter);
+        }
+    }
+
+    pub fn set_wait_for_speech(&self, enabled: bool) {
+        self.wait_for_speech.store(enabled, Ordering::Relaxed);
     }
 
     pub fn status(&self) -> RelayRuntimeStatus {
@@ -1050,6 +1073,34 @@ impl RelayCoordinator {
                             max_rounds, max_turns
                         );
                         break;
+                    }
+
+                    // 鑑賞モード（既定 ON）: 読み上げ完了を待ってから次ターンを配布する
+                    if self.wait_for_speech.load(Ordering::Relaxed) && recipient.permissions.tts_enabled {
+                        let waiter_opt = self.speech_waiter.lock().ok().and_then(|g| g.clone());
+                        if let Some(waiter) = waiter_opt {
+                            let status_snap = if let Ok(mut r) = self.runtime.lock() {
+                                r.phase = "waiting_speech".to_string();
+                                r.active_speaker = Some(recipient.participant_id.clone());
+                                r.active_speaker_name = Some(recipient.display_name.clone());
+                                r.waiting_elapsed_secs = None;
+                                r.cooldown_remaining_secs = None;
+                                Some(r.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(s) = status_snap {
+                                (self.sink)(RelayEvent::Status(s));
+                            }
+                            let _ = waiter(stop_rx.clone()).await;
+                            if *stop_rx.borrow() {
+                                final_reason = StopReason::HumanStop;
+                                final_sub = Some("user_stopped".to_string());
+                                final_possible_sent = false;
+                                final_detail = "停止ボタンによりリレー会話を停止しました".to_string();
+                                break;
+                            }
+                        }
                     }
 
                     current_speaker_id = target_participant_id;
@@ -2303,6 +2354,128 @@ mod tests {
         assert!(d.posts[0].body.contains('\n'));
         assert_eq!(d.stopped.as_ref().unwrap().reason, "moderator_closed");
         assert_eq!(d.meta.moderator_id.as_deref(), Some("p_human"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_waits_for_speech_and_stops_immediately_on_cancel() {
+        let dir = temp_dir("relay_wait_speech");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("鑑賞モードテスト", "stage_demo", vec![], HashMap::new(), 5, serde_json::json!({}))
+            .unwrap();
+
+        let mut reg = ParticipantRegistry::default();
+        let mut p_a = reg.register_human_participant("p_a", "A");
+        p_a.permissions.tts_enabled = true;
+        let _ = reg.update_permissions("p_a", p_a.permissions.clone());
+        let mut p_b = reg.register_human_participant("p_b", "B");
+        p_b.permissions.tts_enabled = true;
+        let _ = reg.update_permissions("p_b", p_b.permissions.clone());
+
+        let turn_hub = PullTurnHub::new();
+        let mut adp = AdapterStore::default();
+        adp.insert(
+            "p_a".to_string(),
+            ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                participant_id: "p_a".to_string(),
+                display_name: "A".to_string(),
+                mascot_enhancement: None,
+            }),
+        );
+        adp.insert(
+            "p_b".to_string(),
+            ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                participant_id: "p_b".to_string(),
+                display_name: "B".to_string(),
+                mascot_enhancement: None,
+            }),
+        );
+
+        let waiter_entered = Arc::new(AtomicBool::new(false));
+        let waiter_entered_cb = Arc::clone(&waiter_entered);
+        let saw_waiting_speech = Arc::new(AtomicBool::new(false));
+        let saw_waiting_speech_cb = Arc::clone(&saw_waiting_speech);
+
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::new(Mutex::new(reg)),
+            Arc::new(Mutex::new(adp)),
+            turn_hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(move |ev| {
+                if let RelayEvent::Status(s) = ev {
+                    if s.phase == "waiting_speech" {
+                        saw_waiting_speech_cb.store(true, Ordering::Relaxed);
+                    }
+                }
+            }),
+        );
+        coord.set_wait_for_speech(true);
+        coord.set_speech_waiter(Arc::new(move |mut stop_rx| {
+            let flag = Arc::clone(&waiter_entered_cb);
+            Box::pin(async move {
+                flag.store(true, Ordering::Relaxed);
+                let _ = stop_rx.changed().await;
+                false
+            })
+        }));
+
+        let hub_a = turn_hub.clone();
+        let task_a = tokio::spawn(async move {
+            let crate::turn_hub::WaitTurnOutcome::Turn(t) =
+                hub_a.wait_for_turn("p_a", 5).await.unwrap()
+            else {
+                panic!("expected turn for p_a");
+            };
+            let rx = hub_a
+                .submit_turn_reply_with_routing(
+                    "p_a",
+                    &t.turn_id,
+                    "{B}\nテスト発言です".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("continue".to_string()),
+                        next_speaker: Some("p_b".to_string()),
+                    },
+                )
+                .unwrap();
+            let _ = rx.await.unwrap().unwrap();
+        });
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "鑑賞モードテスト".to_string(),
+                "p_a".to_string(),
+                5,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        task_a.await.unwrap();
+        for _ in 0..40 {
+            if waiter_entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(waiter_entered.load(Ordering::Relaxed));
+        assert!(saw_waiting_speech.load(Ordering::Relaxed));
+        assert!(coord.is_running());
+
+        assert!(coord.request_stop());
+        for _ in 0..40 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!coord.is_running());
+        let d = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d.stopped.as_ref().unwrap().reason, "human_stop");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

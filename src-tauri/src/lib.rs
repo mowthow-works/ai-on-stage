@@ -483,6 +483,8 @@ pub struct StartRelayPayload {
     #[serde(alias = "moderator_id")]
     pub first_speaker_id: String,
     pub max_rounds: u32,
+    #[serde(default)]
+    pub wait_for_speech: Option<bool>,
 }
 
 fn enqueue_post_speech(
@@ -1509,6 +1511,11 @@ async fn start_relay_conversation(
         verify_mascot_stage_lease_strict(&app, &state.stage_leases, &pid, &name).await?;
     }
 
+    // 鑑賞モード（読み上げ完了を待ってから次ターンへ）：既定 ON
+    state
+        .relay
+        .set_wait_for_speech(payload.wait_for_speech.unwrap_or(true));
+
     state.relay.start_relay(
         payload.thread_id,
         payload.topic,
@@ -2315,6 +2322,14 @@ pub fn run() {
                     }
                 }),
             );
+            let relay_audio_wait = Arc::clone(&audio);
+            relay.set_speech_waiter(Arc::new(move |stop_rx| {
+                let a = Arc::clone(&relay_audio_wait);
+                Box::pin(async move {
+                    a.wait_until_idle(stop_rx, std::time::Duration::from_secs(90))
+                        .await
+                })
+            }));
 
             // 127.0.0.1 限定 掲示板 MCP HTTP サーバー（M2 + Issue #7 統一参加入口）
             let mcp_app = app.handle().clone();

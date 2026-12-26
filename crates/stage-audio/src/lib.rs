@@ -187,6 +187,7 @@ pub struct SpeechOrchestrator {
     timeouts: SpeechTimeouts,
     inner: Arc<Mutex<OrchestratorInner>>,
     notify: Arc<Notify>,
+    idle_notify: Arc<Notify>,
     emit: SpeechEventCallback,
 }
 
@@ -205,6 +206,7 @@ impl SpeechOrchestrator {
             timeouts,
             inner: Arc::new(Mutex::new(init_inner)),
             notify: Arc::new(Notify::new()),
+            idle_notify: Arc::new(Notify::new()),
             emit,
         })
     }
@@ -404,7 +406,49 @@ impl SpeechOrchestrator {
             reason: reason.to_string(),
         }));
         (self.emit)(SpeechUiEvent::Status(status_snap));
+        self.idle_notify.notify_waiters();
         cancelled_count
+    }
+
+    /// 再生中・待機中ともに空（アイドル）かどうかを返す。
+    pub fn is_idle(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.active_speech_id.is_none() && g.queue.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// 読み上げ中・待機キューがすべて完了してアイドルになるまで待機する。
+    /// - すでにアイドルなら即 `true`
+    /// - `stop_rx` が `true` になったら即 `false`
+    /// - `timeout` 経過時は `false`（リレーが詰まらないための安全弁）
+    pub async fn wait_until_idle(
+        &self,
+        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            if *stop_rx.borrow() {
+                return false;
+            }
+            if self.is_idle() {
+                return true;
+            }
+            let notified = self.idle_notify.notified();
+            tokio::select! {
+                _ = notified => {}
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return false;
+                    }
+                }
+                _ = &mut deadline => {
+                    return false;
+                }
+            }
+        }
     }
 
     pub async fn run_worker_loop(self: Arc<Self>) {
@@ -596,7 +640,7 @@ impl SpeechOrchestrator {
     }
 
     fn emit_current_status_clear(&self) {
-        let status_snap = {
+        let (status_snap, became_idle) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
@@ -608,9 +652,13 @@ impl SpeechOrchestrator {
             g.status.speaking_res_no = None;
             g.status.speaking_speaker = None;
             g.status.queue_len = g.queue.len();
-            g.status.clone()
+            let idle = g.queue.is_empty();
+            (g.status.clone(), idle)
         };
         (self.emit)(SpeechUiEvent::Status(status_snap));
+        if became_idle {
+            self.idle_notify.notify_waiters();
+        }
     }
 }
 
@@ -1008,6 +1056,100 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("部分フォールバック"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_until_idle_waits_for_completion_and_cancels_on_stop() {
+        let dir = temp_dir("wait_idle");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("待機テスト", "stage_demo", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        let p1 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "こんにちは。".to_string(),
+                raw_text: "こんにちは。".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: true,
+                prefix_decision: "direct_post".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        let orch = SpeechOrchestrator::start(
+            store.clone(),
+            SpeechTimeouts::default(),
+            Arc::new(|_| {}),
+        );
+
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        assert!(orch.wait_until_idle(stop_rx.clone(), Duration::from_secs(1)).await);
+
+        let sp = orch
+            .enqueue(SpeechEnqueueRequest {
+                thread_id: meta.thread_id.clone(),
+                post_id: p1.post_id.clone(),
+                res_no: p1.res_no,
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                engine: "chibi-tts".to_string(),
+                voice_id: "mio".to_string(),
+                raw_body: "こんにちは。".to_string(),
+                speech_enabled: true,
+            })
+            .unwrap()
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!orch.is_idle());
+
+        let orch_wait = Arc::clone(&orch);
+        let rx_wait = stop_rx.clone();
+        let waiter = tokio::spawn(async move {
+            orch_wait.wait_until_idle(rx_wait, Duration::from_secs(2)).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(orch.report_result(&sp, "completed".to_string(), Some(100), None));
+        assert!(waiter.await.unwrap());
+
+        // stop_rx が true になったら即 false で抜ける
+        let sp2 = orch
+            .enqueue(SpeechEnqueueRequest {
+                thread_id: meta.thread_id.clone(),
+                post_id: p1.post_id.clone(),
+                res_no: p1.res_no,
+                speaker: "p_mio".to_string(),
+                speaker_name: "ミオ".to_string(),
+                engine: "chibi-tts".to_string(),
+                voice_id: "mio".to_string(),
+                raw_body: "もう一度。".to_string(),
+                speech_enabled: true,
+            })
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (stop_tx2, stop_rx2) = tokio::sync::watch::channel(false);
+        let orch_cancel = Arc::clone(&orch);
+        let cancel_waiter = tokio::spawn(async move {
+            orch_cancel.wait_until_idle(stop_rx2, Duration::from_secs(5)).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = stop_tx2.send(true);
+        assert!(!cancel_waiter.await.unwrap());
+        let _ = orch.report_result(&sp2, "cancelled".to_string(), Some(50), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
