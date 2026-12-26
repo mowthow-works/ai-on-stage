@@ -186,6 +186,13 @@ docs/                     # 仕様書（protocol-v0.1.md / personal-ai-stage-v0.
 - **画面共有配慮の表示とワンクリック導線**: トースト上はユーザー名露出を防ぐため「フォルダ名 / ファイル名」のみを表示し、`🌐 ブラウザで開く`・`📁 フォルダを開く`（エクスプローラーで該当ファイル選択表示）・`📋 パスをコピー` の 3 ボタンから即座に操作できます
 - **安全な許可境界（fail-closed）**: ブラウザ表示・フォルダ表示の Rust コマンドは、そのセッション内で `export_thread_html` が実際に書き出した正規化済み `.html` パス allowlist のみを受け付け、任意ファイルや実行ファイルの起動を構造的に防ぎます
 
+## Issue #29（ローカル CPU 音声拡張：`nyosegawa/irodori-cpu` 連携）の機能
+
+- **既定 `chibi-tts` 維持＋自動フォールバック**: ゼロセットアップの `chibi-tts` を既定のまま維持しつつ、ローカル（WSL2 等）で起動した `nyosegawa/irodori-cpu`（`http://127.0.0.1:8080`・loopback 限定・SSRF 防止）へ接続可能。未起動・エラー時は自動で `chibi-tts` へフォールバックし、会話を止めません
+- **参加者ごとの声設定（永続化）**: 左サイドバー各参加者カードの `🎙 声` ボタンから `chibi-tts` / `irodori-cpu` を切替可能。`irodori-cpu` 選択時は v5 仕様に沿い、**参照音声（`.voice.gguf`）** または **Voice Caption（文章で声質指定）** を排他選択でき、設定は `%LOCALAPPDATA%\AIonStage\voice_prefs.json` へ永続保存されます
+- **感情タグ連動＆リップシンク波形**: 6 感情タグを日本語の `instructions` へ自動変換し、合成 WAV から既存の `ChibiSpeechPlayer` で発話リング・7 本音声波形バー・鑑賞モード同期まで一貫動作します
+- **初回セットアップ＆WSL2 疎通ガイド**: 左サイドバー「🎙 ローカルCPU音声（irodori-cpu・任意）」カード内に、接続テスト・WSL2 `127.0.0.1` 到達不可時の案内・モデル取得＆`.voice.gguf` 作成コマンドのコピー導線を備えています
+
 ## 音声エンジン（`chibi-tts` 初回取得と失敗時挙動）
 
 - **取得元と容量**: 初回起動時に `chibi-runtime` が Hugging Face から `chibi-tts`（int4・約 3.1MB）および `chibi-yomi`（int4・約 6.8MB＋辞書）の計 **約 10MB** を自動取得します（ライセンス: Apache-2.0）。

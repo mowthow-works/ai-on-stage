@@ -102,6 +102,7 @@ import type {
   ExportHtmlSummary,
   ImportedStageManifest,
   InitialStateResponse,
+  IrodoriCpuProbeResult,
   LogDrawerPlacement,
   LogPanelLayout,
   LogPanelMode,
@@ -109,6 +110,7 @@ import type {
   McpPublicStatus,
   Participant,
   ParticipantPermissions,
+  ParticipantVoicePref,
   PostApprovalRequestEvent,
   PostRecord,
   PostRetractedRecord,
@@ -130,6 +132,7 @@ import type {
   ThreadSummary,
   TimelineCue,
   UiBridgeInfo,
+  VoicePrefsState,
 } from "./types/stage";
 
 export function escapeHtml(str: string): string {
@@ -218,6 +221,10 @@ interface UiState {
   avatarSprites: Map<string, { revision: string; sprites: AvatarSpriteDataUrl[] }>;
   customAvatars: Map<string, CustomAvatarInfo>;
   pendingCustomAvatarParticipantId: string | null;
+  voicePrefs: VoicePrefsState | null;
+  irodoriProbe: IrodoriCpuProbeResult | null;
+  participantVoicePrefs: Map<string, ParticipantVoicePref>;
+  openVoicePanelParticipantId: string | null;
   renderedStageKey: string;
   latestAddedPostId: string | null;
   replay: ReplayUiState;
@@ -350,6 +357,10 @@ const state: UiState = {
   avatarSprites: new Map(),
   customAvatars: new Map(),
   pendingCustomAvatarParticipantId: null,
+  voicePrefs: null,
+  irodoriProbe: null,
+  participantVoicePrefs: new Map(),
+  openVoicePanelParticipantId: null,
   renderedStageKey: "",
   latestAddedPostId: null,
   replay: {
@@ -459,6 +470,14 @@ const els = {
   mascotConnectDetails: document.getElementById("mascot-connect-details") as HTMLDetailsElement,
   nearbyMascotsList: document.getElementById("nearby-mascots-list") as HTMLElement,
   btnRefreshNearbyMascots: document.getElementById("btn-refresh-nearby-mascots") as HTMLButtonElement,
+  irodoriEndpointInput: document.getElementById("irodori-endpoint-input") as HTMLInputElement,
+  irodoriModelInput: document.getElementById("irodori-model-input") as HTMLInputElement,
+  btnSaveIrodoriConfig: document.getElementById("btn-save-irodori-config") as HTMLButtonElement,
+  btnProbeIrodori: document.getElementById("btn-probe-irodori") as HTMLButtonElement,
+  irodoriStatusBox: document.getElementById("irodori-status-box") as HTMLElement,
+  btnCopyIrodoriInstall: document.getElementById("btn-copy-irodori-install") as HTMLButtonElement,
+  btnCopyIrodoriVoice: document.getElementById("btn-copy-irodori-voice") as HTMLButtonElement,
+  btnCopyIrodoriServe: document.getElementById("btn-copy-irodori-serve") as HTMLButtonElement,
   btnConnectMascot: document.getElementById("btn-connect-mascot") as HTMLButtonElement,
   mascotError: document.getElementById("mascot-error") as HTMLElement,
   mascotAdapterList: document.getElementById("mascot-adapter-list") as HTMLElement,
@@ -680,7 +699,14 @@ const speechPlayer = new ChibiSpeechPlayer({
   onSpeechEnd(speakerId, cancelled) {
     scheduleEmotionNeutralReset(speakerId, cancelled);
   },
-  async onRenderMascotSpeech(speakerId, text, emotion) {
+  async onRenderMascotSpeech(speakerId, text, emotion, engine) {
+    if (engine === "irodori_cpu") {
+      return invoke<RenderedMascotSpeech>("render_irodori_cpu_speech", {
+        participantId: speakerId,
+        text,
+        emotion,
+      });
+    }
     return invoke<RenderedMascotSpeech>("render_mascot_speech", {
       participantId: speakerId,
       text,
@@ -2090,7 +2116,16 @@ function renderParticipantsSidebar(): void {
     const canKick = p.client_kind !== "local_demo";
     const isKickConfirming = canKick && state.pendingKickParticipantId === p.participant_id;
     const hasCustomAvatar = state.customAvatars.has(p.participant_id);
+    const voicePref = state.participantVoicePrefs.get(p.participant_id);
+    const isIrodoriActive =
+      p.manifest.voice_engine === "irodori_cpu" || voicePref?.engine === "irodori_cpu";
+    const isVoicePanelOpen = state.openVoicePanelParticipantId === p.participant_id;
+    const canConfigureIrodori = !p.manifest.supports_render_voice;
+    const voiceBtnHtml = canConfigureIrodori
+      ? `<button type="button" class="btn-mini btn-voice-pref${isIrodoriActive ? " active" : ""}" data-toggle-voice-panel="${escapeHtml(p.participant_id)}" title="参加者の音声エンジン（chibi-tts / ローカルCPU irodori-cpu）を設定します">🎙 声${isIrodoriActive ? "★" : ""}</button>`
+      : "";
     const customAvatarBtnsHtml = `
+      ${voiceBtnHtml}
       <button type="button" class="btn-mini btn-custom-avatar" data-set-custom-avatar="${escapeHtml(p.participant_id)}" title="カスタムアバター画像（PNG / WebP / JPG・最大4MB）を設定・差し替えます">🖼 画像</button>
       ${
         hasCustomAvatar
@@ -2098,6 +2133,10 @@ function renderParticipantsSidebar(): void {
           : ""
       }
     `;
+    const voicePanelHtml =
+      canConfigureIrodori && isVoicePanelOpen
+        ? renderParticipantVoicePanelHtml(p, voicePref)
+        : "";
     const kickBtnHtml = `<div class="participant-row-actions">
       ${customAvatarBtnsHtml}
       ${
@@ -2128,6 +2167,7 @@ function renderParticipantsSidebar(): void {
         ${kickBtnHtml}
       </div>
       ${kickConfirmHtml}
+      ${voicePanelHtml}
       ${capRowHtml}
       ${permsRowHtml}
     `;
@@ -2339,6 +2379,134 @@ function updateStageStatusOnly(): void {
   }
 }
 
+function renderParticipantVoicePanelHtml(
+  p: Participant,
+  pref?: ParticipantVoicePref,
+): string {
+  const engine = pref?.engine === "irodori_cpu" ? "irodori_cpu" : "chibi-tts";
+  const mode = pref?.mode === "voice_caption" ? "voice_caption" : "reference_voice";
+  const voiceName = pref?.voice_name ?? "";
+  const voiceCaption = pref?.voice_caption ?? "";
+  const probedVoices = state.irodoriProbe?.voices ?? [];
+  const vcSupported = state.irodoriProbe ? state.irodoriProbe.supports_voice_caption : true;
+  const voiceOptionsHtml = [
+    `<option value="">（サーバー既定 / none）</option>`,
+    ...probedVoices.map(
+      (v) =>
+        `<option value="${escapeHtml(v)}" ${v === voiceName ? "selected" : ""}>${escapeHtml(v)}</option>`,
+    ),
+  ].join("");
+
+  return `
+    <div class="voice-pref-panel" data-voice-panel-for="${escapeHtml(p.participant_id)}">
+      <div class="voice-pref-row">
+        <label class="voice-pref-label">音声エンジン
+          <select class="voice-pref-engine" data-voice-engine-select="${escapeHtml(p.participant_id)}">
+            <option value="chibi-tts" ${engine === "chibi-tts" ? "selected" : ""}>chibi-tts（既定・軽量）</option>
+            <option value="irodori_cpu" ${engine === "irodori_cpu" ? "selected" : ""}>irodori-cpu（ローカルCPU）</option>
+          </select>
+        </label>
+      </div>
+      <div class="voice-pref-irodori-fields${engine === "irodori_cpu" ? "" : " hidden"}">
+        <div class="voice-pref-mode-row">
+          <label class="toggle-inline">
+            <input type="radio" name="vmode_${escapeHtml(p.participant_id)}" value="reference_voice" ${mode === "reference_voice" ? "checked" : ""}>
+            <span>参照音声 (.voice.gguf)</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="radio" name="vmode_${escapeHtml(p.participant_id)}" value="voice_caption" ${mode === "voice_caption" ? "checked" : ""}>
+            <span>Voice Caption</span>
+          </label>
+        </div>
+        <div class="voice-pref-ref-box${mode === "reference_voice" ? "" : " hidden"}">
+          ${
+            probedVoices.length > 0
+              ? `<select class="voice-pref-voice-select">${voiceOptionsHtml}</select>`
+              : ""
+          }
+          <input type="text" class="voice-pref-voice-input" value="${escapeHtml(voiceName)}" placeholder="声名（例: me / me.voice.gguf / 空欄でnone）" maxlength="128">
+        </div>
+        <div class="voice-pref-caption-box${mode === "voice_caption" ? "" : " hidden"}">
+          <input type="text" class="voice-pref-caption-input" value="${escapeHtml(voiceCaption)}" placeholder="例: 落ち着いた低めの男性の声、明瞭に" maxlength="240">
+          ${
+            !vcSupported
+              ? `<div class="voice-pref-warn">※ 接続中モデル（v5-mf 等）は Voice Caption 非対応の可能性があります（pdd4 / v5 を推奨）。</div>`
+              : ""
+          }
+        </div>
+      </div>
+      <div class="voice-pref-actions">
+        <button type="button" class="btn-mini btn-voice-save" data-save-voice-pref="${escapeHtml(p.participant_id)}">💾 声設定を保存</button>
+        <button type="button" class="btn-mini" data-close-voice-panel="${escapeHtml(p.participant_id)}">閉じる</button>
+      </div>
+    </div>
+  `;
+}
+
+async function syncVoicePrefForParticipant(p: Participant): Promise<void> {
+  try {
+    const pref = await invoke<ParticipantVoicePref>("get_participant_voice_pref", {
+      participantId: p.participant_id,
+    });
+    const prev = state.participantVoicePrefs.get(p.participant_id);
+    if (
+      !prev ||
+      prev.engine !== pref.engine ||
+      prev.mode !== pref.mode ||
+      prev.voice_name !== pref.voice_name ||
+      prev.voice_caption !== pref.voice_caption
+    ) {
+      state.participantVoicePrefs.set(p.participant_id, pref);
+      renderParticipantsSidebar();
+    }
+  } catch {
+    // 読込失敗時は chibi-tts 既定を維持
+  }
+}
+
+async function loadVoicePrefsInitial(): Promise<void> {
+  try {
+    const prefs = await invoke<VoicePrefsState>("get_voice_prefs");
+    state.voicePrefs = prefs;
+    if (els.irodoriEndpointInput) {
+      els.irodoriEndpointInput.value = prefs.irodori_cpu.endpoint_url || "http://127.0.0.1:8080";
+    }
+    if (els.irodoriModelInput) {
+      els.irodoriModelInput.value = prefs.irodori_cpu.model || "";
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function renderIrodoriStatusBox(res: IrodoriCpuProbeResult): void {
+  if (!els.irodoriStatusBox) return;
+  els.irodoriStatusBox.classList.remove("hidden");
+  if (res.reachable) {
+    const modelNames =
+      res.models.length > 0 ? res.models.map((m) => m.id).join(", ") : "（モデル一覧空）";
+    const voiceNames =
+      res.voices.length > 0 ? res.voices.join(", ") : "（登録済み .voice.gguf なし・none で利用可）";
+    const vcLabel = res.supports_voice_caption ? "対応" : "非対応（参照音声のみ）";
+    els.irodoriStatusBox.className = "irodori-status-box ok";
+    els.irodoriStatusBox.innerHTML = `
+      <div><strong>✅ 接続OK</strong> (${escapeHtml(res.endpoint_url)})</div>
+      <div>モデル: <code>${escapeHtml(modelNames)}</code></div>
+      <div>登録済み声: <code>${escapeHtml(voiceNames)}</code></div>
+      <div>Voice Caption: ${escapeHtml(vcLabel)}</div>
+    `;
+  } else {
+    els.irodoriStatusBox.className = "irodori-status-box err";
+    els.irodoriStatusBox.innerHTML = `
+      <div><strong>⚠ 接続できませんでした</strong> (${escapeHtml(res.endpoint_url)})</div>
+      <div>${escapeHtml(res.error ?? "サーバー未起動")}</div>
+      <div class="irodori-troubleshoot">
+        WSL2 で <code>irodori-cpu serve</code> が起動しているか確認してください。起動中なのに届かない場合は Windows 側 <code>~/.wslconfig</code> の <code>localhostForwarding=true</code>（変更後は <code>wsl --shutdown</code> で再起動）やポート番号（既定 8080）を確認してください。
+      </div>
+    `;
+  }
+}
+
 async function syncCustomAvatarForParticipant(p: Participant): Promise<void> {
   try {
     const info = await invoke<CustomAvatarInfo | null>("get_custom_participant_avatar", {
@@ -2365,6 +2533,7 @@ async function syncCustomAvatarForParticipant(p: Participant): Promise<void> {
 
 async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
   void syncCustomAvatarForParticipant(p);
+  void syncVoicePrefForParticipant(p);
   if (!p.manifest.has_avatar_sprites) {
     avatarCutoutManager.clearParticipant(p.participant_id);
     if (state.avatarSprites.delete(p.participant_id)) {
@@ -2519,7 +2688,9 @@ function renderStage(): void {
 
     const voiceLabel = p.manifest.supports_render_voice
       ? `🎙 専用声（予備: ${p.manifest.voice_id || "mio"}）`
-      : `chibi-tts: ${p.manifest.voice_id || "mio"}`;
+      : p.manifest.voice_engine === "irodori_cpu"
+        ? `🎙 irodori-cpu（予備: ${p.manifest.voice_id || "mio"}）`
+        : `chibi-tts: ${p.manifest.voice_id || "mio"}`;
     const stageOwnerText = formatOwnerLabelChip(p.owner_label);
     const stageOwnerHtml = stageOwnerText
       ? `<div class="stage-card-owner" title="参加者による自己申告ラベル">${escapeHtml(stageOwnerText)}</div>`
@@ -4166,6 +4337,78 @@ function bindEvents(): void {
     }
   });
 
+  els.btnSaveIrodoriConfig?.addEventListener("click", async () => {
+    try {
+      const saved = await invoke<VoicePrefsState>("update_irodori_cpu_config", {
+        endpointUrl: els.irodoriEndpointInput.value.trim() || "http://127.0.0.1:8080",
+        model: els.irodoriModelInput.value.trim(),
+      });
+      state.voicePrefs = saved;
+      els.irodoriEndpointInput.value = saved.irodori_cpu.endpoint_url;
+      els.irodoriModelInput.value = saved.irodori_cpu.model;
+      showNotice(`irodori-cpu 設定を保存しました (${saved.irodori_cpu.endpoint_url})`);
+    } catch (err) {
+      showNotice(`irodori-cpu 設定保存エラー: ${String(err)}`);
+    }
+  });
+
+  els.btnProbeIrodori?.addEventListener("click", async () => {
+    els.btnProbeIrodori.disabled = true;
+    const prevText = els.btnProbeIrodori.textContent;
+    els.btnProbeIrodori.textContent = "⏳ 接続確認中…";
+    try {
+      const endpoint = els.irodoriEndpointInput.value.trim() || "http://127.0.0.1:8080";
+      const res = await invoke<IrodoriCpuProbeResult>("probe_irodori_cpu_server", {
+        endpointUrl: endpoint,
+      });
+      state.irodoriProbe = res;
+      renderIrodoriStatusBox(res);
+      renderParticipantsSidebar();
+    } catch (err) {
+      renderIrodoriStatusBox({
+        reachable: false,
+        endpoint_url: els.irodoriEndpointInput.value.trim() || "http://127.0.0.1:8080",
+        models: [],
+        voices: [],
+        supports_voice_caption: false,
+        error: String(err),
+      });
+    } finally {
+      els.btnProbeIrodori.disabled = false;
+      els.btnProbeIrodori.textContent = prevText || "🔌 接続テスト・声一覧取得";
+    }
+  });
+
+  els.btnCopyIrodoriInstall?.addEventListener("click", async () => {
+    const cmd = `curl -fsSL https://raw.githubusercontent.com/nyosegawa/irodori-cpu/main/install.sh | sh && ~/.local/bin/irodori-cpu pull irodori-tts-v5-mf`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showNotice("WSL2 用 irodori-cpu 導入＆モデル取得コマンドをコピーしました");
+    } catch {
+      showNotice(`クリップボードへコピーできませんでした: ${cmd}`);
+    }
+  });
+
+  els.btnCopyIrodoriVoice?.addEventListener("click", async () => {
+    const cmd = `mkdir -p ~/.local/share/irodori-cpu/voices && ~/.local/bin/irodori-cpu voice ref.wav ~/.local/share/irodori-cpu/voices/myvoice.voice.gguf`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showNotice("参照音声（.voice.gguf）作成コマンドをコピーしました");
+    } catch {
+      showNotice(`クリップボードへコピーできませんでした: ${cmd}`);
+    }
+  });
+
+  els.btnCopyIrodoriServe?.addEventListener("click", async () => {
+    const cmd = `~/.local/bin/irodori-cpu serve irodori-tts-v5-mf --host 127.0.0.1 --port 8080`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showNotice("irodori-cpu serve 起動コマンドをコピーしました");
+    } catch {
+      showNotice(`クリップボードへコピーできませんでした: ${cmd}`);
+    }
+  });
+
   els.customAvatarFileInput?.addEventListener("change", () => {
     const file = els.customAvatarFileInput.files?.[0];
     const pid = state.pendingCustomAvatarParticipantId;
@@ -4203,8 +4446,89 @@ function bindEvents(): void {
     reader.readAsDataURL(file);
   });
 
+  els.participantList.addEventListener("change", (ev) => {
+    const target = ev.target as HTMLElement;
+    const panel = target.closest<HTMLElement>(".voice-pref-panel");
+    if (!panel) return;
+    if (target.classList.contains("voice-pref-engine")) {
+      const sel = target as HTMLSelectElement;
+      const box = panel.querySelector<HTMLElement>(".voice-pref-irodori-fields");
+      box?.classList.toggle("hidden", sel.value !== "irodori_cpu");
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.type === "radio" && target.name.startsWith("vmode_")) {
+      const refBox = panel.querySelector<HTMLElement>(".voice-pref-ref-box");
+      const capBox = panel.querySelector<HTMLElement>(".voice-pref-caption-box");
+      refBox?.classList.toggle("hidden", target.value !== "reference_voice");
+      capBox?.classList.toggle("hidden", target.value !== "voice_caption");
+      return;
+    }
+    if (target.classList.contains("voice-pref-voice-select")) {
+      const sel = target as HTMLSelectElement;
+      const inp = panel.querySelector<HTMLInputElement>(".voice-pref-voice-input");
+      if (inp) inp.value = sel.value;
+    }
+  });
+
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const toggleVoicePid = target.dataset.toggleVoicePanel;
+    if (toggleVoicePid) {
+      state.openVoicePanelParticipantId =
+        state.openVoicePanelParticipantId === toggleVoicePid ? null : toggleVoicePid;
+      renderParticipantsSidebar();
+      return;
+    }
+    if (target.dataset.closeVoicePanel) {
+      state.openVoicePanelParticipantId = null;
+      renderParticipantsSidebar();
+      return;
+    }
+    const saveVoicePid = target.dataset.saveVoicePref;
+    if (saveVoicePid) {
+      const panel = target.closest<HTMLElement>(".voice-pref-panel");
+      if (!panel) return;
+      const engine =
+        panel.querySelector<HTMLSelectElement>(".voice-pref-engine")?.value || "chibi-tts";
+      const checkedMode =
+        panel.querySelector<HTMLInputElement>(`input[name="vmode_${saveVoicePid}"]:checked`)
+          ?.value || "reference_voice";
+      const voiceName =
+        panel.querySelector<HTMLInputElement>(".voice-pref-voice-input")?.value.trim() || "";
+      const voiceCaption =
+        panel.querySelector<HTMLInputElement>(".voice-pref-caption-input")?.value.trim() || "";
+      if (engine === "irodori_cpu" && checkedMode === "voice_caption" && !voiceCaption) {
+        showNotice("Voice Caption モードでは声質の説明文を入力してください");
+        return;
+      }
+      const pref: ParticipantVoicePref = {
+        engine,
+        mode: checkedMode,
+        voice_name: voiceName,
+        voice_caption: voiceCaption,
+        model: "",
+        speed: null,
+      };
+      try {
+        const snap = await invoke<VoicePrefsState>("set_participant_voice_pref", {
+          participantId: saveVoicePid,
+          pref,
+        });
+        state.voicePrefs = snap;
+        state.participantVoicePrefs.set(saveVoicePid, pref);
+        state.openVoicePanelParticipantId = null;
+        state.renderedStageKey = "";
+        renderParticipantsSidebar();
+        renderStage();
+        const p = state.participants.find((item) => item.participant_id === saveVoicePid);
+        showNotice(
+          `「${p?.display_name ?? saveVoicePid}」の音声エンジンを ${engine === "irodori_cpu" ? "irodori-cpu（ローカルCPU）" : "chibi-tts（既定）"} へ保存しました`,
+        );
+      } catch (err) {
+        showNotice(`音声設定保存エラー: ${String(err)}`);
+      }
+      return;
+    }
     const setCustomPid = target.dataset.setCustomAvatar;
     if (setCustomPid) {
       const p = state.participants.find((item) => item.participant_id === setCustomPid);
@@ -5963,6 +6287,7 @@ async function bootstrap(): Promise<void> {
   renderMcpCard();
   renderMascotAdapterList();
   void refreshNearbyMascots();
+  void loadVoicePrefsInitial();
   renderApprovalBanner();
   renderCapabilityApprovalBanner();
   renderParticipantsSidebar();

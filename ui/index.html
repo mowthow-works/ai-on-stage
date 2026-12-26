@@ -122,6 +122,36 @@
       </div>
     </section>
 
+    <details class="card irodori-card" id="irodori-cpu-details">
+      <summary class="card-h">🎙 ローカルCPU音声（irodori-cpu・任意）</summary>
+      <div class="irodori-body">
+        <div class="irodori-note">
+          既定の <code>chibi-tts</code> に加え、WSL2 等で動く <code>nyosegawa/irodori-cpu</code> へ接続すると、参照音声（<code>.voice.gguf</code>）や Voice Caption で高品質な声を参加者ごとに設定できます（未起動時は自動で <code>chibi-tts</code> へフォールバック）。
+        </div>
+        <label class="field-label" for="irodori-endpoint-input">ローカル接続先（loopback 限定）</label>
+        <input type="text" id="irodori-endpoint-input" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080">
+        <label class="field-label" for="irodori-model-input">既定モデル（空欄でサーバー側既定）</label>
+        <input type="text" id="irodori-model-input" placeholder="例: irodori-tts-v5-mf / irodori-tts-v5-pdd4">
+        <div class="btn-row">
+          <button type="button" class="btn-mini" id="btn-save-irodori-config">💾 保存</button>
+          <button type="button" class="btn-secondary" id="btn-probe-irodori" style="flex:1">🔌 接続テスト・声一覧取得</button>
+        </div>
+        <div class="irodori-status-box hidden" id="irodori-status-box" role="status"></div>
+        <details class="irodori-guide-details">
+          <summary>📖 初回セットアップ手順（WSL2・モデル 1.65〜1.76GB）</summary>
+          <div class="irodori-guide-body">
+            <div class="irodori-guide-step">1. WSL2 へ <code>irodori-cpu</code>（1.55MB）導入＆モデル取得（初回約 1.65〜1.76GB）</div>
+            <button type="button" class="btn-mini" id="btn-copy-irodori-install">📋 導入＆モデル取得コマンドをコピー</button>
+            <div class="irodori-guide-step">2. 参照音声から <code>.voice.gguf</code> を作成して配置</div>
+            <button type="button" class="btn-mini" id="btn-copy-irodori-voice">📋 参照音声作成コマンドをコピー</button>
+            <div class="irodori-guide-step">3. ローカルサーバーを起動（<code>127.0.0.1:8080</code>）</div>
+            <button type="button" class="btn-mini" id="btn-copy-irodori-serve">📋 起動コマンドをコピー</button>
+            <div class="irodori-guide-note">※ 参照音声のみなら <code>irodori-tts-v5-mf</code>、文章で声質指定（Voice Caption）も使うなら <code>irodori-tts-v5-pdd4</code> を起動してください。</div>
+          </div>
+        </details>
+      </div>
+    </details>
+
     <details class="card mascot-connect-card" id="mascot-connect-details">
       <summary class="card-h">⚙ 上級者向け（手動接続・マスコットMCP設定）</summary>
       <div class="advanced-mcp-box">

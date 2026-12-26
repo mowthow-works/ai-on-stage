@@ -35,6 +35,10 @@ use stage_participants::avatar_cache::{
 use stage_participants::discovery::{
     normalize_endpoint_key, scan_mascots_discovery_dir, NearbyMascotInfo,
 };
+use stage_participants::irodori_cpu::{
+    probe_irodori_cpu, render_irodori_speech, IrodoriCpuProbeResult, ParticipantVoicePref,
+    VoicePrefsState, VoicePrefsStore,
+};
 use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedStageManifest};
 use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
 use stage_participants::turn_hub::{PullTurnHub, TurnRoutingDirective};
@@ -72,6 +76,7 @@ pub struct AppState {
     pub adapters: Arc<Mutex<AdapterStore>>,
     pub stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
     pub avatar_cache: AvatarCacheStore,
+    pub voice_prefs: Arc<Mutex<VoicePrefsStore>>,
     pub exported_html_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub render_speech_limiter: Arc<Semaphore>,
     pub render_pacer: Arc<Mutex<ParticipantRatePacer>>,
@@ -500,8 +505,19 @@ pub struct StartRelayPayload {
     pub wait_for_speech: Option<bool>,
 }
 
+fn participant_voice_pref_key(p: &Participant) -> String {
+    let kind_str = match p.client_kind {
+        ClientKind::Human => "human",
+        ClientKind::Mascot => "mascot",
+        ClientKind::Agent => "agent",
+        ClientKind::LocalDemo => "local_demo",
+    };
+    build_custom_avatar_key(kind_str, &p.participant_id, &p.display_name)
+}
+
 fn enqueue_post_speech(
     speech_config: &Arc<Mutex<SpeechConfig>>,
+    voice_prefs: &Arc<Mutex<VoicePrefsStore>>,
     audio: &Arc<SpeechOrchestrator>,
     post: &PostRecord,
     participant: &Participant,
@@ -511,17 +527,29 @@ fn enqueue_post_speech(
         .map(|cfg| cfg.is_enabled_for(&participant.participant_id, participant.permissions.tts_enabled))
         .unwrap_or(participant.permissions.tts_enabled);
 
+    let pref_key = participant_voice_pref_key(participant);
+    let has_irodori_pref = voice_prefs
+        .lock()
+        .ok()
+        .and_then(|vp| vp.get_participant_pref(&pref_key))
+        .map(|pref| pref.engine == "irodori_cpu")
+        .unwrap_or(false);
+
+    let effective_engine = if has_irodori_pref && participant.manifest.voice_engine != "mascot_render" {
+        "irodori_cpu".to_string()
+    } else if participant.manifest.voice_engine.is_empty() {
+        "chibi-tts".to_string()
+    } else {
+        participant.manifest.voice_engine.clone()
+    };
+
     let _ = audio.enqueue(SpeechEnqueueRequest {
         thread_id: post.thread_id.clone(),
         post_id: post.post_id.clone(),
         res_no: post.res_no,
         speaker: post.speaker.clone(),
         speaker_name: post.speaker_name.clone(),
-        engine: if participant.manifest.voice_engine.is_empty() {
-            "chibi-tts".to_string()
-        } else {
-            participant.manifest.voice_engine.clone()
-        },
+        engine: effective_engine,
         voice_id: if participant.manifest.voice_id.is_empty() {
             "mio".to_string()
         } else {
@@ -537,6 +565,7 @@ fn post_and_enqueue(
     store: &ConversationStore,
     registry: &Arc<Mutex<ParticipantRegistry>>,
     speech_config: &Arc<Mutex<SpeechConfig>>,
+    voice_prefs: &Arc<Mutex<VoicePrefsStore>>,
     audio: &Arc<SpeechOrchestrator>,
     payload: SubmitPostPayload,
     round: u32,
@@ -591,7 +620,7 @@ fn post_and_enqueue(
     })?;
 
     let _ = app.emit("stage:post_added", &post);
-    enqueue_post_speech(speech_config, audio, &post, &participant);
+    enqueue_post_speech(speech_config, voice_prefs, audio, &post, &participant);
     Ok(post)
 }
 
@@ -1804,6 +1833,161 @@ fn clear_custom_participant_avatar(
 }
 
 #[tauri::command]
+fn get_voice_prefs(state: State<'_, AppState>) -> Result<VoicePrefsState, String> {
+    let vp = state
+        .voice_prefs
+        .lock()
+        .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+    Ok(vp.snapshot())
+}
+
+#[tauri::command]
+fn update_irodori_cpu_config(
+    state: State<'_, AppState>,
+    endpoint_url: String,
+    model: String,
+) -> Result<VoicePrefsState, String> {
+    let mut vp = state
+        .voice_prefs
+        .lock()
+        .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+    vp.update_global_config(&endpoint_url, &model)
+}
+
+#[tauri::command]
+async fn probe_irodori_cpu_server(
+    state: State<'_, AppState>,
+    endpoint_url: Option<String>,
+) -> Result<IrodoriCpuProbeResult, String> {
+    let target = match endpoint_url {
+        Some(url) if !url.trim().is_empty() => url,
+        _ => state
+            .voice_prefs
+            .lock()
+            .map_err(|_| "voice_prefs lock poisoned".to_string())?
+            .snapshot()
+            .irodori_cpu
+            .endpoint_url,
+    };
+    probe_irodori_cpu(&target).await
+}
+
+#[tauri::command]
+fn get_participant_voice_pref(
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> Result<ParticipantVoicePref, String> {
+    let key = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let p = reg
+            .get(&participant_id)
+            .ok_or_else(|| format!("参加者 {} が見つかりません", participant_id))?;
+        participant_voice_pref_key(p)
+    };
+    let vp = state
+        .voice_prefs
+        .lock()
+        .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+    Ok(vp.get_participant_pref(&key).unwrap_or_default())
+}
+
+#[tauri::command]
+fn set_participant_voice_pref(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    participant_id: String,
+    pref: ParticipantVoicePref,
+) -> Result<VoicePrefsState, String> {
+    let (key, updated_participant) = {
+        let mut reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let p = reg
+            .get(&participant_id)
+            .cloned()
+            .ok_or_else(|| format!("参加者 {} が見つかりません", participant_id))?;
+        let key = participant_voice_pref_key(&p);
+        let next_engine = if pref.engine.trim().eq_ignore_ascii_case("irodori_cpu") {
+            "irodori_cpu".to_string()
+        } else if p.manifest.supports_render_voice {
+            "mascot_render".to_string()
+        } else {
+            "chibi-tts".to_string()
+        };
+        let updated = reg
+            .update_manifest(&participant_id, |m| {
+                m.voice_engine = next_engine;
+            })
+            .map_err(|e| format!("マニフェスト更新エラー: {}", e))?;
+        (key, updated)
+    };
+
+    let snapshot = {
+        let mut vp = state
+            .voice_prefs
+            .lock()
+            .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+        vp.set_participant_pref(&key, pref)?
+    };
+    let _ = app.emit("stage:participant_updated", &updated_participant);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn render_irodori_cpu_speech(
+    state: State<'_, AppState>,
+    participant_id: String,
+    text: String,
+    emotion: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<RenderedMascotSpeech, String> {
+    let key = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let p = reg
+            .get(&participant_id)
+            .ok_or_else(|| format!("参加者 {} が見つかりません", participant_id))?;
+        participant_voice_pref_key(p)
+    };
+    let (endpoint_url, global_model, pref) = {
+        let vp = state
+            .voice_prefs
+            .lock()
+            .map_err(|_| "voice_prefs lock poisoned".to_string())?;
+        let snap = vp.snapshot();
+        let pref = snap
+            .participants
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| "この参加者には irodori-cpu 音声設定が登録されていません".to_string())?;
+        (snap.irodori_cpu.endpoint_url, snap.irodori_cpu.model, pref)
+    };
+    if pref.engine != "irodori_cpu" {
+        return Err("この参加者の音声エンジンは irodori_cpu ではありません".to_string());
+    }
+    let _permit = state
+        .render_speech_limiter
+        .acquire()
+        .await
+        .map_err(|_| "render_speech_limiter closed".to_string())?;
+    render_irodori_speech(
+        &endpoint_url,
+        &global_model,
+        &pref,
+        &text,
+        emotion.as_deref().unwrap_or("neutral"),
+        timeout_secs.unwrap_or(45),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn render_mascot_speech(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2475,6 +2659,7 @@ fn submit_post(
         &state.store,
         &state.registry,
         &state.speech_config,
+        &state.voice_prefs,
         &state.audio,
         payload,
         1,
@@ -2519,6 +2704,7 @@ fn start_demo_dialogue(
     let store = state.store.clone();
     let registry = Arc::clone(&state.registry);
     let speech_config = Arc::clone(&state.speech_config);
+    let voice_prefs = Arc::clone(&state.voice_prefs);
     let audio = Arc::clone(&state.audio);
     let active_demo = Arc::clone(&state.active_demo_thread_id);
     let stop_slot = Arc::clone(&state.demo_stop_tx);
@@ -2591,6 +2777,7 @@ fn start_demo_dialogue(
                 &store,
                 &registry,
                 &speech_config,
+                &voice_prefs,
                 &audio,
                 SubmitPostPayload {
                     thread_id: thread_id.clone(),
@@ -2832,7 +3019,15 @@ pub fn run() {
             // 動的リレー調停コア（M3 + Issue #7 PullTurnHub 共有）
             let turn_hub = PullTurnHub::new();
             let relay_app = app.handle().clone();
+            let voice_prefs_path = default_adapters_path()
+                .parent()
+                .map(|p| p.join("voice_prefs.json"))
+                .unwrap_or_else(|| PathBuf::from("voice_prefs.json"));
+            let voice_prefs = Arc::new(Mutex::new(VoicePrefsStore::load_or_default(
+                voice_prefs_path,
+            )));
             let relay_speech_cfg = Arc::clone(&speech_config);
+            let relay_voice_prefs = Arc::clone(&voice_prefs);
             let relay_audio = Arc::clone(&audio);
             let relay = RelayCoordinator::new_with_turn_hub(
                 store.clone(),
@@ -2846,7 +3041,13 @@ pub fn run() {
                     }
                     RelayEvent::PostAdded { post, participant } => {
                         let _ = relay_app.emit("stage:post_added", &post);
-                        enqueue_post_speech(&relay_speech_cfg, &relay_audio, &post, &participant);
+                        enqueue_post_speech(
+                            &relay_speech_cfg,
+                            &relay_voice_prefs,
+                            &relay_audio,
+                            &post,
+                            &participant,
+                        );
                     }
                     RelayEvent::Stopped(rec) => {
                         let _ = relay_app.emit("stage:stopped", &rec);
@@ -2865,6 +3066,7 @@ pub fn run() {
             // 127.0.0.1 限定 掲示板 MCP HTTP サーバー（M2 + Issue #7 統一参加入口）
             let mcp_app = app.handle().clone();
             let mcp_speech_cfg = Arc::clone(&speech_config);
+            let mcp_voice_prefs = Arc::clone(&voice_prefs);
             let mcp_audio = Arc::clone(&audio);
             let mcp_started = tauri::async_runtime::block_on(start_mcp_http_server(
                 store.clone(),
@@ -2899,7 +3101,13 @@ pub fn run() {
                     }
                     McpServerEvent::PostAdded { post, participant } => {
                         let _ = mcp_app.emit("stage:post_added", &post);
-                        enqueue_post_speech(&mcp_speech_cfg, &mcp_audio, &post, &participant);
+                        enqueue_post_speech(
+                            &mcp_speech_cfg,
+                            &mcp_voice_prefs,
+                            &mcp_audio,
+                            &post,
+                            &participant,
+                        );
                     }
                     McpServerEvent::PostApprovalRequested(req) => {
                         let _ = mcp_app.emit("stage:post_approval_requested", &req);
@@ -2942,6 +3150,7 @@ pub fn run() {
                 adapters,
                 stage_leases,
                 avatar_cache,
+                voice_prefs,
                 exported_html_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 render_speech_limiter: Arc::new(Semaphore::new(1)),
                 render_pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
@@ -2977,6 +3186,12 @@ pub fn run() {
             set_custom_participant_avatar,
             get_custom_participant_avatar,
             clear_custom_participant_avatar,
+            get_voice_prefs,
+            update_irodori_cpu_config,
+            probe_irodori_cpu_server,
+            get_participant_voice_pref,
+            set_participant_voice_pref,
+            render_irodori_cpu_speech,
             render_mascot_speech,
             start_relay_conversation,
             set_human_participation,
