@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::PathBuf;
 use stage_audio::{
     SpeechConfig, SpeechEnqueueRequest, SpeechOrchestrator, SpeechProgressStage,
     SpeechRuntimeStatus, SpeechTimeouts, SpeechUiEvent,
@@ -71,6 +72,7 @@ pub struct AppState {
     pub adapters: Arc<Mutex<AdapterStore>>,
     pub stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
     pub avatar_cache: AvatarCacheStore,
+    pub exported_html_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub render_speech_limiter: Arc<Semaphore>,
     pub render_pacer: Arc<Mutex<ParticipantRatePacer>>,
     pub speech_config: Arc<Mutex<SpeechConfig>>,
@@ -2009,6 +2011,59 @@ fn get_replay_timeline(
     Ok(build_replay_timeline(&detail, &visual_meta))
 }
 
+fn strip_windows_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", unc));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn normalize_exported_html_path(raw_path: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("ファイルパスが空です".to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    let is_html = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("html"))
+        .unwrap_or(false);
+    if !is_html {
+        return Err("許可されているのは書き出し済みの .html ファイルのみです".to_string());
+    }
+    if !path.is_file() {
+        return Err("書き出し済み HTML ファイルが見つかりません".to_string());
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("書き出し済み HTML パスの正規化に失敗しました: {}", e))?;
+    Ok(strip_windows_verbatim_prefix(&canonical))
+}
+
+fn verify_allowed_exported_html_path(
+    allowlist: &std::collections::HashSet<PathBuf>,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let normalized = normalize_exported_html_path(raw_path)?;
+    if !allowlist.contains(&normalized) {
+        return Err("このセッションで書き出された HTML ファイル以外は開けません".to_string());
+    }
+    Ok(normalized)
+}
+
+fn build_windows_explorer_select_raw_arg(path: &std::path::Path) -> Result<String, String> {
+    let clean = strip_windows_verbatim_prefix(path);
+    let s = clean.to_string_lossy();
+    if s.is_empty() || s.contains('"') || s.contains('\r') || s.contains('\n') || s.contains('\0') {
+        return Err("エクスプローラーへ安全に渡せないファイルパスです".to_string());
+    }
+    Ok(format!("/select,\"{}\"", s))
+}
+
 #[tauri::command]
 fn export_thread_html(
     app: AppHandle,
@@ -2020,7 +2075,87 @@ fn export_thread_html(
         .path()
         .download_dir()
         .unwrap_or_else(|_| default_exports_dir());
-    export_thread_to_html_file(&state.store, &target_dir, &thread_id, &visual_meta)
+    let summary = export_thread_to_html_file(&state.store, &target_dir, &thread_id, &visual_meta)?;
+    if let Ok(normalized) = normalize_exported_html_path(&summary.file_path) {
+        if let Ok(mut guard) = state.exported_html_paths.lock() {
+            guard.insert(normalized);
+        }
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+fn open_exported_html(state: State<'_, AppState>, file_path: String) -> Result<(), String> {
+    let verified = {
+        let guard = state
+            .exported_html_paths
+            .lock()
+            .map_err(|_| "exported_html_paths lock poisoned".to_string())?;
+        verify_allowed_exported_html_path(&guard, &file_path)?
+    };
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&verified)
+            .spawn()
+            .map_err(|e| format!("既定ブラウザでの起動に失敗しました: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&verified)
+            .spawn()
+            .map_err(|e| format!("既定ブラウザでの起動に失敗しました: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&verified)
+            .spawn()
+            .map_err(|e| format!("既定ブラウザでの起動に失敗しました: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_exported_html_in_folder(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<(), String> {
+    let verified = {
+        let guard = state
+            .exported_html_paths
+            .lock()
+            .map_err(|_| "exported_html_paths lock poisoned".to_string())?;
+        verify_allowed_exported_html_path(&guard, &file_path)?
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let raw_arg = build_windows_explorer_select_raw_arg(&verified)?;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(raw_arg)
+            .spawn()
+            .map_err(|e| format!("フォルダ表示の起動に失敗しました: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&verified)
+            .spawn()
+            .map_err(|e| format!("Finder 表示の起動に失敗しました: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = verified.parent() {
+            std::process::Command::new("xdg-open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("フォルダ表示の起動に失敗しました: {}", e))?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -2807,6 +2942,7 @@ pub fn run() {
                 adapters,
                 stage_leases,
                 avatar_cache,
+                exported_html_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 render_speech_limiter: Arc::new(Semaphore::new(1)),
                 render_pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
                 speech_config,
@@ -2849,6 +2985,8 @@ pub fn run() {
             load_thread,
             get_replay_timeline,
             export_thread_html,
+            open_exported_html,
+            reveal_exported_html_in_folder,
             create_thread,
             submit_post,
             start_demo_dialogue,
@@ -2947,6 +3085,58 @@ mod tests {
         assert_eq!(
             resolve_mascot_id_from_discovery("http://127.0.0.1:19999/mcp", &dir),
             None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exported_html_allowlist_and_explorer_select_args_are_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "aionstage_exp_{}, with space",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let html_path = dir.join("thread_01, demo.html");
+        let exe_path = dir.join("evil.exe");
+        std::fs::write(&html_path, "<html></html>").unwrap();
+        std::fs::write(&exe_path, "MZ").unwrap();
+
+        let normalized_html = normalize_exported_html_path(&html_path.to_string_lossy()).unwrap();
+        let mut allowlist = std::collections::HashSet::new();
+        allowlist.insert(normalized_html.clone());
+
+        // allowlist 内の .html は許可
+        assert_eq!(
+            verify_allowed_exported_html_path(&allowlist, &html_path.to_string_lossy()).unwrap(),
+            normalized_html
+        );
+        // allowlist 外の .html は拒否
+        let other_html = dir.join("other.html");
+        std::fs::write(&other_html, "<html></html>").unwrap();
+        assert!(
+            verify_allowed_exported_html_path(&allowlist, &other_html.to_string_lossy()).is_err()
+        );
+        // .exe は拒否
+        assert!(
+            verify_allowed_exported_html_path(&allowlist, &exe_path.to_string_lossy()).is_err()
+        );
+
+        // explorer.exe /select, 引数は \\?\ を除去し空白・カンマ入りパスを二重引用符で包む
+        let verbatim = PathBuf::from(format!(r"\\?\{}", normalized_html.display()));
+        let raw_arg = build_windows_explorer_select_raw_arg(&verbatim).unwrap();
+        assert!(raw_arg.starts_with("/select,\""));
+        assert!(raw_arg.ends_with('"'));
+        assert!(!raw_arg.contains(r"\\?\"));
+        assert!(raw_arg.contains(", with space"));
+        assert!(raw_arg.contains("thread_01, demo.html"));
+
+        // 二重引用符や改行を含むパスは fail-closed 拒否
+        assert!(
+            build_windows_explorer_select_raw_arg(std::path::Path::new(
+                r#"C:\tmp\bad"name.html"#
+            ))
+            .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

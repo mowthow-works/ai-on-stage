@@ -2985,6 +2985,97 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   pointer-events: none;
 }
 
+/* HTML書き出し完了フローティングトースト（ログ開閉・スクロール非依存） */
+.export-toast-host {
+  position: fixed;
+  right: 18px;
+  bottom: 92px;
+  z-index: 52;
+  width: min(400px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.export-toast {
+  pointer-events: auto;
+  background: rgba(15, 23, 42, 0.96);
+  color: #f8fafc;
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  border-left: 4px solid #10b981;
+  border-radius: 12px;
+  padding: 12px 14px;
+  box-shadow: 0 14px 32px rgba(2, 6, 23, 0.5);
+  backdrop-filter: blur(8px);
+  animation: join-toast-in 0.24s ease-out;
+}
+
+.export-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.export-toast-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #ecfdf5;
+}
+
+.export-toast-close {
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.export-toast-close:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.export-toast-path {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #a7f3d0;
+  word-break: break-all;
+}
+
+.export-toast-meta {
+  margin-top: 3px;
+  font-size: 11px;
+  color: #cbd5e1;
+  line-height: 1.45;
+}
+
+.export-toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.export-toast-actions .btn-mini {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  border-color: rgba(255, 255, 255, 0.22);
+  font-size: 11px;
+  padding: 4px 8px;
+}
+
+.export-toast-actions .btn-mini:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.export-toast-actions .btn-export-open {
+  background: rgba(16, 185, 129, 0.28);
+  border-color: rgba(52, 211, 153, 0.65);
+  color: #ecfdf5;
+}
+
+.export-toast-actions .btn-export-open:hover {
+  background: rgba(16, 185, 129, 0.44);
+}
+
 .join-toast {
   pointer-events: auto;
   background: rgba(15, 23, 42, 0.95);
