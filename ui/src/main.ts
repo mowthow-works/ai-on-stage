@@ -429,6 +429,7 @@ const els = {
   relayFirstSelect: document.getElementById("relay-first-select") as HTMLSelectElement,
   relayAdvancedDetails: document.getElementById("relay-advanced-details") as HTMLDetailsElement,
   relayAdvancedSummary: document.getElementById("relay-advanced-summary") as HTMLElement,
+  relayWaitSpeechCheckbox: document.getElementById("relay-wait-speech-checkbox") as HTMLInputElement,
   relayMaxRounds: document.getElementById("relay-max-rounds") as HTMLInputElement,
   btnCreateAndRelay: document.getElementById("btn-create-and-relay") as HTMLButtonElement,
   btnCreateThreadOnly: document.getElementById("btn-create-thread-only") as HTMLButtonElement,
@@ -2522,25 +2523,42 @@ function renderThreadDetail(): void {
     els.resList.appendChild(item);
   }
 
-  if (detail.stopped) {
-    els.stopBanner.classList.remove("hidden");
-    const isModeratorClosed = detail.stopped.reason === "moderator_closed";
-    els.stopBanner.classList.toggle("moderator-closed", isModeratorClosed);
-    const possibleNote = detail.stopped.possible_sent ? "（送信済み可能性あり・非再送）" : "";
-    els.stopBannerText.textContent = isModeratorClosed
-      ? `🏁 閉会: ${detail.stopped.detail}`
-      : `■ 停止: ${detail.stopped.detail}${possibleNote}`;
-    els.stopBannerCode.textContent = detail.stopped.sub_reason
-      ? `${detail.stopped.reason} / ${detail.stopped.sub_reason}`
-      : detail.stopped.reason;
-  } else {
-    els.stopBanner.classList.remove("moderator-closed");
-    els.stopBanner.classList.add("hidden");
-  }
+  renderStopBanner();
 
   if (state.logDrawer.open && state.logDrawer.autoFollow) {
     els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
   }
+}
+
+function renderStopBanner(): void {
+  const stopped = state.currentThread?.stopped ?? null;
+  if (!stopped) {
+    els.stopBanner.classList.remove("moderator-closed");
+    els.stopBanner.classList.add("hidden");
+    return;
+  }
+  els.stopBanner.classList.remove("hidden");
+  const isModeratorClosed = stopped.reason === "moderator_closed";
+  els.stopBanner.classList.toggle("moderator-closed", isModeratorClosed);
+  if (isModeratorClosed) {
+    const remaining =
+      (state.speechStatus.speaking_speech_id ? 1 : 0) +
+      Math.max(0, state.speechStatus.queue_len || 0);
+    if (remaining > 0) {
+      els.stopBannerText.textContent = `⏳ 閉会中（読み上げ完了待ち・残り ${remaining} 件）…`;
+    } else {
+      els.stopBannerText.textContent = `🏁 閉会: ${stopped.detail}`;
+    }
+    if (els.noticeBanner.textContent?.includes("今回のターンをパスしました")) {
+      showNotice(null);
+    }
+  } else {
+    const possibleNote = stopped.possible_sent ? "（送信済み可能性あり・非再送）" : "";
+    els.stopBannerText.textContent = `■ 停止: ${stopped.detail}${possibleNote}`;
+  }
+  els.stopBannerCode.textContent = stopped.sub_reason
+    ? `${stopped.reason} / ${stopped.sub_reason}`
+    : stopped.reason;
 }
 
 function autoResizePostInput(): void {
@@ -2654,6 +2672,9 @@ function renderTopbarStatus(): void {
       els.stageStatePill.className = "pill tts-loading";
     } else if (state.relayStatus.phase === "waiting_human") {
       els.stageStatePill.textContent = `🟢 あなたの番です (${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
+      els.stageStatePill.className = "pill speaking";
+    } else if (state.relayStatus.phase === "waiting_speech") {
+      els.stageStatePill.textContent = `🔊 読み上げ完了待ち (${who})`;
       els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "waiting_reply") {
       els.stageStatePill.textContent = `⏳ 返信待ち中 (${who}・${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
@@ -3383,6 +3404,7 @@ async function startRelayForCurrentThread(): Promise<void> {
         topic: state.currentThread.meta.topic,
         moderator_id: moderatorId,
         max_rounds: maxRounds,
+        wait_for_speech: els.relayWaitSpeechCheckbox.checked,
       },
     });
   } catch (err) {
@@ -5211,6 +5233,7 @@ async function subscribeTauriEvents(): Promise<void> {
         renderSpeechDisplay();
       }
     }
+    renderStopBanner();
     renderTopbarStatus();
     updateSpeakingHighlightOnly();
     updateStageStatusOnly();
