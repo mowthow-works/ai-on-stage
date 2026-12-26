@@ -265,8 +265,16 @@ const APPROVAL_DISMISS_COOLDOWN_MS = 60_000;
 const FALLBACK_PRESET_BACKGROUNDS: BackgroundItem[] = [
   {
     background_kind: "preset",
+    background_id: "preset_cyberspace_video",
+    label: "電脳空間（動画・既定）",
+    mime: "video/mp4",
+    duration_ms: 15_000,
+    preset_url: "/backgrounds/preset_cyberspace_video.mp4",
+  },
+  {
+    background_kind: "preset",
     background_id: "preset_stage_dark",
-    label: "夜のステージ（既定）",
+    label: "夜のステージ",
     mime: "image/webp",
     preset_url: "/backgrounds/preset_stage_dark.webp",
   },
@@ -769,6 +777,8 @@ function extractLatestThreadScene(detail: ThreadDetail | null): SceneState {
 
 function presetIconFor(bgId: string): string {
   switch (bgId) {
+    case "preset_cyberspace_video":
+      return "🎬";
     case "preset_stage_dark":
       return "🌌";
     case "preset_warm_lounge":
@@ -828,25 +838,44 @@ function renderSceneBgList(): void {
   const items =
     state.backgrounds.length > 0 ? state.backgrounds : FALLBACK_PRESET_BACKGROUNDS;
   for (const item of items) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "bg-chip";
-    btn.dataset.bgKind = item.background_kind;
-    btn.dataset.bgId = item.background_id;
     const icon =
       item.background_kind === "preset"
         ? presetIconFor(item.background_id)
         : item.background_kind === "user_video"
           ? "🎬"
           : "🖼";
-    btn.textContent = `${icon} ${item.label}`;
-    btn.title =
+    const titleText =
       item.background_kind === "user_video"
         ? `背景動画 (${item.background_id}${item.width && item.height ? ` / ${item.width}x${item.height}` : ""}${item.duration_ms ? ` / ${Math.round(item.duration_ms / 1000)}s` : ""})`
         : item.background_kind === "user"
           ? `ユーザー背景 (${item.background_id}${item.width && item.height ? ` / ${item.width}x${item.height}` : ""})`
           : item.label;
-    els.sceneBgList.appendChild(btn);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bg-chip";
+    btn.dataset.bgKind = item.background_kind;
+    btn.dataset.bgId = item.background_id;
+    btn.textContent = `${icon} ${item.label}`;
+    btn.title = titleText;
+
+    if (item.background_kind === "preset") {
+      els.sceneBgList.appendChild(btn);
+    } else {
+      const wrap = document.createElement("span");
+      wrap.className = "bg-chip-wrap";
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "bg-chip-del";
+      del.dataset.deleteBgId = item.background_id;
+      del.dataset.deleteBgLabel = item.label;
+      del.title = `ユーザー背景「${item.label}」を削除`;
+      del.setAttribute("aria-label", `ユーザー背景「${item.label}」を削除`);
+      del.textContent = "×";
+      wrap.appendChild(btn);
+      wrap.appendChild(del);
+      els.sceneBgList.appendChild(wrap);
+    }
   }
   renderSceneEditControlsState();
 }
@@ -1078,9 +1107,20 @@ async function applySceneVisual(rawScene: SceneState): Promise<void> {
     const matched = state.backgrounds.find(
       (b) => b.background_kind === "preset" && b.background_id === scene.background_id,
     );
+    const fallbackMatched = FALLBACK_PRESET_BACKGROUNDS.find(
+      (b) => b.background_id === scene.background_id,
+    );
+    const presetMeta = matched ?? fallbackMatched;
     targetUrl =
-      matched?.preset_url ??
+      presetMeta?.preset_url ??
       `/backgrounds/${encodeURIComponent(scene.background_id)}.webp`;
+    if (
+      presetMeta?.mime?.startsWith("video/") ||
+      targetUrl.endsWith(".mp4") ||
+      targetUrl.endsWith(".webm")
+    ) {
+      isVideo = true;
+    }
   } else if (state.stageClient) {
     const resolved = await state.stageClient.resolveUserMediaUrl(
       scene.background_id,
@@ -4695,7 +4735,42 @@ function bindEvents(): void {
     setImmersiveMode(false, false);
   });
 
-  els.sceneBgList.addEventListener("click", (ev) => {
+  els.sceneBgList.addEventListener("click", async (ev) => {
+    const delBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-delete-bg-id]");
+    if (delBtn) {
+      ev.stopPropagation();
+      if (state.replay.active) {
+        showSceneEditError("振り返り再生中は背景の削除はできません");
+        return;
+      }
+      const delId = delBtn.dataset.deleteBgId || "";
+      const delLabel = delBtn.dataset.deleteBgLabel || delId;
+      if (!delId || !state.stageClient) return;
+      if (!window.confirm(`ユーザー背景「${delLabel}」を削除しますか？`)) {
+        return;
+      }
+      showSceneEditError(null);
+      delBtn.disabled = true;
+      try {
+        await state.stageClient.deleteUserBackground(delId);
+        state.backgrounds = state.backgrounds.filter((b) => b.background_id !== delId);
+        renderSceneBgList();
+        if (state.liveScene.background_id === delId) {
+          updateLiveScene(
+            {
+              background_kind: DEFAULT_SCENE_STATE.background_kind,
+              background_id: DEFAULT_SCENE_STATE.background_id,
+            },
+            { restoreSavedForBgSwitch: true, persistSceneLayout: false },
+          );
+        }
+        showNotice(`🗑 ユーザー背景「${delLabel}」を削除しました`);
+      } catch (err) {
+        showSceneEditError(`背景の削除に失敗しました: ${String(err)}`);
+      }
+      return;
+    }
+
     const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".bg-chip");
     if (!btn) return;
     const bgKind = btn.dataset.bgKind as SceneState["background_kind"] | undefined;

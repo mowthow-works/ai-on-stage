@@ -72,13 +72,24 @@ pub fn is_safe_background_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// 同梱プリセット背景の定義一覧（外部通信ゼロの同梱 WebP イラスト）。
+/// 同梱プリセット背景の定義一覧（外部通信ゼロの同梱動画・WebP イラスト）。
 pub fn builtin_preset_backgrounds() -> Vec<CachedBackgroundItem> {
     vec![
         CachedBackgroundItem {
+            background_id: "preset_cyberspace_video".to_string(),
+            background_kind: "preset".to_string(),
+            label: "電脳空間（動画・既定）".to_string(),
+            mime: "video/mp4".to_string(),
+            width: Some(1280),
+            height: Some(720),
+            size_bytes: None,
+            duration_ms: Some(15_000),
+            preset_url: Some("/backgrounds/preset_cyberspace_video.mp4".to_string()),
+        },
+        CachedBackgroundItem {
             background_id: "preset_stage_dark".to_string(),
             background_kind: "preset".to_string(),
-            label: "夜のステージ（既定）".to_string(),
+            label: "夜のステージ".to_string(),
             mime: "image/webp".to_string(),
             width: Some(1280),
             height: Some(720),
@@ -734,6 +745,33 @@ impl BackgroundCacheStore {
         }
         self.load_user_media(background_id)
     }
+
+    /// ユーザーが登録した背景（画像／動画）を削除する。既定プリセットは削除不可（fail-closed）。
+    pub fn delete_user_media(&self, background_id: &str) -> Result<(), String> {
+        if is_known_preset_id(background_id) || background_id.starts_with("preset_") {
+            return Err("FORBIDDEN: 既定のプリセット背景は削除できません".to_string());
+        }
+        if !is_safe_background_id(background_id) {
+            return Err("不正な background_id です".to_string());
+        }
+        let meta_path = self.root_dir.join(format!("{}.json", background_id));
+        if !meta_path.is_file() {
+            return Err("指定されたユーザー背景が見つかりません".to_string());
+        }
+        let ext_opt = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<StoredBgMeta>(&raw).ok())
+            .map(|m| m.ext);
+        if let Some(ext) = ext_opt {
+            if matches!(ext.as_str(), "png" | "jpg" | "webp" | "mp4" | "webm") {
+                let media_path = self.root_dir.join(format!("{}.{}", background_id, ext));
+                let _ = fs::remove_file(media_path);
+            }
+        }
+        fs::remove_file(&meta_path)
+            .map_err(|e| format!("背景メタデータの削除に失敗しました: {}", e))?;
+        Ok(())
+    }
 }
 
 /// MP4（ISO BMFF `ftyp`）または WebM（EBML `1A 45 DF A3`）のマジックバイトと容量上限を検証する。
@@ -854,6 +892,12 @@ mod tests {
         let (loaded, mime) = store.load_user_media(&v1.background_id).unwrap();
         assert_eq!(loaded, mp4_bytes);
         assert_eq!(mime, "video/mp4");
+
+        // 既定プリセット背景の削除は拒否され、ユーザー登録動画は正常に削除できる
+        let err = store.delete_user_media("preset_cyberspace_video").unwrap_err();
+        assert!(err.starts_with("FORBIDDEN:"));
+        assert!(store.delete_user_media(&v1.background_id).is_ok());
+        assert!(store.load_user_media(&v1.background_id).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

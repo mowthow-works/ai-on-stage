@@ -947,6 +947,43 @@ async fn handle_ui_api(
         }
     }
 
+    if method == "DELETE" {
+        if let Some(bg_id) = path.strip_prefix("/api/v1/backgrounds/") {
+            if !bg_id.is_empty() && !bg_id.contains('/') {
+                match ctx.background_cache.delete_user_media(bg_id) {
+                    Ok(()) => {
+                        write_json_response_with_cors(
+                            stream,
+                            200,
+                            "OK",
+                            &json!({ "deleted": true, "background_id": bg_id }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let (status, reason) = if err.starts_with("FORBIDDEN:") {
+                            (403, "Forbidden")
+                        } else if err.contains("見つかりません") {
+                            (404, "Not Found")
+                        } else {
+                            (400, "Bad Request")
+                        };
+                        write_json_response_with_cors(
+                            stream,
+                            status,
+                            reason,
+                            &json!({ "error": err }),
+                            cors_origin.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     if method == "GET" && path == "/api/v1/scene-layouts" {
         let layouts = ctx.scene_layouts.list();
         write_json_response_with_cors(
