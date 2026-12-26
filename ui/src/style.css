@@ -1679,6 +1679,15 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   transform-origin: center;
 }
 
+/* ユーザー差し替えのカスタムアバター画像は円形枠へ隙間なく収め、元の発色を維持する */
+.stage-card.has-custom-avatar .default-avatar-img {
+  object-fit: cover;
+}
+
+.stage-card.has-custom-avatar[data-emotion]:not([data-visual-state="offline"]) .default-avatar-img {
+  filter: none;
+}
+
 .stage-card.has-default-avatar.speaking .stage-avatar {
   transform: scale(1.045);
   box-shadow:
@@ -2888,8 +2897,32 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 .participant-row-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.btn-custom-avatar {
+  border-color: #cbd5e1;
+  color: #334155;
+  background: #f8fafc;
+}
+
+.btn-custom-avatar:hover {
+  background: #e2e8f0;
+  border-color: #94a3b8;
+}
+
+.btn-reset-avatar {
+  border-color: #fde68a;
+  color: #92400e;
+  background: #fffbeb;
+}
+
+.btn-reset-avatar:hover {
+  background: #fef3c7;
+  border-color: #f59e0b;
 }
 
 .btn-kick {

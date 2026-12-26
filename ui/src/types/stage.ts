@@ -494,6 +494,15 @@ export interface AvatarSpriteDataUrl {
   height: number;
 }
 
+export interface CustomAvatarInfo {
+  key: string;
+  mime: string;
+  data_url: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+}
+
 export interface RenderedMascotSpeech {
   mime: string;
   audio_base64: string;
