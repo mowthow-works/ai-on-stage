@@ -13,7 +13,7 @@ use crate::adapter::{
 use crate::turn_hub::{
     PullTurnHub, PullTurnPrompt, PullTurnRecentPost, PullTurnTarget, TurnRoutingDirective,
 };
-use crate::{Participant, ParticipantRegistry, PresenceState};
+use crate::{ClientKind, Participant, ParticipantRegistry, PresenceState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stage_core::prefix::{
@@ -43,6 +43,14 @@ pub struct RelayRuntimeStatus {
     pub cooldown_remaining_secs: Option<u64>,
     pub waiting_elapsed_secs: Option<u64>,
     pub last_stop_reason: Option<String>,
+    #[serde(default)]
+    pub human_turn_active: bool,
+    #[serde(default)]
+    pub human_turn_id: Option<String>,
+    #[serde(default)]
+    pub human_turn_is_moderator: bool,
+    #[serde(default)]
+    pub human_turn_targets: Vec<PullTurnTarget>,
 }
 
 impl Default for RelayRuntimeStatus {
@@ -60,6 +68,10 @@ impl Default for RelayRuntimeStatus {
             cooldown_remaining_secs: None,
             waiting_elapsed_secs: None,
             last_stop_reason: None,
+            human_turn_active: false,
+            human_turn_id: None,
+            human_turn_is_moderator: false,
+            human_turn_targets: Vec::new(),
         }
     }
 }
@@ -450,12 +462,16 @@ impl RelayCoordinator {
                 }
             }
 
-            // ターン間レート制御クールダウン（1秒刻み更新＆停止即応）
-            let initial_wait = self
-                .pacer
-                .lock()
-                .map(|mut p| p.compute_wait(&current_speaker_id, Instant::now(), self.pacer_config))
-                .unwrap_or(Duration::ZERO);
+            // ターン間レート制御クールダウン（人間ターンは待機なし、AI ターンは 1 秒刻み更新＆停止即応）
+            let is_human_turn = recipient.client_kind == ClientKind::Human;
+            let initial_wait = if is_human_turn {
+                Duration::ZERO
+            } else {
+                self.pacer
+                    .lock()
+                    .map(|mut p| p.compute_wait(&current_speaker_id, Instant::now(), self.pacer_config))
+                    .unwrap_or(Duration::ZERO)
+            };
             if !initial_wait.is_zero() {
                 let deadline = Instant::now() + initial_wait;
                 let mut stopped_in_cd = false;
@@ -587,13 +603,39 @@ impl RelayCoordinator {
                 p.record_send(&recipient.participant_id, Instant::now());
             }
 
+            let available_pull_targets: Vec<PullTurnTarget> = other_targets
+                .iter()
+                .map(|(pid, name)| PullTurnTarget {
+                    participant_id: pid.clone(),
+                    display_name: name.clone(),
+                    reply_prefix: format!("{}に返信して", name),
+                })
+                .collect();
+            let human_turn_id = if is_human_turn {
+                Some(PullTurnHub::new_turn_id())
+            } else {
+                None
+            };
+
             self.emit_status_update(|rt| {
                 rt.active_speaker = Some(recipient.participant_id.clone());
                 rt.active_speaker_name = Some(recipient.display_name.clone());
-                rt.phase = "waiting_reply".to_string();
+                rt.phase = if is_human_turn {
+                    "waiting_human".to_string()
+                } else {
+                    "waiting_reply".to_string()
+                };
                 rt.current_round = round;
                 rt.cooldown_remaining_secs = None;
                 rt.waiting_elapsed_secs = Some(0);
+                rt.human_turn_active = is_human_turn;
+                rt.human_turn_id = human_turn_id.clone();
+                rt.human_turn_is_moderator = is_human_turn && is_moderator;
+                rt.human_turn_targets = if is_human_turn {
+                    available_pull_targets.clone()
+                } else {
+                    Vec::new()
+                };
             });
 
             // 返信待ち経過秒数を 1 秒ごとに UI へ通知する裏タスク
@@ -608,7 +650,7 @@ impl RelayCoordinator {
                         _ = tick.tick() => {
                             let secs = wait_started.elapsed().as_secs();
                             coord_timer.emit_status_update(|rt| {
-                                if rt.phase == "waiting_reply" {
+                                if rt.phase == "waiting_reply" || rt.phase == "waiting_human" {
                                     rt.waiting_elapsed_secs = Some(secs);
                                 }
                             });
@@ -626,23 +668,16 @@ impl RelayCoordinator {
                     m.send_and_get_reply(&prompt, stop_rx.clone()).await
                 }
                 ParticipantAdapter::PullTurn(p) => {
-                    let available_targets: Vec<PullTurnTarget> = other_targets
-                        .iter()
-                        .map(|(pid, name)| PullTurnTarget {
-                            participant_id: pid.clone(),
-                            display_name: name.clone(),
-                            reply_prefix: format!("{}に返信して", name),
-                        })
-                        .collect();
-
                     let turn_prompt = PullTurnPrompt {
-                        turn_id: PullTurnHub::new_turn_id(),
+                        turn_id: human_turn_id
+                            .clone()
+                            .unwrap_or_else(PullTurnHub::new_turn_id),
                         thread_id: thread_id.clone(),
                         topic: topic.clone(),
                         round,
                         max_rounds,
                         prompt: prompt.clone(),
-                        available_targets,
+                        available_targets: available_pull_targets.clone(),
                         recent_posts: all_recent_posts,
                         is_moderator,
                         moderator_id: moderator_id.clone(),
@@ -651,13 +686,18 @@ impl RelayCoordinator {
                         unread_posts: unread_pull_posts,
                         latest_res_no,
                     };
+                    let total_timeout = if is_human_turn {
+                        None
+                    } else {
+                        Some(Duration::from_secs(MCP_REPLY_TOTAL_TIMEOUT_SECS))
+                    };
                     match self
                         .turn_hub
-                        .dispatch_and_await_reply(
+                        .dispatch_and_await_reply_opt_timeout(
                             &p.participant_id,
                             &p.display_name,
                             turn_prompt,
-                            Duration::from_secs(MCP_REPLY_TOTAL_TIMEOUT_SECS),
+                            total_timeout,
                             stop_rx.clone(),
                         )
                         .await
@@ -693,6 +733,15 @@ impl RelayCoordinator {
 
             let _ = elapsed_done_tx.send(true);
             timer_handle.abort();
+
+            if is_human_turn {
+                self.emit_status_update(|rt| {
+                    rt.human_turn_active = false;
+                    rt.human_turn_id = None;
+                    rt.human_turn_is_moderator = false;
+                    rt.human_turn_targets.clear();
+                });
+            }
 
             let reply_text = match reply_res {
                 Ok(t) => t,
@@ -783,6 +832,34 @@ impl RelayCoordinator {
                 .as_deref()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+
+            // Codex 助言：人間の「今回はパス」は空投稿を作らず下書きを残したまま司会（または指定先）へ順番を戻す
+            if is_human_turn && structured_action.as_deref() == Some("pass") {
+                if let Some(tx) = pull_result_tx.take() {
+                    let _ = tx.send(Err("PASSED".to_string()));
+                }
+                let next_target = if let Some(ref pid) = structured_next {
+                    if other_targets.iter().any(|(id, _)| id == pid) {
+                        pid.clone()
+                    } else if !is_moderator {
+                        moderator_id.clone()
+                    } else {
+                        other_targets
+                            .first()
+                            .map(|(id, _)| id.clone())
+                            .unwrap_or_else(|| moderator_id.clone())
+                    }
+                } else if !is_moderator {
+                    moderator_id.clone()
+                } else {
+                    other_targets
+                        .first()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| moderator_id.clone())
+                };
+                current_speaker_id = next_target;
+                continue;
+            }
 
             // 構造化指定時でも 1 行目に Prefix が混ざっていれば本文だけ綺麗に抽出
             let strip_optional_prefix = |raw: &str| -> (String, String) {
@@ -1129,6 +1206,10 @@ impl RelayCoordinator {
             rt.cooldown_remaining_secs = None;
             rt.waiting_elapsed_secs = None;
             rt.last_stop_reason = Some(final_reason.as_str().to_string());
+            rt.human_turn_active = false;
+            rt.human_turn_id = None;
+            rt.human_turn_is_moderator = false;
+            rt.human_turn_targets.clear();
         });
     }
 }
@@ -2042,6 +2123,186 @@ mod tests {
             d2.stopped.as_ref().unwrap().sub_reason.as_deref(),
             Some("moderator_unavailable")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn human_equal_participant_moderator_pass_without_empty_post_and_close() {
+        let dir = PathBuf::from(format!(
+            "{}\\ai_on_stage_human_p3_{}",
+            std::env::temp_dir().display(),
+            Uuid::new_v4()
+        ));
+        let store = ConversationStore::new(dir.join("threads"));
+
+        let mut reg = ParticipantRegistry::new();
+        let mut adp = AdapterStore::new();
+
+        // 人間（p_human：session_id=None で外部 MCP なりすまし不可能）
+        let human = reg.register_human_participant("p_human", "あなた");
+        assert_eq!(human.client_kind, ClientKind::Human);
+        assert!(human.session_id.is_none());
+        adp.insert(
+            human.participant_id.clone(),
+            ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                participant_id: human.participant_id.clone(),
+                display_name: human.display_name.clone(),
+                mascot_enhancement: None,
+            }),
+        );
+
+        // AI 参加者（Codex 相当）
+        let ai = reg
+            .register_external_hello(
+                "0.2",
+                "Codex",
+                ClientKind::Agent,
+                ParticipantManifest::default(),
+            )
+            .unwrap();
+        let _ = reg.update_permissions(
+            &ai.participant_id,
+            ParticipantPermissions {
+                can_read: true,
+                can_post: true,
+                can_relay: true,
+                tts_enabled: false,
+            },
+        );
+        adp.insert(
+            ai.participant_id.clone(),
+            ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                participant_id: ai.participant_id.clone(),
+                display_name: ai.display_name.clone(),
+                mascot_enhancement: None,
+            }),
+        );
+
+        let meta = store
+            .create_thread("人間司会テスト", "stage_relay", vec![], HashMap::new(), 10, json!({}))
+            .unwrap();
+        let hub = PullTurnHub::new();
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::new(Mutex::new(reg)),
+            Arc::new(Mutex::new(adp)),
+            hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+
+        let ai_id = ai.participant_id.clone();
+        let hub_h = hub.clone();
+        let human_task = tokio::spawn(async move {
+            // 1ターン目（人間司会）: 複数行テキストで Codex を指名
+            let crate::turn_hub::WaitTurnOutcome::Turn(t1) =
+                hub_h.wait_for_turn("p_human", 5).await.unwrap()
+            else {
+                panic!("Human turn 1 expected");
+            };
+            assert!(t1.is_moderator);
+            let rx1 = hub_h
+                .submit_turn_reply_with_routing(
+                    "p_human",
+                    &t1.turn_id,
+                    "1行目だよ\n2行目でCodexに振るね".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("continue".to_string()),
+                        next_speaker: Some(ai_id.clone()),
+                    },
+                )
+                .unwrap();
+            let _ = rx1.await.unwrap().unwrap();
+
+            // 3ターン目（Codex 返答後）: 今回はパス（空投稿を作らず Codex へ順番を渡す）
+            let crate::turn_hub::WaitTurnOutcome::Turn(t2) =
+                hub_h.wait_for_turn("p_human", 5).await.unwrap()
+            else {
+                panic!("Human turn 2 expected");
+            };
+            let rx2 = hub_h
+                .submit_turn_reply_with_routing(
+                    "p_human",
+                    &t2.turn_id,
+                    "".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("pass".to_string()),
+                        next_speaker: Some(ai_id.clone()),
+                    },
+                )
+                .unwrap();
+            let pass_res = rx2.await.unwrap();
+            assert_eq!(pass_res.unwrap_err(), "PASSED");
+
+            // 5ターン目: 人間司会が「会話を締める」
+            let crate::turn_hub::WaitTurnOutcome::Turn(t3) =
+                hub_h.wait_for_turn("p_human", 5).await.unwrap()
+            else {
+                panic!("Human turn 3 expected");
+            };
+            let rx3 = hub_h
+                .submit_turn_reply_with_routing(
+                    "p_human",
+                    &t3.turn_id,
+                    "ありがとう、閉会します！".to_string(),
+                    TurnRoutingDirective {
+                        action: Some("close".to_string()),
+                        next_speaker: None,
+                    },
+                )
+                .unwrap();
+            let _ = rx3.await.unwrap().unwrap();
+        });
+
+        let ai_id2 = ai.participant_id.clone();
+        let hub_ai = hub.clone();
+        let ai_task = tokio::spawn(async move {
+            for round_no in 1..=2 {
+                let crate::turn_hub::WaitTurnOutcome::Turn(t) =
+                    hub_ai.wait_for_turn(&ai_id2, 5).await.unwrap()
+                else {
+                    panic!("AI turn {} expected", round_no);
+                };
+                let rx = hub_ai
+                    .submit_turn_reply_with_routing(
+                        &ai_id2,
+                        &t.turn_id,
+                        format!("AI応答 #{}", round_no),
+                        TurnRoutingDirective::default(),
+                    )
+                    .unwrap();
+                let _ = rx.await.unwrap().unwrap();
+            }
+        });
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "人間参加とパス検証".to_string(),
+                "p_human".to_string(),
+                10,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        human_task.await.unwrap();
+        ai_task.await.unwrap();
+        for _ in 0..80 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let d = store.load_thread(&meta.thread_id).unwrap();
+        // パスは空投稿を作らないため、人間(2) + AI(2) = 計4件ちょうど！
+        assert_eq!(d.posts.len(), 4);
+        assert!(d.posts[0].body.contains('\n'));
+        assert_eq!(d.stopped.as_ref().unwrap().reason, "moderator_closed");
+        assert_eq!(d.meta.moderator_id.as_deref(), Some("p_human"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
