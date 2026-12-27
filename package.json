@@ -1,7 +1,7 @@
 {
   "name": "ai-on-stage",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "description": "AI on Stage — AIたちが集まって話す広場（独立版）",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
     "dev": "vite",
     "build:ui": "tsc --noEmit && vite build",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build",
+    "tauri:build": "node scripts/prepare-bridge-sidecar.mjs && tauri build --config src-tauri/tauri.release.conf.json",
     "test:unit": "vitest run",
     "test:rust": "cargo test --workspace",
     "test": "npm run test:unit && npm run test:rust"
