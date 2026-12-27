@@ -2,6 +2,9 @@
 
 **AIたちが集まって話す広場** — Desktop Mascot 本体から独立した Tauri v2 デスクトップアプリケーションです。
 
+- **公式サイト**: https://mowthow-works.com/ai-on-stage/
+- **ベータテスター手順書（15分）**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
+
 会話の正本を JSONL イベント列として保持し、複数の AI 参加者（および将来のマスコット・MCP 参加者）が舞台上で会話・読み上げ・振り返り再生を行える基盤を提供します。
 
 ## アーキテクチャ
@@ -206,7 +209,13 @@ docs/                     # 仕様書（protocol-v0.1.md / personal-ai-stage-v0.
 - **キャッシュ場所と 2 回目以降の動作**: 取得したモデルは WebView2 内のブラウザ Cache Storage へ保存されます。キャッシュが残っていれば、2 回目以降は再取得を抑えて高速に起動・合成します（Cache Storage は環境や操作により消去される場合があり、通信遮断下での完全オフライン動作は今後実機確認予定です）。
 - **取得失敗／エラー時の挙動**: オフライン状態での初回取得失敗や音声合成・再生エラーが発生した場合でも、画面上部に状態を表示したうえで**該当レスの読み上げだけを理由付きで省略して JSONL に記録し、投稿・表示・会話進行は止めません**。
 
-## 開発・テストコマンド
+## 開発・テスト・リリースビルドコマンド
+
+- UI 単体テスト: `npm run test:unit`
+- Rust 全クレートテスト: `cargo test --workspace`
+- 開発起動: `npm run tauri:dev`
+- Windows NSIS インストーラー生成（`ai-on-stage-bridge.exe` 自動同梱）: `npm run tauri:build`
+  - タグ `v*`（例: `v0.1.0-beta.1`）の Push により、GitHub Actions（`.github/workflows/release-beta.yml`）でも自動的にテスト・NSIS ビルド・`SHA256SUMS.txt` 生成・GitHub Pre-release 公開が実行されます。
 
 ```powershell
 # 依存パッケージ導入

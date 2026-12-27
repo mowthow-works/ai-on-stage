@@ -1,0 +1,106 @@
+name: Build & Release AI on Stage (Windows NSIS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_draft_release:
+        description: "テスト用ビルドのみ（false）"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 NSIS Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run unit tests (UI & Rust)
+        shell: pwsh
+        run: |
+          npm run test:unit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build NSIS installer with ai-on-stage-bridge sidecar
+        shell: pwsh
+        run: |
+          npm run tauri:build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify installer and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $bridge = "src-tauri\binaries\ai-on-stage-bridge-x86_64-pc-windows-msvc.exe"
+          if (-not (Test-Path $bridge)) {
+            throw "Expected sidecar binary not found: $bridge"
+          }
+          $installers = Get-ChildItem "target\release\bundle\nsis\*-setup.exe"
+          if (-not $installers -or $installers.Count -eq 0) {
+            throw "NSIS installer (*-setup.exe) not found under target\release\bundle\nsis\"
+          }
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          $lines = @()
+          foreach ($f in $installers) {
+            Copy-Item $f.FullName -Destination "release-assets\$($f.Name)" -Force
+            $hash = (Get-FileHash -Algorithm SHA256 -Path "release-assets\$($f.Name)").Hash.ToLowerInvariant()
+            $lines += "$hash  $($f.Name)"
+            Write-Host "Built installer: $($f.Name) ($([math]::Round($f.Length / 1MB, 2)) MB) SHA256=$hash"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "release-assets\SHA256SUMS.txt"),
+            (($lines -join "`n") + "`n"),
+            (New-Object System.Text.UTF8Encoding $false)
+          )
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-on-stage-windows-nsis
+          path: |
+            release-assets/*
+          if-no-files-found: error
+
+      - name: Create GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          body: |
+            ## AI on Stage ${{ github.ref_name }}（Windows x64 インストーラー）
+
+            - 公式サイト: https://mowthow-works.com/ai-on-stage/
+            - 15分ベータテスター手順書: `docs/beta-tester-guide.md`
+
+            ### 配布物
+            - `*-setup.exe`: Windows x64 NSIS インストーラー（`ai-on-stage-bridge.exe` 同梱・管理者権限不要）
+            - `SHA256SUMS.txt`: インストーラーの SHA-256 チェックサム
+
+            > **Windows SmartScreen 警告について**: ベータ版インストーラーはコード署名未付与のため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。「詳細情報」→「実行」で起動できます（事前に `SHA256SUMS.txt` との一致確認を推奨します）。
+          files: |
+            release-assets/*-setup.exe
+            release-assets/SHA256SUMS.txt
