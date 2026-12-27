@@ -37,8 +37,8 @@ use stage_participants::discovery::{
     normalize_endpoint_key, scan_mascots_discovery_dir, NearbyMascotInfo,
 };
 use stage_participants::irodori_cpu::{
-    probe_irodori_cpu, render_irodori_speech, IrodoriCpuProbeResult, ParticipantVoicePref,
-    VoicePrefsState, VoicePrefsStore,
+    normalize_chibi_voice_id, probe_irodori_cpu, render_irodori_speech, IrodoriCpuProbeResult,
+    ParticipantVoicePref, VoicePrefsState, VoicePrefsStore,
 };
 use stage_participants::irodori_voice_registry::{
     cleanup_stale_temp_wavs, convert_and_prepare_reference_voice, inspect_reference_wav,
@@ -701,12 +701,18 @@ fn enqueue_post_speech(
         .unwrap_or(participant.permissions.tts_enabled);
 
     let pref_key = participant_voice_pref_key(participant);
-    let has_irodori_pref = voice_prefs
+    let saved_pref = voice_prefs
         .lock()
         .ok()
-        .and_then(|vp| vp.get_participant_pref(&pref_key))
+        .and_then(|vp| vp.get_participant_pref(&pref_key));
+    let has_irodori_pref = saved_pref
+        .as_ref()
         .map(|pref| pref.engine == "irodori_cpu")
         .unwrap_or(false);
+    let preferred_chibi_voice = saved_pref
+        .as_ref()
+        .map(|pref| normalize_chibi_voice_id(&pref.chibi_voice_id))
+        .unwrap_or_default();
 
     let effective_engine = if has_irodori_pref && participant.manifest.voice_engine != "mascot_render" {
         "irodori_cpu".to_string()
@@ -716,6 +722,14 @@ fn enqueue_post_speech(
         participant.manifest.voice_engine.clone()
     };
 
+    let effective_voice_id = if !preferred_chibi_voice.is_empty() {
+        preferred_chibi_voice
+    } else if participant.manifest.voice_id.is_empty() {
+        "mio".to_string()
+    } else {
+        participant.manifest.voice_id.clone()
+    };
+
     let _ = audio.enqueue(SpeechEnqueueRequest {
         thread_id: post.thread_id.clone(),
         post_id: post.post_id.clone(),
@@ -723,11 +737,7 @@ fn enqueue_post_speech(
         speaker: post.speaker.clone(),
         speaker_name: post.speaker_name.clone(),
         engine: effective_engine,
-        voice_id: if participant.manifest.voice_id.is_empty() {
-            "mio".to_string()
-        } else {
-            participant.manifest.voice_id.clone()
-        },
+        voice_id: effective_voice_id,
         raw_body: post.body.clone(),
         speech_enabled,
     });
@@ -2106,9 +2116,13 @@ fn set_participant_voice_pref(
         } else {
             "chibi-tts".to_string()
         };
+        let next_chibi_voice = normalize_chibi_voice_id(&pref.chibi_voice_id);
         let updated = reg
             .update_manifest(&participant_id, |m| {
                 m.voice_engine = next_engine;
+                if !next_chibi_voice.is_empty() {
+                    m.voice_id = next_chibi_voice;
+                }
             })
             .map_err(|e| format!("マニフェスト更新エラー: {}", e))?;
         (key, updated)
@@ -2247,6 +2261,7 @@ async fn register_irodori_reference_voice(
             voice_caption: String::new(),
             model: String::new(),
             speed: None,
+            ..Default::default()
         };
         let snap = vp.set_participant_pref(&participant_key, next_pref)?;
 
