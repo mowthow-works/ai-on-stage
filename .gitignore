@@ -18,3 +18,6 @@ coverage/
 Thumbs.db
 *.log
 *.tmp
+
+# Local media / promotional video workspace
+mv/
