@@ -82,6 +82,7 @@ pub struct AppState {
     pub registry: Arc<Mutex<ParticipantRegistry>>,
     pub adapters: Arc<Mutex<AdapterStore>>,
     pub stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
+    pub stashed_mascot_permissions: Arc<Mutex<HashMap<String, ParticipantPermissions>>>,
     pub avatar_cache: AvatarCacheStore,
     pub voice_prefs: Arc<Mutex<VoicePrefsStore>>,
     pub startup_voice_cleanup_notice: Arc<Mutex<Option<String>>>,
@@ -98,12 +99,81 @@ pub struct AppState {
     pub demo_mode: bool,
 }
 
+/// 5 秒間隔の `renew` で一時的な通信エラーを許容する連続回数（3 回 = 15 秒 ＜ TTL 45 秒）。
+const MAX_CONSECUTIVE_LEASE_RENEW_ERRORS: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LeaseRenewAction {
+    KeepAlive,
+    RetryTransientError,
+    Lost(String),
+}
+
+fn classify_lease_renew_outcome(
+    renew_res: Result<(bool, Option<String>), String>,
+    consecutive_errors: &mut u32,
+) -> LeaseRenewAction {
+    match renew_res {
+        Ok((true, _)) => {
+            *consecutive_errors = 0;
+            LeaseRenewAction::KeepAlive
+        }
+        Ok((false, reason)) => {
+            // マスコット側での明示的な単体復帰・後勝ち解除は即座に尊重する
+            *consecutive_errors = 0;
+            LeaseRenewAction::Lost(reason.unwrap_or_else(|| "released_by_mascot".to_string()))
+        }
+        Err(err) => {
+            *consecutive_errors = consecutive_errors.saturating_add(1);
+            if *consecutive_errors >= MAX_CONSECUTIVE_LEASE_RENEW_ERRORS {
+                LeaseRenewAction::Lost(err)
+            } else {
+                LeaseRenewAction::RetryTransientError
+            }
+        }
+    }
+}
+
+/// 単体復帰・リース喪失時に元の個別権限を退避したうえで、投稿・リレー停止＆Offline 化する。
+fn apply_mascot_release_state(
+    reg: &mut ParticipantRegistry,
+    stashed: &mut HashMap<String, ParticipantPermissions>,
+    participant_id: &str,
+) -> Option<Participant> {
+    let existing = reg.get(participant_id).cloned()?;
+    if existing.presence != PresenceState::Offline {
+        stashed
+            .entry(participant_id.to_string())
+            .or_insert_with(|| existing.permissions.clone());
+    }
+    let mut perms = existing.permissions;
+    perms.can_post = false;
+    perms.can_relay = false;
+    let _ = reg.update_permissions(participant_id, perms);
+    reg.update_presence(participant_id, PresenceState::Offline).ok()
+}
+
+/// 舞台へ戻す際、退避していた元の個別権限（OFF にしていた項目を勝手に ON にしない）を復元して Online 化する。
+fn apply_mascot_rejoin_state(
+    reg: &mut ParticipantRegistry,
+    stashed: &mut HashMap<String, ParticipantPermissions>,
+    participant_id: &str,
+) -> Result<Participant, String> {
+    if let Some(prev_perms) = stashed.remove(participant_id) {
+        let _ = reg.update_permissions(participant_id, prev_perms);
+    }
+    reg.update_presence(participant_id, PresenceState::Online)
+        .map_err(|e| format!("presence 更新エラー: {}", e))
+}
+
 async fn start_stage_participation_lease(
     app: AppHandle,
     stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
+    registry: Arc<Mutex<ParticipantRegistry>>,
+    stashed_perms: Arc<Mutex<HashMap<String, ParticipantPermissions>>>,
     participant_id: String,
     adapter: MascotMcpAdapter,
-) {
+) -> Result<(), String> {
     // 既存リースがあれば停止
     if let Ok(mut map) = stage_leases.lock() {
         if let Some(prev) = map.remove(&participant_id) {
@@ -111,15 +181,13 @@ async fn start_stage_participation_lease(
         }
     }
 
-    let Ok(resp) = adapter
+    let resp = adapter
         .stage_participation("enter", None, DEFAULT_STAGE_LEASE_TTL_SECS, "AI on Stage")
         .await
-    else {
-        return;
-    };
-    let Some(initial_lease_id) = resp.lease_id else {
-        return;
-    };
+        .map_err(|e| format!("舞台参加リース取得（enter）に失敗しました: {}", e))?;
+    let initial_lease_id = resp
+        .lease_id
+        .ok_or_else(|| "マスコットから有効な lease_id が返されませんでした".to_string())?;
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     if let Ok(mut map) = stage_leases.lock() {
@@ -144,6 +212,7 @@ async fn start_stage_participation_lease(
     let leases_bg = Arc::clone(&stage_leases);
     tauri::async_runtime::spawn(async move {
         let current_lease_id = initial_lease_id;
+        let mut consecutive_errors: u32 = 0;
         let mut tick = tokio::time::interval(Duration::from_secs(STAGE_LEASE_RENEW_INTERVAL_SECS));
         tick.tick().await; // 初回即時 tick を消費
         loop {
@@ -165,38 +234,51 @@ async fn start_stage_participation_lease(
                             DEFAULT_STAGE_LEASE_TTL_SECS,
                             "AI on Stage",
                         )
-                        .await;
-                    let lost_reason: Option<String> = match renew_res {
-                        Ok(r) if r.active => None,
-                        Ok(r) => Some(r.reason.unwrap_or_else(|| "released_by_mascot".to_string())),
-                        Err(err) => Some(err),
-                    };
-                    if let Some(reason) = lost_reason {
-                        // トレイ手動復帰・他舞台の後勝ち取得・ブリッジOFF等を尊重し、
-                        // 自動再 enter で再隠蔽せずリースを終了して UI へ通知する。
-                        if let Ok(mut map) = leases_bg.lock() {
-                            if map
-                                .get(&participant_id)
-                                .map(|e| e.lease_id == current_lease_id)
-                                .unwrap_or(false)
-                            {
-                                map.remove(&participant_id);
-                            }
+                        .await
+                        .map(|r| (r.active, r.reason));
+                    match classify_lease_renew_outcome(renew_res, &mut consecutive_errors) {
+                        LeaseRenewAction::KeepAlive | LeaseRenewAction::RetryTransientError => {
+                            continue;
                         }
-                        let _ = app.emit(
-                            "stage:mascot_lease_changed",
-                            json!({
-                                "participant_id": participant_id,
-                                "active": false,
-                                "reason": reason,
-                            }),
-                        );
-                        break;
+                        LeaseRenewAction::Lost(reason) => {
+                            // トレイ手動復帰・他舞台の後勝ち取得・連続通信障害時は、
+                            // 自動再 enter せずリースを終了し、UI と整合するよう Offline＋権限退避へ移行する。
+                            if let Ok(mut map) = leases_bg.lock() {
+                                if map
+                                    .get(&participant_id)
+                                    .map(|e| e.lease_id == current_lease_id)
+                                    .unwrap_or(false)
+                                {
+                                    map.remove(&participant_id);
+                                }
+                            }
+                            if let (Ok(mut reg), Ok(mut stashed)) =
+                                (registry.lock(), stashed_perms.lock())
+                            {
+                                if let Some(updated) = apply_mascot_release_state(
+                                    &mut reg,
+                                    &mut stashed,
+                                    &participant_id,
+                                ) {
+                                    let _ = app.emit("stage:participant_updated", &updated);
+                                }
+                            }
+                            let _ = app.emit(
+                                "stage:mascot_lease_changed",
+                                json!({
+                                    "participant_id": participant_id,
+                                    "active": false,
+                                    "reason": reason,
+                                }),
+                            );
+                            break;
+                        }
                     }
                 }
             }
         }
     });
+    Ok(())
 }
 
 async fn release_stage_participation_lease(
@@ -1013,9 +1095,11 @@ async fn approve_participant_capabilities(
     }
 
     if supports_stage_participation {
-        start_stage_participation_lease(
+        let _ = start_stage_participation_lease(
             app.clone(),
             Arc::clone(&state.stage_leases),
+            Arc::clone(&state.registry),
+            Arc::clone(&state.stashed_mascot_permissions),
             participant.participant_id.clone(),
             lease_adapter,
         )
@@ -1267,9 +1351,11 @@ async fn register_mascot_adapter(
     }
 
     if supports_stage_participation {
-        start_stage_participation_lease(
+        let _ = start_stage_participation_lease(
             app.clone(),
             Arc::clone(&state.stage_leases),
+            Arc::clone(&state.registry),
+            Arc::clone(&state.stashed_mascot_permissions),
             participant.participant_id.clone(),
             lease_adapter,
         )
@@ -1515,22 +1601,29 @@ async fn summon_discovered_mascot(
         return Err(format!("マスコットへの接続に失敗しました: {}", err));
     }
 
+    if adapter.config.supports_stage_participation {
+        start_stage_participation_lease(
+            app.clone(),
+            Arc::clone(&state.stage_leases),
+            Arc::clone(&state.registry),
+            Arc::clone(&state.stashed_mascot_permissions),
+            participant_id.clone(),
+            adapter.clone(),
+        )
+        .await?;
+    }
+
     let mut updated_participant = {
         let mut reg = state
             .registry
             .lock()
             .map_err(|_| "registry lock poisoned".to_string())?;
+        let mut stashed = state
+            .stashed_mascot_permissions
+            .lock()
+            .map_err(|_| "stashed_mascot_permissions lock poisoned".to_string())?;
         let p = if reg.get(&participant_id).is_some() {
-            let mut perms = reg
-                .get(&participant_id)
-                .map(|x| x.permissions.clone())
-                .unwrap_or_else(ParticipantPermissions::local_stage_default);
-            perms.can_read = true;
-            perms.can_post = true;
-            perms.can_relay = true;
-            let _ = reg.update_permissions(&participant_id, perms);
-            reg.update_presence(&participant_id, PresenceState::Online)
-                .map_err(|e| format!("presence 更新エラー: {}", e))?
+            apply_mascot_rejoin_state(&mut reg, &mut stashed, &participant_id)?
         } else {
             let cached_manifest = state
                 .avatar_cache
@@ -1604,16 +1697,6 @@ async fn summon_discovered_mascot(
         }
     }
 
-    if adapter.config.supports_stage_participation {
-        start_stage_participation_lease(
-            app.clone(),
-            Arc::clone(&state.stage_leases),
-            participant_id.clone(),
-            adapter.clone(),
-        )
-        .await;
-    }
-
     if let Ok(mut scfg) = state.speech_config.lock() {
         scfg.participants
             .insert(participant_id.clone(), updated_participant.permissions.tts_enabled);
@@ -1654,14 +1737,11 @@ async fn release_mascot_stage_lease(
         "mascot_manual_restore",
         "マスコットを単体へ戻したため舞台ターンを解除しました",
     );
-    if let Ok(mut reg) = state.registry.lock() {
-        if let Some(existing) = reg.get(&participant_id).cloned() {
-            let mut perms = existing.permissions;
-            perms.can_relay = false;
-            perms.can_post = false;
-            let _ = reg.update_permissions(&participant_id, perms);
-        }
-        if let Ok(updated) = reg.update_presence(&participant_id, PresenceState::Offline) {
+    if let (Ok(mut reg), Ok(mut stashed)) = (
+        state.registry.lock(),
+        state.stashed_mascot_permissions.lock(),
+    ) {
+        if let Some(updated) = apply_mascot_release_state(&mut reg, &mut stashed, &participant_id) {
             let _ = app.emit("stage:participant_updated", &updated);
         }
     }
@@ -1763,10 +1843,12 @@ async fn refresh_mascot_profile(
             start_stage_participation_lease(
                 app.clone(),
                 Arc::clone(&state.stage_leases),
+                Arc::clone(&state.registry),
+                Arc::clone(&state.stashed_mascot_permissions),
                 participant_id.clone(),
                 lease_adapter,
             )
-            .await;
+            .await?;
         }
     } else {
         release_stage_participation_lease(&state.stage_leases, &participant_id).await;
@@ -1777,6 +1859,12 @@ async fn refresh_mascot_profile(
             .registry
             .lock()
             .map_err(|_| "registry lock poisoned".to_string())?;
+        let mut stashed = state
+            .stashed_mascot_permissions
+            .lock()
+            .map_err(|_| "stashed_mascot_permissions lock poisoned".to_string())?;
+        // 疎通＆舞台参加リースが有効になったため、退避していた元の個別権限を復元し Online へ復帰させる
+        let _ = apply_mascot_rejoin_state(&mut reg, &mut stashed, &participant_id)?;
         reg.update_manifest(&participant_id, |m| {
             m.supports_render_voice = supports_render_voice;
             if supports_render_voice {
@@ -3488,6 +3576,7 @@ pub fn run() {
                 registry,
                 adapters,
                 stage_leases,
+                stashed_mascot_permissions: Arc::new(Mutex::new(HashMap::new())),
                 avatar_cache,
                 voice_prefs,
                 startup_voice_cleanup_notice,
@@ -3705,5 +3794,97 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mascot_release_and_rejoin_preserves_custom_permissions_and_prevents_offline_post() {
+        let mut reg = ParticipantRegistry::new();
+        let p = reg.register_mascot_participant(
+            Some("p_mascot_lucky"),
+            "ラッキー",
+            ParticipantManifest::default(),
+        );
+        // ユーザーが個別に tts_enabled=false に変更していたケースを再現
+        let mut custom_perms = p.permissions.clone();
+        custom_perms.can_read = true;
+        custom_perms.can_post = true;
+        custom_perms.can_relay = true;
+        custom_perms.tts_enabled = false;
+        reg.update_permissions(&p.participant_id, custom_perms.clone())
+            .unwrap();
+
+        let mut stashed = HashMap::new();
+
+        // 1. 単体へ戻す → Offline かつ投稿・リレー不可、元権限を退避
+        let released = apply_mascot_release_state(&mut reg, &mut stashed, &p.participant_id).unwrap();
+        assert_eq!(released.presence, PresenceState::Offline);
+        assert!(!released.permissions.can_post);
+        assert!(!released.permissions.can_relay);
+        assert!(!released.permissions.tts_enabled);
+
+        // 2. 二重リリースされても退避済み元権限が false/false で上書きされないこと
+        let released2 = apply_mascot_release_state(&mut reg, &mut stashed, &p.participant_id).unwrap();
+        assert_eq!(released2.presence, PresenceState::Offline);
+
+        // 3. 舞台へ戻す → Online へ復帰し、元の個別権限（tts_enabled=false のまま）が復元されること
+        let rejoined = apply_mascot_rejoin_state(&mut reg, &mut stashed, &p.participant_id).unwrap();
+        assert_eq!(rejoined.presence, PresenceState::Online);
+        assert!(rejoined.permissions.can_post);
+        assert!(rejoined.permissions.can_relay);
+        assert!(!rejoined.permissions.tts_enabled);
+        assert!(stashed.is_empty());
+    }
+
+    #[test]
+    fn lease_renew_retries_transient_errors_and_stops_on_explicit_release() {
+        let mut errs = 0u32;
+        assert_eq!(
+            classify_lease_renew_outcome(Ok((true, None)), &mut errs),
+            LeaseRenewAction::KeepAlive
+        );
+        assert_eq!(errs, 0);
+
+        // 一時エラー 1〜2 回目はリトライ継続
+        assert_eq!(
+            classify_lease_renew_outcome(Err("timeout 1".to_string()), &mut errs),
+            LeaseRenewAction::RetryTransientError
+        );
+        assert_eq!(errs, 1);
+        assert_eq!(
+            classify_lease_renew_outcome(Err("timeout 2".to_string()), &mut errs),
+            LeaseRenewAction::RetryTransientError
+        );
+        assert_eq!(errs, 2);
+
+        // 成功すればカウンタリセット
+        assert_eq!(
+            classify_lease_renew_outcome(Ok((true, None)), &mut errs),
+            LeaseRenewAction::KeepAlive
+        );
+        assert_eq!(errs, 0);
+
+        // 3 回連続エラーで Lost
+        assert_eq!(
+            classify_lease_renew_outcome(Err("err 1".to_string()), &mut errs),
+            LeaseRenewAction::RetryTransientError
+        );
+        assert_eq!(
+            classify_lease_renew_outcome(Err("err 2".to_string()), &mut errs),
+            LeaseRenewAction::RetryTransientError
+        );
+        assert_eq!(
+            classify_lease_renew_outcome(Err("err 3".to_string()), &mut errs),
+            LeaseRenewAction::Lost("err 3".to_string())
+        );
+
+        // マスコット側の明示解除（active=false）は 1 回で即 Lost
+        let mut errs2 = 0u32;
+        assert_eq!(
+            classify_lease_renew_outcome(
+                Ok((false, Some("user_restored_from_tray".to_string()))),
+                &mut errs2
+            ),
+            LeaseRenewAction::Lost("user_restored_from_tray".to_string())
+        );
     }
 }

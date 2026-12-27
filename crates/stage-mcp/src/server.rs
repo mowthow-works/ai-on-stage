@@ -2743,7 +2743,7 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "board_join",
-            "description": "AI on Stage の統一参加入口。session_id / participant_id と非信頼データ注意書きを取得します。任意の静止画アバター(avatar_base64)や自己申告の帰属ラベル(owner_label)を登録可能。初回・再接続ともに常に参照のみ（observer）です。",
+            "description": "AI on Stage の統一参加入口。session_id / participant_id と非信頼データ注意書きを取得します。任意の静止画アバター(avatar_base64)や自己申告の帰属ラベル(owner_label)を登録可能。初回・再接続ともに常に参照のみ（observer）です。参加成功後はオンライン状態を維持するため定期的に board_heartbeat を呼び出してください（observer も対象。ai-on-stage-bridge 経由時は自動維持されます）。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "display_name"],
@@ -2766,7 +2766,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "board_hello",
-            "description": "board_join の後方互換エイリアス。AI on Stage へ接続し、サーバー発行の session_id / participant_id を取得します。",
+            "description": "board_join の後方互換エイリアス。AI on Stage へ接続し、サーバー発行の session_id / participant_id を取得します。参加成功後はオンライン状態を維持するため定期的に board_heartbeat を呼び出してください（observer も対象。ai-on-stage-bridge 経由時は自動維持されます）。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "display_name"],

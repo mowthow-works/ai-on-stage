@@ -7,11 +7,15 @@
 
 use crate::server::McpServerInfo;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+
+const MAX_CONSECUTIVE_BRIDGE_HEARTBEAT_ERRORS: u32 = 3;
+const DEFAULT_BRIDGE_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 
 pub const MAX_INFO_FILE_BYTES: u64 = 16 * 1024;
 pub const MAX_BRIDGE_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -428,9 +432,67 @@ fn jsonrpc_error_bytes(id: Value, code: i64, message: &str) -> Vec<u8> {
     .unwrap_or_else(|_| b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}".to_vec())
 }
 
+#[derive(Debug, Clone)]
+struct ActiveBridgeSession {
+    participant_id: String,
+    session_id: String,
+    interval: Duration,
+    next_due: tokio::time::Instant,
+    consecutive_errors: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeartbeatOutcomeAction {
+    ResetAndContinue,
+    RetryTransient,
+    StopSession,
+}
+
+fn classify_bridge_heartbeat_outcome(
+    outcome: &HttpPostOutcome,
+    consecutive_errors: &mut u32,
+) -> HeartbeatOutcomeAction {
+    match outcome {
+        HttpPostOutcome::Response { status: 200, body } => {
+            if let Ok(val) = serde_json::from_slice::<Value>(body) {
+                let has_rpc_error = val.get("error").is_some();
+                let is_tool_error = val
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if has_rpc_error || is_tool_error {
+                    // セッション失効・強制退出・参加者不在などは即停止（自動再参加は行わない）
+                    *consecutive_errors = 0;
+                    return HeartbeatOutcomeAction::StopSession;
+                }
+            }
+            *consecutive_errors = 0;
+            HeartbeatOutcomeAction::ResetAndContinue
+        }
+        HttpPostOutcome::Response { status: 401, .. } => {
+            // 認証不一致（サーバー再起動等）は即停止（自動再参加は行わない）
+            *consecutive_errors = 0;
+            HeartbeatOutcomeAction::StopSession
+        }
+        HttpPostOutcome::ConnectFailed
+        | HttpPostOutcome::IoError(_)
+        | HttpPostOutcome::Response { .. } => {
+            *consecutive_errors = consecutive_errors.saturating_add(1);
+            if *consecutive_errors >= MAX_CONSECUTIVE_BRIDGE_HEARTBEAT_ERRORS {
+                HeartbeatOutcomeAction::StopSession
+            } else {
+                HeartbeatOutcomeAction::RetryTransient
+            }
+        }
+    }
+}
+
 pub struct McpStdioBridge {
     info_file_path: PathBuf,
     cached_target: Option<VerifiedMcpTarget>,
+    active_sessions: HashMap<String, ActiveBridgeSession>,
+    heartbeat_req_seq: u64,
 }
 
 impl McpStdioBridge {
@@ -438,6 +500,165 @@ impl McpStdioBridge {
         Self {
             info_file_path,
             cached_target: None,
+            active_sessions: HashMap::new(),
+            heartbeat_req_seq: 1,
+        }
+    }
+
+    /// `board_join` / `board_hello` / `board_leave` の結果を監視し、
+    /// 複数 `participant_id` の自動ハートビート対象を安全に更新する（`session_id` は一切ログ出力しない）。
+    fn update_active_sessions_from_exchange(&mut self, rpc: &Value, response_body: &[u8]) {
+        if rpc.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+            return;
+        }
+        let tool_name = rpc
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        if tool_name == "board_leave" {
+            if let Some(pid) = rpc
+                .get("params")
+                .and_then(|p| p.get("arguments"))
+                .and_then(|a| a.get("participant_id"))
+                .and_then(|v| v.as_str())
+            {
+                self.active_sessions.remove(pid);
+            }
+            return;
+        }
+
+        if tool_name != "board_join" && tool_name != "board_hello" {
+            return;
+        }
+
+        let Ok(resp) = serde_json::from_slice::<Value>(response_body) else {
+            return;
+        };
+        if resp.get("error").is_some() {
+            return;
+        }
+        let Some(result) = resp.get("result") else {
+            return;
+        };
+        if result
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(sc) = result.get("structuredContent") else {
+            return;
+        };
+        let Some(pid) = sc.get("participant_id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(sid) = sc.get("session_id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if pid.trim().is_empty() || sid.trim().is_empty() {
+            return;
+        }
+        let ttl_secs = sc
+            .get("presence_ttl_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30);
+        let interval_secs = (ttl_secs / 3).clamp(5, 20);
+        let interval = Duration::from_secs(if interval_secs == 0 {
+            DEFAULT_BRIDGE_HEARTBEAT_INTERVAL_SECS
+        } else {
+            interval_secs
+        });
+        let now = tokio::time::Instant::now();
+        self.active_sessions.insert(
+            pid.to_string(),
+            ActiveBridgeSession {
+                participant_id: pid.to_string(),
+                session_id: sid.to_string(),
+                interval,
+                next_due: now + interval,
+                consecutive_errors: 0,
+            },
+        );
+    }
+
+    fn next_heartbeat_deadline(&self) -> Option<tokio::time::Instant> {
+        self.active_sessions.values().map(|s| s.next_due).min()
+    }
+
+    /// 期限に達した参加セッションへ presence 維持専用 `board_heartbeat` を送信する。
+    async fn send_due_heartbeats(&mut self) {
+        let now = tokio::time::Instant::now();
+        let due_pids: Vec<String> = self
+            .active_sessions
+            .iter()
+            .filter(|(_, s)| s.next_due <= now)
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        if due_pids.is_empty() {
+            return;
+        }
+
+        let target = match self.cached_target.clone() {
+            Some(t) => t,
+            None => match load_verified_mcp_server_info(&self.info_file_path) {
+                Ok(t) => {
+                    self.cached_target = Some(t.clone());
+                    t
+                }
+                Err(_) => {
+                    for pid in due_pids {
+                        if let Some(sess) = self.active_sessions.get_mut(&pid) {
+                            sess.consecutive_errors = sess.consecutive_errors.saturating_add(1);
+                            if sess.consecutive_errors >= MAX_CONSECUTIVE_BRIDGE_HEARTBEAT_ERRORS {
+                                self.active_sessions.remove(&pid);
+                            } else {
+                                sess.next_due = now + sess.interval;
+                            }
+                        }
+                    }
+                    return;
+                }
+            },
+        };
+
+        for pid in due_pids {
+            let Some(sess_snapshot) = self.active_sessions.get(&pid).cloned() else {
+                continue;
+            };
+            let req_id = format!("bridge_hb_{}", self.heartbeat_req_seq);
+            self.heartbeat_req_seq = self.heartbeat_req_seq.saturating_add(1);
+            let payload = match serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_heartbeat",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "participant_id": sess_snapshot.participant_id,
+                        "session_id": sess_snapshot.session_id
+                    }
+                }
+            })) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+
+            let outcome = post_to_loopback_mcp(&target, &payload).await;
+            if let Some(sess) = self.active_sessions.get_mut(&pid) {
+                match classify_bridge_heartbeat_outcome(&outcome, &mut sess.consecutive_errors) {
+                    HeartbeatOutcomeAction::ResetAndContinue
+                    | HeartbeatOutcomeAction::RetryTransient => {
+                        sess.next_due = tokio::time::Instant::now() + sess.interval;
+                    }
+                    HeartbeatOutcomeAction::StopSession => {
+                        self.active_sessions.remove(&pid);
+                    }
+                }
+            }
         }
     }
 
@@ -521,6 +742,9 @@ impl McpStdioBridge {
         match outcome {
             HttpPostOutcome::Response { status: 202, .. } => None,
             HttpPostOutcome::Response { status: 200, body } => {
+                if !body.is_empty() {
+                    self.update_active_sessions_from_exchange(&rpc, &body);
+                }
                 if is_notification {
                     None
                 } else if body.is_empty() {
@@ -593,15 +817,41 @@ impl McpStdioBridge {
     }
 
     /// 任意の `AsyncBufRead` / `AsyncWrite` 対に対して stdio ブリッジループを実行する。
+    /// `board_join` / `board_hello` 済みのセッションがある間は自動で `board_heartbeat` を維持し、
+    /// `board_leave`・セッション失効・stdio 切断（EOF）時に停止する。
     pub async fn run_io_loop<R, W>(&mut self, reader: R, mut writer: W) -> Result<(), String>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
         let mut reader = reader;
-        while let Some((raw, framing)) = read_stdio_message(&mut reader).await? {
-            if let Some(resp_bytes) = self.handle_raw_message(&raw).await {
-                write_stdio_message(&mut writer, &resp_bytes, framing).await?;
+        loop {
+            if let Some(deadline) = self.next_heartbeat_deadline() {
+                tokio::select! {
+                    biased;
+                    msg_res = read_stdio_message(&mut reader) => {
+                        match msg_res? {
+                            Some((raw, framing)) => {
+                                if let Some(resp_bytes) = self.handle_raw_message(&raw).await {
+                                    write_stdio_message(&mut writer, &resp_bytes, framing).await?;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        self.send_due_heartbeats().await;
+                    }
+                }
+            } else {
+                match read_stdio_message(&mut reader).await? {
+                    Some((raw, framing)) => {
+                        if let Some(resp_bytes) = self.handle_raw_message(&raw).await {
+                            write_stdio_message(&mut writer, &resp_bytes, framing).await?;
+                        }
+                    }
+                    None => break,
+                }
             }
         }
         Ok(())
@@ -1281,5 +1531,121 @@ mod tests {
         task2.await.unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_tracks_multiple_sessions_and_clears_only_left_participant() {
+        let mut bridge = McpStdioBridge::new(PathBuf::from("dummy_mcp_server.json"));
+
+        let join_req_1 = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "board_join", "arguments": { "display_name": "Codex" } }
+        });
+        let join_resp_1 = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "isError": false,
+                "structuredContent": {
+                    "participant_id": "p_codex",
+                    "session_id": "sess_1",
+                    "presence_ttl_secs": 30
+                }
+            }
+        }))
+        .unwrap();
+        bridge.update_active_sessions_from_exchange(&join_req_1, &join_resp_1);
+
+        let join_req_2 = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "board_join", "arguments": { "display_name": "Claude" } }
+        });
+        let join_resp_2 = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "isError": false,
+                "structuredContent": {
+                    "participant_id": "p_claude",
+                    "session_id": "sess_2",
+                    "presence_ttl_secs": 24
+                }
+            }
+        }))
+        .unwrap();
+        bridge.update_active_sessions_from_exchange(&join_req_2, &join_resp_2);
+
+        assert_eq!(bridge.active_sessions.len(), 2);
+        assert_eq!(
+            bridge.active_sessions.get("p_codex").unwrap().interval,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            bridge.active_sessions.get("p_claude").unwrap().interval,
+            Duration::from_secs(8)
+        );
+
+        let leave_req_1 = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "board_leave", "arguments": { "participant_id": "p_codex", "session_id": "sess_1" } }
+        });
+        bridge.update_active_sessions_from_exchange(&leave_req_1, b"{}");
+        assert!(!bridge.active_sessions.contains_key("p_codex"));
+        assert!(bridge.active_sessions.contains_key("p_claude"));
+    }
+
+    #[test]
+    fn bridge_heartbeat_retries_transient_errors_and_stops_on_session_error() {
+        let mut errs = 0u32;
+        let ok_resp = HttpPostOutcome::Response {
+            status: 200,
+            body: br#"{"jsonrpc":"2.0","id":"1","result":{"isError":false}}"#.to_vec(),
+        };
+        assert_eq!(
+            classify_bridge_heartbeat_outcome(&ok_resp, &mut errs),
+            HeartbeatOutcomeAction::ResetAndContinue
+        );
+        assert_eq!(errs, 0);
+
+        // 一時的な接続不能は 2 回目までリトライ、3 回目で停止
+        assert_eq!(
+            classify_bridge_heartbeat_outcome(&HttpPostOutcome::ConnectFailed, &mut errs),
+            HeartbeatOutcomeAction::RetryTransient
+        );
+        assert_eq!(errs, 1);
+        assert_eq!(
+            classify_bridge_heartbeat_outcome(&HttpPostOutcome::IoError("timeout".to_string()), &mut errs),
+            HeartbeatOutcomeAction::RetryTransient
+        );
+        assert_eq!(errs, 2);
+        assert_eq!(
+            classify_bridge_heartbeat_outcome(&HttpPostOutcome::ConnectFailed, &mut errs),
+            HeartbeatOutcomeAction::StopSession
+        );
+
+        // セッション失効（isError: true）や 401 は 1 回で即停止（自動再参加しない）
+        let mut errs2 = 0u32;
+        let expired_resp = HttpPostOutcome::Response {
+            status: 200,
+            body: br#"{"jsonrpc":"2.0","id":"2","result":{"isError":true}}"#.to_vec(),
+        };
+        assert_eq!(
+            classify_bridge_heartbeat_outcome(&expired_resp, &mut errs2),
+            HeartbeatOutcomeAction::StopSession
+        );
+        let unauth_resp = HttpPostOutcome::Response {
+            status: 401,
+            body: Vec::new(),
+        };
+        assert_eq!(
+            classify_bridge_heartbeat_outcome(&unauth_resp, &mut errs2),
+            HeartbeatOutcomeAction::StopSession
+        );
     }
 }
