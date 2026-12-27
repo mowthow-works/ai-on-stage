@@ -518,6 +518,7 @@ export interface IrodoriCpuGlobalConfig {
 
 export interface ParticipantVoicePref {
   engine: "chibi-tts" | "irodori_cpu" | string;
+  chibi_voice_id?: string;
   mode: "reference_voice" | "voice_caption" | string;
   voice_name: string;
   voice_caption: string;

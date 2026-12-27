@@ -231,7 +231,7 @@ interface UiState {
   irodoriProbe: IrodoriCpuProbeResult | null;
   wslIrodoriEnv: WslIrodoriEnvInfo | null;
   participantVoicePrefs: Map<string, ParticipantVoicePref>;
-  voicePanelDrafts: Map<string, { engine: string; mode: string }>;
+  voicePanelDrafts: Map<string, { engine: string; mode: string; chibiVoiceId?: string }>;
   openVoicePanelParticipantId: string | null;
   pendingRefVoiceParticipantId: string | null;
   refVoiceDrafts: Map<
@@ -2441,6 +2441,14 @@ function renderParticipantVoicePanelHtml(
       : pref?.mode === "voice_caption"
         ? "voice_caption"
         : "reference_voice";
+  const chibiVoice =
+    panelDraft?.chibiVoiceId === "yamato" || panelDraft?.chibiVoiceId === "mio"
+      ? panelDraft.chibiVoiceId
+      : pref?.chibi_voice_id === "yamato" || pref?.chibi_voice_id === "mio"
+        ? pref.chibi_voice_id
+        : p.manifest.voice_id === "yamato"
+          ? "yamato"
+          : "mio";
   const voiceName = pref?.voice_name ?? "";
   const voiceCaption = pref?.voice_caption ?? "";
   const probedVoices = state.irodoriProbe?.voices ?? [];
@@ -2449,7 +2457,7 @@ function renderParticipantVoicePanelHtml(
   const loadedOnServer = isVoiceLoadedOnServer(voiceName);
   const draft = state.refVoiceDrafts.get(p.participant_id);
 
-  let statusBadgeHtml = `<span class="voice-status-badge unset">⚪ 未設定（既定: chibi-tts）</span>`;
+  let statusBadgeHtml = `<span class="voice-status-badge unset">⚪ 既定: chibi-tts（${chibiVoice === "yamato" ? "yamato・男性" : "mio・女性"}）</span>`;
   if (engine === "irodori_cpu") {
     if (mode === "reference_voice" && voiceName) {
       if (loadedOnServer) {
@@ -2539,6 +2547,14 @@ function renderParticipantVoicePanelHtml(
           <select class="voice-pref-engine" data-voice-engine-select="${escapeHtml(p.participant_id)}">
             <option value="chibi-tts" ${engine === "chibi-tts" ? "selected" : ""}>chibi-tts（既定・軽量）</option>
             <option value="irodori_cpu" ${engine === "irodori_cpu" ? "selected" : ""}>irodori-cpu（ローカルCPU）</option>
+          </select>
+        </label>
+      </div>
+      <div class="voice-pref-chibi-fields${engine === "chibi-tts" ? "" : " hidden"}">
+        <label class="voice-pref-label">chibi-tts の声（次の発言から反映）
+          <select class="voice-pref-chibi-select" data-chibi-voice-select="${escapeHtml(p.participant_id)}">
+            <option value="mio" ${chibiVoice === "mio" ? "selected" : ""}>mio（女性）</option>
+            <option value="yamato" ${chibiVoice === "yamato" ? "selected" : ""}>yamato（男性）</option>
           </select>
         </label>
       </div>
@@ -4795,10 +4811,26 @@ function bindEvents(): void {
         state.voicePanelDrafts.set(pid, {
           engine: sel.value,
           mode: prev?.mode ?? state.participantVoicePrefs.get(pid)?.mode ?? "reference_voice",
+          chibiVoiceId: prev?.chibiVoiceId,
         });
       }
       const box = panel.querySelector<HTMLElement>(".voice-pref-irodori-fields");
       box?.classList.toggle("hidden", sel.value !== "irodori_cpu");
+      const chibiBox = panel.querySelector<HTMLElement>(".voice-pref-chibi-fields");
+      chibiBox?.classList.toggle("hidden", sel.value !== "chibi-tts");
+      return;
+    }
+    if (target.classList.contains("voice-pref-chibi-select")) {
+      const sel = target as HTMLSelectElement;
+      const pid = sel.dataset.chibiVoiceSelect;
+      if (pid) {
+        const prev = state.voicePanelDrafts.get(pid);
+        state.voicePanelDrafts.set(pid, {
+          engine: prev?.engine ?? "chibi-tts",
+          mode: prev?.mode ?? "reference_voice",
+          chibiVoiceId: sel.value,
+        });
+      }
       return;
     }
     if (target instanceof HTMLInputElement && target.type === "radio" && target.name.startsWith("vmode_")) {
@@ -5016,6 +5048,8 @@ function bindEvents(): void {
       if (!panel) return;
       const engine =
         panel.querySelector<HTMLSelectElement>(".voice-pref-engine")?.value || "chibi-tts";
+      const chibiVoiceId =
+        panel.querySelector<HTMLSelectElement>(".voice-pref-chibi-select")?.value || "";
       const checkedMode =
         panel.querySelector<HTMLInputElement>(`input[name="vmode_${saveVoicePid}"]:checked`)
           ?.value || "reference_voice";
@@ -5029,6 +5063,7 @@ function bindEvents(): void {
       }
       const pref: ParticipantVoicePref = {
         engine,
+        chibi_voice_id: chibiVoiceId,
         mode: checkedMode,
         voice_name: voiceName,
         voice_caption: voiceCaption,
@@ -5049,7 +5084,9 @@ function bindEvents(): void {
         renderStage();
         const p = state.participants.find((item) => item.participant_id === saveVoicePid);
         showNotice(
-          `「${p?.display_name ?? saveVoicePid}」の音声エンジンを ${engine === "irodori_cpu" ? "irodori-cpu（ローカルCPU）" : "chibi-tts（既定）"} へ保存しました`,
+          engine === "irodori_cpu"
+            ? `「${p?.display_name ?? saveVoicePid}」の音声エンジンを irodori-cpu（ローカルCPU）へ保存しました`
+            : `「${p?.display_name ?? saveVoicePid}」の音声を chibi-tts（${chibiVoiceId || "既定"}）へ保存しました`,
         );
       } catch (err) {
         showNotice(`音声設定保存エラー: ${String(err)}`);

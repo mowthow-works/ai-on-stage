@@ -46,11 +46,23 @@ impl Default for IrodoriCpuGlobalConfig {
     }
 }
 
+/// `chibi-tts` の話者 ID を許可リスト（`"mio"` / `"yamato"`）で正規化する。未知・不正値は `""`（既定へフォールバック）。
+pub fn normalize_chibi_voice_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mio" => "mio".to_string(),
+        "yamato" => "yamato".to_string(),
+        _ => String::new(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParticipantVoicePref {
     /// `"chibi-tts"` または `"irodori_cpu"`
     #[serde(default = "default_engine")]
     pub engine: String,
+    /// `chibi-tts` 使用時（およびフォールバック時）の話者 ID（`""` = 自動, `"mio"`, `"yamato"`）
+    #[serde(default)]
+    pub chibi_voice_id: String,
     /// `"reference_voice"` または `"voice_caption"`（v5 仕様により排他）
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -80,6 +92,7 @@ impl Default for ParticipantVoicePref {
     fn default() -> Self {
         Self {
             engine: default_engine(),
+            chibi_voice_id: String::new(),
             mode: default_mode(),
             voice_name: String::new(),
             voice_caption: String::new(),
@@ -660,6 +673,7 @@ impl VoicePrefsStore {
             "irodori_cpu" => "irodori_cpu".to_string(),
             _ => "chibi-tts".to_string(),
         };
+        pref.chibi_voice_id = normalize_chibi_voice_id(&pref.chibi_voice_id);
         pref.mode = match pref.mode.trim().to_ascii_lowercase().as_str() {
             "voice_caption" => "voice_caption".to_string(),
             _ => "reference_voice".to_string(),
@@ -675,7 +689,7 @@ impl VoicePrefsStore {
             };
         }
 
-        if pref.engine == "chibi-tts" {
+        if pref.engine == "chibi-tts" && pref.chibi_voice_id.is_empty() {
             self.state.participants.remove(key);
         } else {
             self.state.participants.insert(key.to_string(), pref);
@@ -858,6 +872,7 @@ mod tests {
             voice_caption: "無視されるべきキャプション".to_string(),
             model: String::new(),
             speed: Some(1.1),
+            ..Default::default()
         };
         let req1 =
             build_irodori_speech_request_json("こんにちは", "happy", &ref_pref, "irodori-tts-v5-mf")
@@ -874,6 +889,7 @@ mod tests {
             voice_caption: "落ち着いた低めの男性の声".to_string(),
             model: "irodori-tts-v5-pdd4".to_string(),
             speed: None,
+            ..Default::default()
         };
         let req2 =
             build_irodori_speech_request_json("テストです", "serious", &cap_pref, "irodori-tts-v5-mf")
@@ -945,7 +961,30 @@ mod tests {
 
         let mut store2 = reloaded;
         store2
-            .set_participant_pref("agent_abc", ParticipantVoicePref::default())
+            .set_participant_pref(
+                "agent_abc",
+                ParticipantVoicePref {
+                    engine: "chibi-tts".to_string(),
+                    chibi_voice_id: "YAMATO".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store2.get_participant_pref("agent_abc").unwrap().chibi_voice_id,
+            "yamato"
+        );
+
+        // 未知・不正な chibi_voice_id は既定（空文字）へフォールバックし、chibi-tts 既定としてエントリ除去
+        store2
+            .set_participant_pref(
+                "agent_abc",
+                ParticipantVoicePref {
+                    engine: "chibi-tts".to_string(),
+                    chibi_voice_id: "invalid_voice".to_string(),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(store2.get_participant_pref("agent_abc").is_none());
 
