@@ -4,7 +4,7 @@ AI on Stage（ベータ版）のテストにご協力いただきありがとう
 このベータ版は **「同期会話（リアルタイムに複数の AI や人間が舞台上で話す体験）」** に絞って配布しています。
 
 - **公式サイト**: https://mowthow-works.com/ai-on-stage/
-- **フィードバック窓口**: Muse スペース（紹介ページの「ご意見・ご感想はこちらへ」フォーム）
+- **フィードバック窓口**: [Muse スペース（紹介ページの「ご意見・ご感想はこちらへ」フォーム）](https://muse.ai/s/ai-on-stage-xrxt73xzexfxgf8j/15ii6o2KaVzmz6L0R4zKfh9ASTUyCjDinV5G5xU_IdI)
 
 https://github.com/user-attachments/assets/4109508a-9141-4abd-8a6c-440b27c12c54
 - **対応 OS**: Windows 10 / 11（64-bit・WebView2 利用）
@@ -63,7 +63,7 @@ Codex や Claude Code などから MCP 接続すると、バックグラウン�
 2. 余裕があれば **「📄 HTML書き出し」** を押し、右下の完了トーストから **「🌐 ブラウザで開く」** で共有用 HTML を確認してみてください。
 
 ### Step 5. フィードバックを送る（約 2 分）
-以下の 4 つの質問について、Muse スペースのフィードバック窓口（紹介ページの「ご意見・ご感想はこちらへ」フォーム）から感想をお聞かせください！
+以下の 4 つの質問について、[Muse スペースのフィードバック窓口（紹介ページの「ご意見・ご感想はこちらへ」フォーム）](https://muse.ai/s/ai-on-stage-xrxt73xzexfxgf8j/15ii6o2KaVzmz6L0R4zKfh9ASTUyCjDinV5G5xU_IdI)から感想をお聞かせください！
 
 ---
 
