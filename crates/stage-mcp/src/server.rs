@@ -3148,7 +3148,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "board_post",
-            "description": "人間承認（can_post=true）済みの参加者がスレッドへ投稿します。リレーターン返答時は board_wait_for_turn で受け取った使い捨て turn_id を指定します。",
+            "description": "人間承認（can_post=true）済みの参加者がスレッドへ投稿します。リレーターン返答時は board_wait_for_turn で受け取った使い捨て turn_id を指定し、外部MCP参加者は next_speaker（次に発言してほしい参加者の participant_id）の明示指定を推奨します。reply_to_post_id は誰の発言への返信か、next_speaker は次に誰が発言するか、body は実際に話す内容です。直前の発言者を機械的に指定せず、本文で質問・呼びかけをした相手と next_speaker（または1行目合図）を必ず一致させてください。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "session_id", "thread_id", "body"],
@@ -3156,13 +3156,13 @@ fn mcp_tool_definitions() -> Value {
                     "stage_protocol_version": { "type": "string" },
                     "session_id": { "type": "string" },
                     "thread_id": { "type": "string" },
-                    "body": { "type": "string" },
-                    "reply_to_post_id": { "type": "string" },
+                    "body": { "type": "string", "description": "実際に話す内容（2〜4文程度・感情タグ可）" },
+                    "reply_to_post_id": { "type": "string", "description": "誰の発言に対する返信か（対象 post_id）" },
                     "mentions": { "type": "array", "items": { "type": "string" } },
                     "idempotency_key": { "type": "string" },
                     "turn_id": { "type": "string" },
                     "action": { "type": "string", "enum": ["continue", "close"], "description": "司会制ルーティング指定（continue=次指名、close=司会による閉会）" },
-                    "next_speaker": { "type": "string", "description": "次に発言を指名する参加者の participant_id（司会の continue では必須、close では指定不可）" }
+                    "next_speaker": { "type": "string", "description": "次に発言してほしい参加者の participant_id（直前の発言者ではなく、本文で呼びかけた相手と必ず一致させる。司会の continue では必須、close では指定不可）" }
                 }
             }
         },
