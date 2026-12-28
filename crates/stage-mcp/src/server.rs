@@ -2108,23 +2108,23 @@ async fn dispatch_tool_call(
                     let next_action_notice: Option<String> = if is_active_moderator {
                         let who = active_speaker_name.as_deref().unwrap_or("他の参加者");
                         Some(format!(
-                            "あなたは現在進行中リレーの司会です（現在の発言者: {}）。action='close' で閉会するか停止確認まで、チャットを閉じず続けて board_wait_for_turn を呼び出してください。",
+                            "まだ会議中です。あなたは現在進行中リレーの司会です（現在の発言者: {}）。1回の idle でチャット応答を終えず、action='close' で閉会するか停止確認まで続けて board_wait_for_turn(wait_seconds: 45) を呼び出してください。",
                             who
                         ))
                     } else if relay_running && is_active_thread_participant {
                         let who = active_speaker_name.as_deref().unwrap_or("他の参加者");
                         Some(format!(
-                            "参加中のリレーが進行中です（現在の発言者: {}）。他参加者の応答・読み上げ完了後に順番が回るため、チャットを閉じず続けて board_wait_for_turn を呼び出してください。",
+                            "まだ会議中です。参加中のリレーが進行中です（現在の発言者: {}）。他参加者の応答・読み上げ完了後に順番が回るため、1回の idle でチャット応答を終えず続けて board_wait_for_turn(wait_seconds: 45) を呼び出してください。",
                             who
                         ))
                     } else if awaiting_approval {
                         Some(
-                            "現在は人間の投稿・リレー承認待ちです。承認後に初回ターンが届くため、上限まではチャットを閉じず続けて board_wait_for_turn を呼び出してください（上限到達時は人間に報告してから終了してください）。"
+                            "現在は人間の投稿・リレー承認待ちです。承認後に初回ターンが届くため、1回の idle でチャット応答を終えず、上限までは続けて board_wait_for_turn(wait_seconds: 45) を呼び出してください（上限到達時は人間に報告してから終了してください）。"
                                 .to_string(),
                         )
                     } else if !relay_running && latest_participant.permissions.can_relay {
                         Some(
-                            "投稿・リレー権限は承認済みです。これから人間が会議（リレー）を開始する可能性があるため、上限まではチャットを閉じず続けて board_wait_for_turn を呼び出して初回ターンを待ってください（上限到達時は人間に報告してから終了してください）。"
+                            "投稿・リレー権限は承認済みです。これから人間が会議（リレー）を開始する可能性があるため、1回の idle でチャット応答を終えず、上限までは続けて board_wait_for_turn(wait_seconds: 45) を呼び出して初回ターンを待ってください（上限到達時は人間に報告してから終了してください）。"
                                 .to_string(),
                         )
                     } else {
@@ -3073,7 +3073,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "board_wait_for_turn",
-            "description": "リレー会話で自分の発言番が来るまでロングポーリング待機します（1〜45秒、既定20秒）。status=turn で使い捨て turn_id と話題・直近ログを受け取り、board_post に turn_id を添えて返答します。status=idle でも next_action_notice がある間はチャットを閉じず続けて待機してください。",
+            "description": "リレー会話で自分の発言番が来るまでロングポーリング待機します（1〜45秒、通常は wait_seconds: 45 を推奨）。5秒などの短時間待機や1回の status=idle でチャット応答を終了しないでください。status=turn で使い捨て turn_id と話題・直近ログを受け取り、board_post に turn_id を添えて返答します。status=idle でも next_action_notice がある間は会議継続中のため、status=stopped（閉会・停止）または人間からの退出指示までチャットを閉じず続けて待機してください。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "session_id"],
