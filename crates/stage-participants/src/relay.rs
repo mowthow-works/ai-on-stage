@@ -708,7 +708,8 @@ impl RelayCoordinator {
 
             let reply_res = match &adapter {
                 ParticipantAdapter::MascotMcp(m) => {
-                    m.send_and_get_reply(&prompt, stop_rx.clone()).await
+                    let supports_wake = recipient.manifest.capabilities.iter().any(|cap| cap == "wake_session");
+                    m.send_and_get_reply(&prompt, stop_rx.clone(), supports_wake).await
                 }
                 ParticipantAdapter::PullTurn(p) => {
                     let turn_prompt = PullTurnPrompt {

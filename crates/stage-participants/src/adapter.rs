@@ -253,12 +253,47 @@ impl MascotMcpAdapterConfig {
 }
 
 #[derive(Debug, Clone)]
+struct MascotWakeTarget {
+    job_id: String,
+    expires_at: Instant,
+    handled: bool,
+}
+
+struct MascotWakePoll<'a> {
+    target: &'a std::sync::Mutex<Option<MascotWakeTarget>>,
+    keep_unknown: bool,
+}
+
+impl Drop for MascotWakePoll<'_> {
+    fn drop(&mut self) {
+        if !self.keep_unknown {
+            if let Ok(mut target) = self.target.lock() {
+                *target = None;
+            }
+        }
+    }
+}
+
+fn mascot_wake_state(response: &Value, job_id: &str) -> Option<&'static str> {
+    let state = response.pointer("/result/structuredContent")?;
+    if state["job_id"].as_str() != Some(job_id) || state["wake_available"].as_bool() != Some(true) {
+        return None;
+    }
+    match state["wait_state"].as_str()? {
+        "stalled_suspect" => Some("stalled_suspect"),
+        "unknown" => Some("unknown"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct MascotMcpAdapter {
     pub config: MascotMcpAdapterConfig,
     pub endpoint: ParsedLocalEndpoint,
     pub send_timeout: Duration,
     pub reply_poll_wait_secs: u64,
     pub reply_total_timeout: Duration,
+    wake_target: std::sync::Arc<std::sync::Mutex<Option<MascotWakeTarget>>>,
 }
 
 impl MascotMcpAdapter {
@@ -275,6 +310,7 @@ impl MascotMcpAdapter {
             send_timeout: Duration::from_secs(MCP_SEND_TIMEOUT_SECS),
             reply_poll_wait_secs: MCP_REPLY_POLL_WAIT_SECS,
             reply_total_timeout: Duration::from_secs(MCP_REPLY_TOTAL_TIMEOUT_SECS),
+            wake_target: Default::default(),
         })
     }
 
@@ -456,13 +492,58 @@ impl MascotMcpAdapter {
         Ok((resolved_prefix, tools))
     }
 
+    pub fn clear_wake_target(&self) {
+        if let Ok(mut target) = self.wake_target.lock() {
+            *target = None;
+        }
+    }
+
+    pub fn wake_job_id(&self) -> Option<String> {
+        self.wake_target.lock().ok()?.as_ref()
+            .filter(|target| !target.handled && target.expires_at > Instant::now())
+            .map(|target| target.job_id.clone())
+    }
+
+    pub async fn open_stalled_session(&self, job_id: &str, lease_id: &str) -> Result<String, String> {
+        if self.wake_job_id().as_deref() != Some(job_id) {
+            return Err("この送信の画面確認は終了しました。".to_string());
+        }
+        let provider = &self.config.tool_prefix;
+        let mut endpoint = self.endpoint.clone();
+        endpoint.path = "/internal/stage/wake_session".to_string();
+        let payload = json!({
+            "job_id": job_id,
+            "provider": provider,
+            "participant_id": format!("{provider}_stage_bridge"),
+            "lease_id": lease_id,
+        });
+        let (code, _, response) = post_mcp_jsonrpc(
+            &endpoint, &self.config.auth_token, None, &payload, Duration::from_secs(5),
+        ).await?;
+        if response["provider"].as_str() != Some(provider.as_str()) {
+            return Err("対象マスコットから画面確認結果を取得できませんでした。".to_string());
+        }
+        let message = response["next_action_text"].as_str()
+            .ok_or_else(|| format!("画面確認結果がありません（HTTP {code}）。"))?;
+        if matches!(response["next_action_code"].as_str(), Some("opened_foreground" | "already_focused" | "target_unavailable")) {
+            let mut target = self.wake_target.lock().map_err(|_| "画面確認の状態を取得できませんでした。".to_string())?;
+            if let Some(target) = target.as_mut().filter(|target| target.job_id == job_id) {
+                target.handled = true;
+            }
+        }
+        Ok(message.to_string())
+    }
+
     /// 既存マスコット MCP へ `initialize` → `{prefix}_send_message` → `{prefix}_get_reply` ポーリングを実行する。
     /// 送信リクエスト開始後の失敗・中断はすべて `possible_sent = true` とし自動再送を禁止する。
     pub async fn send_and_get_reply(
         &self,
         prompt: &str,
         mut stop_rx: watch::Receiver<bool>,
+        supports_wake: bool,
     ) -> Result<String, AdapterSendFailure> {
+        self.clear_wake_target();
+        let mut wake_poll = MascotWakePoll { target: &self.wake_target, keep_unknown: false };
         if *stop_rx.borrow() {
             return Err(AdapterSendFailure::UserStopped);
         }
@@ -581,6 +662,7 @@ impl MascotMcpAdapter {
 
         // 3. {prefix}_get_reply ポーリング（最大 reply_total_timeout、中断・失敗時はすべて possible_sent = true）
         let reply_tool = format!("{}_get_reply", self.config.tool_prefix);
+        let wake_expires_at = Instant::now() + Duration::from_secs(300);
         let deadline = Instant::now() + self.reply_total_timeout;
         let mut req_id: u64 = 10;
 
@@ -606,6 +688,7 @@ impl MascotMcpAdapter {
 
             let wait_secs = self
                 .reply_poll_wait_secs
+                .min(if supports_wake { 2 } else { u64::MAX })
                 .min(remaining.as_secs().max(1))
                 .max(1);
             let rpc_timeout = Duration::from_secs(wait_secs + 15);
@@ -662,6 +745,18 @@ impl MascotMcpAdapter {
                 }
             })?;
 
+            if supports_wake {
+                let wake_state = mascot_wake_state(&r_rpc, &job_id);
+                if let Ok(mut target) = self.wake_target.lock() {
+                    let handled = target.as_ref().is_some_and(|target| target.job_id == job_id && target.handled);
+                    *target = wake_state.or(handled.then_some("handled")).map(|_| MascotWakeTarget {
+                        job_id: job_id.clone(),
+                        expires_at: wake_expires_at,
+                        handled,
+                    });
+                }
+                wake_poll.keep_unknown = wake_state == Some("unknown") && is_err;
+            }
             match classify_mcp_reply_response(&reply_text, is_err) {
                 McpReplyClass::Pending => continue,
                 McpReplyClass::Completed(text) => return Ok(text),
@@ -1491,6 +1586,20 @@ async fn post_mcp_jsonrpc_bounded(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stage_wake_requires_structured_state_and_matching_job() {
+        let payload = |state, available| json!({"result": {"structuredContent": {
+            "wait_state": state, "wake_available": available, "job_id": "current"
+        }}});
+        assert_eq!(mascot_wake_state(&payload("stalled_suspect", true), "current"), Some("stalled_suspect"));
+        assert_eq!(mascot_wake_state(&payload("unknown", true), "current"), Some("unknown"));
+        assert_eq!(mascot_wake_state(&payload("pending", true), "current"), None);
+        assert_eq!(mascot_wake_state(&payload("unknown", false), "current"), None);
+        assert_eq!(mascot_wake_state(&payload("stalled_suspect", true), "old"), None);
+        assert_eq!(mascot_wake_state(&json!({"result": {"content": [{"text": "wait_state: stalled_suspect"}]}}), "current"), None);
+    }
+
+
     use super::*;
 
     #[test]

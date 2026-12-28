@@ -1,3 +1,4 @@
+import { stalledSessionJob } from "./stage/stalledSession";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
@@ -2063,6 +2064,33 @@ function applyDemoModeUi(): void {
   }
 }
 
+let stalledMascotSessions: Record<string, string> = {};
+let refreshingStalledMascots = false;
+const openingMascotSessions = new Set<string>();
+
+async function refreshStalledMascotSessions(): Promise<void> {
+  if (refreshingStalledMascots) return;
+  refreshingStalledMascots = true;
+  try {
+    const sessions = Object.values(state.mascotLeaseActive).some(Boolean)
+      ? await invoke<Record<string, string>>("stalled_mascot_sessions")
+      : {};
+    const changed = Object.keys(sessions).length !== Object.keys(stalledMascotSessions).length
+      || Object.entries(sessions).some(([id, job]) => stalledMascotSessions[id] !== job);
+    if (changed) {
+      stalledMascotSessions = sessions;
+      renderParticipantsSidebar();
+    }
+  } catch {
+    if (Object.keys(stalledMascotSessions).length > 0) {
+      stalledMascotSessions = {};
+      renderParticipantsSidebar();
+    }
+  } finally {
+    refreshingStalledMascots = false;
+  }
+}
+
 function renderParticipantsSidebar(): void {
   els.speechGlobalToggle.checked = state.speechConfig.enabled;
   const humanJoined = state.participants.some((p) => p.participant_id === HUMAN_HOST_PARTICIPANT_ID);
@@ -2170,8 +2198,19 @@ function renderParticipantsSidebar(): void {
       canConfigureIrodori && isVoicePanelOpen
         ? renderParticipantVoicePanelHtml(p, voicePref)
         : "";
+    const wakeJob = stalledSessionJob(
+      p, Boolean(state.mascotLeaseActive[p.participant_id]), stalledMascotSessions,
+    );
+    const wakeButtonHtml = wakeJob
+      ? '<button type="button" class="btn-mini" data-open-stalled-session '
+        + 'data-participant-id="' + escapeHtml(p.participant_id) + '" '
+        + 'data-job-id="' + escapeHtml(wakeJob) + '" '
+        + (openingMascotSessions.has(p.participant_id) ? 'disabled' : '')
+        + '>セッション画面を開く</button>'
+      : "";
     const kickBtnHtml = `<div class="participant-row-actions">
       ${customAvatarBtnsHtml}
+      ${wakeButtonHtml}
       ${
         canKick
           ? `<button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を舞台から強制退出させます（確認あり）">🚪 退出</button>`
@@ -4917,6 +4956,25 @@ function bindEvents(): void {
 
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const wakeButton = target.closest<HTMLButtonElement>("[data-open-stalled-session]");
+    if (wakeButton) {
+      const { participantId, jobId } = wakeButton.dataset;
+      if (!participantId || !jobId || openingMascotSessions.has(participantId)) return;
+      openingMascotSessions.add(participantId);
+      wakeButton.disabled = true;
+      try {
+        const message = await invoke<string>("open_stalled_mascot_session", { participantId, jobId });
+        showNotice(message);
+      } catch (error) {
+        showNotice(String(error));
+      } finally {
+        openingMascotSessions.delete(participantId);
+        wakeButton.disabled = false;
+        await refreshStalledMascotSessions();
+        renderParticipantsSidebar();
+      }
+      return;
+    }
     const toggleVoicePid = target.dataset.toggleVoicePanel;
     if (toggleVoicePid) {
       state.openVoicePanelParticipantId =
@@ -6875,6 +6933,8 @@ async function bootstrap(): Promise<void> {
   }
 
   speechPlayer.warmup();
+  void refreshStalledMascotSessions();
+  window.setInterval(() => void refreshStalledMascotSessions(), 1000);
 }
 
 void bootstrap();

@@ -172,6 +172,14 @@ impl PullTurnHub {
             .unwrap_or(false)
     }
 
+    pub fn has_pending_turn_in_thread(&self, participant_id: &str, thread_id: &str) -> bool {
+        self.inner.lock().is_ok_and(|hub| {
+            hub.pending_turns.get(participant_id).is_some_and(|turn| {
+                !turn.used && turn.reply_tx.is_some() && turn.prompt.thread_id == thread_id
+            })
+        })
+    }
+
     /// 現在の同時待機数を返す（監視・テスト用）。
     pub fn active_waiter_count(&self) -> usize {
         self.inner.lock().map(|g| g.waiters.len()).unwrap_or(0)

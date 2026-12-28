@@ -49,6 +49,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+const RELAY_TURN_NOTICE: &str = "リレーへの返答には board_wait_for_turn で受け取った turn_id を board_post に指定してください。turn_id なしの通常投稿は発言順を進めません。";
+const NORMAL_POST_TURN_WARNING: &str = "通常投稿として保存済みです。リレーの発言順は進んでいません。";
+
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024; // board_join の静止画アバター(最大2MB PNGのBase64)許容上限
@@ -1815,6 +1818,7 @@ async fn dispatch_tool_call(
                 "has_avatar_sprites": resp.has_avatar_sprites,
                 "security_notice": resp.security_notice,
                 "active_threads": active_threads,
+                "relay_turn_notice": RELAY_TURN_NOTICE,
             });
             if let Some(hist) = history_val {
                 if let Some(obj) = out.as_object_mut() {
@@ -1874,6 +1878,7 @@ async fn dispatch_tool_call(
                     "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
                     "status": "turn",
                     "turn_id": prompt.turn_id,
+                    "relay_turn_notice": RELAY_TURN_NOTICE,
                     "thread_id": prompt.thread_id,
                     "topic": prompt.topic,
                     "round": prompt.round,
@@ -2308,6 +2313,8 @@ async fn dispatch_tool_call(
                 "participant_id": updated.participant_id,
                 "presence": updated.presence,
                 "last_seen_at": updated.last_seen_at,
+                "role": if updated.permissions.can_post { "participant" } else { "observer" },
+                "permissions": updated.permissions,
                 "has_pending_turn": ctx.turn_hub.has_pending_turn(&updated.participant_id),
             }))
         }
@@ -2529,6 +2536,26 @@ async fn dispatch_tool_call(
                 }
             }
 
+            let warn_pending = ctx.turn_hub.has_pending_turn_in_thread(
+                &participant.participant_id, &req.thread_id,
+            );
+            let normal_post_response = |post: &PostRecord, duplicate: bool| {
+                let mut result = json!({
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                    "post_id": post.post_id,
+                    "res_no": post.res_no,
+                    "seq": post.seq,
+                    "created_at": post.created_at,
+                    "duplicate": duplicate,
+                    "speech_queued": !duplicate && participant.permissions.tts_enabled,
+                });
+                if warn_pending {
+                    result["turn_completed"] = json!(false);
+                    result["warning"] = json!(NORMAL_POST_TURN_WARNING);
+                }
+                result
+            };
+
             // 1. 同一 (thread_id, speaker, idempotency_key) の再送はレート消費前に冪等返却する
             if let Some(ref raw_key) = req.idempotency_key {
                 let trimmed_key = raw_key.trim();
@@ -2538,15 +2565,7 @@ async fn dispatch_tool_call(
                         &participant.participant_id,
                         trimmed_key,
                     ) {
-                        return Ok(json!({
-                            "stage_protocol_version": STAGE_PROTOCOL_VERSION,
-                            "post_id": existing.post_id,
-                            "res_no": existing.res_no,
-                            "seq": existing.seq,
-                            "created_at": existing.created_at,
-                            "duplicate": true,
-                            "speech_queued": false,
-                        }));
+                        return Ok(normal_post_response(&existing, true));
                     }
                 }
             }
@@ -2624,15 +2643,7 @@ async fn dispatch_tool_call(
                 });
             }
 
-            Ok(json!({
-                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
-                "post_id": post.post_id,
-                "res_no": post.res_no,
-                "seq": post.seq,
-                "created_at": post.created_at,
-                "duplicate": is_duplicate,
-                "speech_queued": !is_duplicate && participant.permissions.tts_enabled,
-            }))
+            Ok(normal_post_response(&post, is_duplicate))
         }
         "board_read_thread" => {
             let req: BoardReadThreadRequest =
@@ -4176,6 +4187,7 @@ mod tests {
         )
         .await;
         assert_eq!(join_json["result"]["isError"], false);
+        assert_eq!(join_json["result"]["structuredContent"]["relay_turn_notice"], RELAY_TURN_NOTICE);
         let sid = join_json["result"]["structuredContent"]["session_id"]
             .as_str()
             .unwrap()
@@ -4562,6 +4574,26 @@ mod tests {
         assert_eq!(idle_before["result"]["structuredContent"]["permissions"]["can_post"], false);
         assert_eq!(idle_before["result"]["structuredContent"]["permissions"]["can_relay"], false);
 
+        let heartbeat = |id| {
+            let host = host.clone();
+            let tok = tok.clone();
+            let sid = codex_sid.clone();
+            async move {
+                raw_http_call(port, "POST", "/mcp", &host, None, Some(&tok), Some(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "board_heartbeat",
+                        "arguments": { "stage_protocol_version": "0.2", "session_id": sid }
+                    }
+                }))).await.1["result"]["structuredContent"].clone()
+            }
+        };
+        let heartbeat_before = heartbeat(90).await;
+        assert_eq!(heartbeat_before["role"], "observer");
+        assert_eq!(heartbeat_before["permissions"]["can_post"], false);
+
         // 承認後（full participant）の idle 応答では最新権限と awaiting_approval=false が返ること
         {
             let mut reg = registry.lock().unwrap();
@@ -4575,6 +4607,12 @@ mod tests {
                 },
             );
         }
+        let heartbeat_after = heartbeat(91).await;
+        assert_eq!(heartbeat_after["role"], "participant");
+        assert_eq!(heartbeat_after["permissions"], json!({
+            "can_read": true, "can_post": true, "can_relay": true, "tts_enabled": true
+        }));
+
         let (_, idle_after) = raw_http_call(
             port,
             "POST",
@@ -4825,13 +4863,14 @@ mod tests {
         let (bob_pid, bob_sid) = join_and_approve("Bob", true).await;
         let (dave_pid, _dave_sid) = join_and_approve("OfflineDave", false).await;
 
+        let turn_thread = store.create_thread("発言順の検証", "stage_relay", vec![], HashMap::new(), 3, json!({})).unwrap();
         // 1. 司会 Alice 向けにアクティブターンを配布し、Codex 助言の受付時バリデーションを全検証
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let hub_bg = turn_hub.clone();
         let mod_turn_id = "turn_mod_check_1".to_string();
         let a_pid_c = alice_pid.clone();
         let b_pid_c = bob_pid.clone();
-        let tid_c = meta.thread_id.clone();
+        let tid_c = turn_thread.thread_id.clone();
         let mtid_c = mod_turn_id.clone();
         let dispatch_task = tokio::spawn(async move {
             let prompt = stage_participants::turn_hub::PullTurnPrompt {
@@ -4866,6 +4905,38 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
 
+        let (_, turn_notice) = raw_http_call(port, "POST", "/mcp", &host, None, Some(&tok), Some(&json!({
+            "jsonrpc": "2.0", "id": 81, "method": "tools/call",
+            "params": {"name": "board_wait_for_turn", "arguments": {
+                "stage_protocol_version": "0.2", "session_id": alice_sid, "wait_seconds": 1
+            }}
+        }))).await;
+        assert_eq!(turn_notice["result"]["structuredContent"]["relay_turn_notice"], RELAY_TURN_NOTICE);
+
+        let other = store.create_thread("別スレッド", "stage_relay", vec![], HashMap::new(), 3, json!({})).unwrap();
+        for (id, session, thread, warn) in [
+            (82, &alice_sid, &turn_thread.thread_id, true),
+            (83, &alice_sid, &other.thread_id, false),
+            (84, &bob_sid, &turn_thread.thread_id, false),
+            (82, &alice_sid, &turn_thread.thread_id, true),
+        ] {
+            let (_, response) = raw_http_call(port, "POST", "/mcp", &host, None, Some(&tok), Some(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "board_post", "arguments": {
+                    "stage_protocol_version": "0.2", "session_id": session, "thread_id": thread,
+                    "body": "通常投稿です", "idempotency_key": format!("normal-{id}")
+                }}
+            }))).await;
+            let data = &response["result"]["structuredContent"];
+            assert_eq!(response["result"]["isError"], false);
+            assert!(data["post_id"].is_string());
+            assert_eq!(data["warning"].as_str(), warn.then_some(NORMAL_POST_TURN_WARNING));
+            assert_eq!(data["turn_completed"].as_bool(), warn.then_some(false));
+            assert!(turn_hub.has_pending_turn(&alice_pid));
+        }
+        assert_eq!(store.load_thread(&turn_thread.thread_id).unwrap().posts.len(), 2);
+        assert_eq!(store.load_thread(&other.thread_id).unwrap().posts.len(), 1);
+
         // 1a. 司会の continue で next_speaker 未指定 → ERR_INVALID_REQUEST
         let (_, err_missing_next) = raw_http_call(
             port,
@@ -4883,7 +4954,7 @@ mod tests {
                     "arguments": {
                         "stage_protocol_version": "0.2",
                         "session_id": alice_sid,
-                        "thread_id": meta.thread_id,
+                        "thread_id": turn_thread.thread_id,
                         "turn_id": mod_turn_id,
                         "action": "continue",
                         "body": "指名なし"
@@ -4915,7 +4986,7 @@ mod tests {
                     "arguments": {
                         "stage_protocol_version": "0.2",
                         "session_id": alice_sid,
-                        "thread_id": meta.thread_id,
+                        "thread_id": turn_thread.thread_id,
                         "turn_id": mod_turn_id,
                         "action": "close",
                         "next_speaker": bob_pid,
@@ -4949,7 +5020,7 @@ mod tests {
                         "arguments": {
                             "stage_protocol_version": "0.2",
                             "session_id": alice_sid,
-                            "thread_id": meta.thread_id,
+                            "thread_id": turn_thread.thread_id,
                             "turn_id": mod_turn_id,
                             "action": "continue",
                             "next_speaker": bad_target,
@@ -4984,7 +5055,7 @@ mod tests {
                     "arguments": {
                         "stage_protocol_version": "0.2",
                         "session_id": alice_sid,
-                        "thread_id": meta.thread_id,
+                        "thread_id": turn_thread.thread_id,
                         "turn_id": mod_turn_id,
                         "action": "close",
                         "body": "停止後に遅れて届いた書きかけ"
