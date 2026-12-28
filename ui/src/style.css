@@ -1865,6 +1865,11 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   overflow: visible;
 }
 
+.stage-card.mode-bust .stage-avatar-shell {
+  width: auto;
+  height: auto;
+}
+
 .default-avatar-img {
   width: 100%;
   height: 100%;
@@ -2101,6 +2106,10 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 .stage-card.speaking .stage-voice-wave {
   opacity: 1;
   transform: translateY(0) scaleY(1);
+}
+
+.stage-voice-wave.is-muted {
+  display: none;
 }
 
 .stage-voice-bar {

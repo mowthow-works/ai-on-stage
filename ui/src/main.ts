@@ -462,6 +462,99 @@ const state: UiState = {
 
 let activeDropSummonName: string | null = null;
 let activeDropSummonPct = 0;
+const playedArrivalFxParticipantIds = new Set<string>();
+
+let arrivalFxTimer: number | null = null;
+
+function triggerParticipantArrivalFx(displayName: string, participantId: string): void {
+  if (activeDropSummonName || els.stageDropArrivalFx.classList.contains("is-summoning")) {
+    return;
+  }
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+    return;
+  }
+  const locateActor = (): { actorEl: HTMLElement; imgEl: HTMLElement } | null => {
+    const actorEl = els.stageGrid.querySelector<HTMLElement>(
+      `[data-participant-id="${CSS.escape(participantId)}"]`,
+    );
+    if (!actorEl) return null;
+    const imgEl = actorEl.querySelector<HTMLElement>("img") ?? actorEl;
+    return { actorEl, imgEl };
+  };
+  const syncCyclonePos = (actorEl: HTMLElement): void => {
+    const avatarEl =
+      actorEl.querySelector<HTMLElement>(".stage-avatar-shell, .stage-avatar, img") ?? actorEl;
+    const r = avatarEl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && els.stageCycloneWrap) {
+      els.stageCycloneWrap.style.left = `${Math.round(r.left + r.width / 2)}px`;
+      els.stageCycloneWrap.style.top = `${Math.round(r.top + r.height / 2)}px`;
+      els.stageCycloneWrap.classList.add("is-positioned");
+    }
+  };
+  const initial = locateActor();
+  if (!initial) return;
+
+  if (arrivalFxTimer !== null) {
+    window.clearInterval(arrivalFxTimer);
+    arrivalFxTimer = null;
+  }
+
+  let pct = 18;
+  syncCyclonePos(initial.actorEl);
+  initial.imgEl.classList.add("stage-actor-summoning");
+  initial.imgEl.style.setProperty("--summon-clip-top", `${100 - pct}%`);
+  els.stageDropArrivalFx.classList.remove("hidden");
+  els.stageDropArrivalFx.classList.add("is-summoning");
+  els.stageDropArrivalText.textContent = `✨ ${displayName} を舞台へ転送しています… (${pct}%)`;
+
+  arrivalFxTimer = window.setInterval(() => {
+    if (activeDropSummonName) {
+      if (arrivalFxTimer !== null) {
+        window.clearInterval(arrivalFxTimer);
+        arrivalFxTimer = null;
+      }
+      const cur = locateActor();
+      if (cur) {
+        cur.imgEl.classList.remove("stage-actor-summoning");
+        cur.imgEl.style.removeProperty("--summon-clip-top");
+      }
+      return;
+    }
+    pct = Math.min(100, pct + 4);
+    const cur = locateActor();
+    if (cur) {
+      syncCyclonePos(cur.actorEl);
+      if (pct < 100) {
+        const clipTop = Math.max(6, Math.min(84, 100 - pct));
+        cur.imgEl.classList.add("stage-actor-summoning");
+        cur.imgEl.style.setProperty("--summon-clip-top", `${clipTop}%`);
+        els.stageDropArrivalText.textContent = `✨ ${displayName} を舞台へ転送しています… (${pct}%)`;
+        return;
+      }
+      cur.imgEl.classList.remove("stage-actor-summoning");
+      cur.imgEl.style.removeProperty("--summon-clip-top");
+      cur.actorEl.classList.remove("stage-actor-drop-enter");
+      void cur.actorEl.offsetWidth;
+      cur.actorEl.classList.add("stage-actor-drop-enter");
+      window.setTimeout(() => cur.actorEl.classList.remove("stage-actor-drop-enter"), 1200);
+    }
+
+    if (arrivalFxTimer !== null) {
+      window.clearInterval(arrivalFxTimer);
+      arrivalFxTimer = null;
+    }
+    els.stageDropArrivalFx.classList.remove("is-summoning");
+    els.stageDropArrivalFx.classList.add("hidden");
+    void els.stageDropArrivalFx.offsetWidth;
+    els.stageDropArrivalText.textContent = `✨ ${displayName} が舞台に登場しました！`;
+    els.stageDropArrivalFx.classList.remove("hidden");
+    window.setTimeout(() => {
+      if (!els.stageDropArrivalFx.classList.contains("is-summoning")) {
+        els.stageDropArrivalFx.classList.add("hidden");
+      }
+    }, 2250);
+  }, 100);
+}
 
 const els = {
   sidebar: document.getElementById("sidebar") as HTMLElement,
@@ -3020,23 +3113,29 @@ function renderStage(): void {
     const spriteUrl = customAvatar ? null : displayInfo.spriteUrl;
     const defaultAvatar = resolveDefaultAvatar(p, spriteUrl);
     const currentEmotion = state.participantEmotions[p.participant_id] ?? "neutral";
-    const emotionEffect = defaultAvatar
-      ? resolveDefaultAvatarEmotionEffect(defaultAvatar.kind, currentEmotion)
-      : null;
-    const effectiveAccent = emotionEffect
-      ? emotionEffect.accentColor
-      : p.manifest.accent_color || "#38bdf8";
+    const emotionKind: DefaultAvatarKind = defaultAvatar
+      ? defaultAvatar.kind
+      : p.client_kind === "human"
+        ? "human"
+        : "ai";
+    const emotionEffect = resolveDefaultAvatarEmotionEffect(emotionKind, currentEmotion);
+    const effectiveAccent =
+      !defaultAvatar && emotionEffect.emotion === "neutral"
+        ? p.manifest.accent_color || emotionEffect.accentColor
+        : emotionEffect.accentColor;
 
     const card = document.createElement("div");
     card.className = `stage-card mode-circle${isSpeaking ? " speaking" : ""}${defaultAvatar ? " has-default-avatar" : ""}${customAvatar ? " has-custom-avatar" : ""}`;
     card.style.setProperty("--card-accent", effectiveAccent);
-    if (defaultAvatar && emotionEffect) {
-      card.style.setProperty("--wave-color", emotionEffect.waveColor);
-      card.style.setProperty("--orbit-duration", `${emotionEffect.orbitDurationSec}s`);
+    card.style.setProperty("--wave-color", emotionEffect.waveColor);
+    card.style.setProperty("--orbit-duration", `${emotionEffect.orbitDurationSec}s`);
+    card.dataset.emotionKind = emotionKind;
+    if (defaultAvatar) {
       card.dataset.defaultAvatarKind = defaultAvatar.kind;
-      card.dataset.emotion = emotionEffect.emotion;
-      card.dataset.lastBadgeEmotion = "neutral";
     }
+    card.dataset.baseAccent = p.manifest.accent_color || emotionEffect.accentColor;
+    card.dataset.emotion = emotionEffect.emotion;
+    card.dataset.lastBadgeEmotion = "neutral";
     card.dataset.participantId = p.participant_id;
     card.dataset.displayMode = "circle";
     card.dataset.visualState = visualState;
@@ -3047,12 +3146,11 @@ function renderStage(): void {
 
     const orbitRingHtml = "";
 
-    const emotionBadgeHtml = defaultAvatar
-      ? `<div class="stage-emotion-badge" data-emotion-badge-for="${escapeHtml(p.participant_id)}" aria-hidden="true"></div>`
-      : "";
+    const emotionBadgeHtml = `<div class="stage-emotion-badge" data-emotion-badge-for="${escapeHtml(p.participant_id)}" aria-hidden="true"></div>`;
 
-    const voiceWaveHtml = defaultAvatar
-      ? `<div class="stage-voice-wave" data-wave-for="${escapeHtml(p.participant_id)}" aria-hidden="true">
+    const ttsMuted =
+      !state.speechConfig.enabled || state.speechConfig.participants[p.participant_id] === false;
+    const voiceWaveHtml = `<div class="stage-voice-wave${ttsMuted ? " is-muted" : ""}" data-wave-for="${escapeHtml(p.participant_id)}" aria-hidden="true">
           <span class="stage-voice-bar"></span>
           <span class="stage-voice-bar"></span>
           <span class="stage-voice-bar"></span>
@@ -3060,8 +3158,7 @@ function renderStage(): void {
           <span class="stage-voice-bar"></span>
           <span class="stage-voice-bar"></span>
           <span class="stage-voice-bar"></span>
-        </div>`
-      : "";
+        </div>`;
 
     const voiceLabel = p.manifest.supports_render_voice
       ? `🎙 専用声（予備: ${p.manifest.voice_id || "mio"}）`
@@ -3073,8 +3170,7 @@ function renderStage(): void {
       ? `<div class="stage-card-owner" title="参加者による自己申告ラベル">${escapeHtml(stageOwnerText)}</div>`
       : "";
 
-    const avatarBlockHtml = defaultAvatar
-      ? `<div class="stage-avatar-shell">
+    const avatarBlockHtml = `<div class="stage-avatar-shell">
           ${orbitRingHtml}
           <div class="stage-avatar">
             <div class="stage-avatar-mask">
@@ -3083,12 +3179,6 @@ function renderStage(): void {
             </div>
           </div>
           ${emotionBadgeHtml}
-        </div>`
-      : `<div class="stage-avatar">
-          <div class="stage-avatar-mask">
-            ${avatarInnerHtml}
-            <div class="stage-scanlines" aria-hidden="true"></div>
-          </div>
         </div>`;
 
     card.innerHTML = `
@@ -3171,7 +3261,11 @@ function updateMouthSvgs(): void {
   for (const wave of waves) {
     const pid = wave.dataset.waveFor;
     const card = wave.closest<HTMLElement>(".stage-card");
-    const isSpeaking = Boolean(card?.classList.contains("speaking"));
+    const ttsMuted =
+      !state.speechConfig.enabled ||
+      Boolean(pid && state.speechConfig.participants[pid] === false);
+    wave.classList.toggle("is-muted", ttsMuted);
+    const isSpeaking = !ttsMuted && Boolean(card?.classList.contains("speaking"));
     const level = pid ? state.lipSyncLevels[pid] ?? 0 : 0;
     const heights = computeVoiceWaveHeights(level, isSpeaking);
     const bars = wave.querySelectorAll<HTMLElement>(".stage-voice-bar");
@@ -3180,17 +3274,23 @@ function updateMouthSvgs(): void {
       bar.style.setProperty("--bar-scale", String(h));
     });
   }
-  const defaultCards = els.stageGrid.querySelectorAll<HTMLElement>(
-    ".stage-card.has-default-avatar",
-  );
-  for (const card of defaultCards) {
+  const stageCards = els.stageGrid.querySelectorAll<HTMLElement>(".stage-card");
+  for (const card of stageCards) {
     const pid = card.dataset.participantId;
-    const kind = (card.dataset.defaultAvatarKind as DefaultAvatarKind) || "ai";
+    const kind =
+      (card.dataset.emotionKind as DefaultAvatarKind) ||
+      (card.dataset.defaultAvatarKind as DefaultAvatarKind) ||
+      "ai";
     if (!pid) continue;
     const rawEmo = state.participantEmotions[pid] ?? "neutral";
     const eff = resolveDefaultAvatarEmotionEffect(kind, rawEmo);
     card.dataset.emotion = eff.emotion;
-    card.style.setProperty("--card-accent", eff.accentColor);
+    const isDefaultAvatar = card.classList.contains("has-default-avatar");
+    const accent =
+      !isDefaultAvatar && eff.emotion === "neutral"
+        ? card.dataset.baseAccent || eff.accentColor
+        : eff.accentColor;
+    card.style.setProperty("--card-accent", accent);
     card.style.setProperty("--wave-color", eff.waveColor);
     card.style.setProperty("--orbit-duration", `${eff.orbitDurationSec}s`);
 
@@ -6895,6 +6995,18 @@ async function subscribeTauriEvents(): Promise<void> {
     renderParticipantsSidebar();
     renderCapabilityApprovalBanner();
     renderStage();
+    if (
+      isNewlyJoined &&
+      updated.client_kind !== "local_demo" &&
+      !playedArrivalFxParticipantIds.has(updated.participant_id)
+    ) {
+      playedArrivalFxParticipantIds.add(updated.participant_id);
+      if (updated.client_kind !== "mascot" && !activeDropSummonName) {
+        window.requestAnimationFrame(() => {
+          triggerParticipantArrivalFx(updated.display_name, updated.participant_id);
+        });
+      }
+    }
     void syncAvatarCacheForParticipant(updated);
   });
 
@@ -6951,6 +7063,7 @@ async function subscribeTauriEvents(): Promise<void> {
       delete state.participantVisualPrev[participant_id];
       delete state.enteringUntil[participant_id];
       delete state.reconnectingUntil[participant_id];
+      playedArrivalFxParticipantIds.delete(participant_id);
       state.avatarSprites.delete(participant_id);
       state.customAvatars.delete(participant_id);
       if (state.pendingKickParticipantId === participant_id) {
