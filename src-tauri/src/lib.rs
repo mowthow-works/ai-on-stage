@@ -175,6 +175,158 @@ fn stalled_mascot_sessions(state: State<'_, AppState>) -> HashMap<String, String
     }).unwrap_or_default()
 }
 
+fn default_stage_window_path() -> PathBuf {
+    default_mcp_info_path()
+        .parent()
+        .map(|p| p.join("stage_window.json"))
+        .unwrap_or_else(|| PathBuf::from("stage_window.json"))
+}
+
+fn write_stage_window_info(win: &tauri::WebviewWindow, mcp_port: u16) {
+    let Ok(pos) = win.outer_position() else {
+        return;
+    };
+    let Ok(size) = win.outer_size() else {
+        return;
+    };
+    let visible = win.is_visible().unwrap_or(false);
+    let minimized = win.is_minimized().unwrap_or(false);
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "pid": std::process::id(),
+        "visible": visible,
+        "minimized": minimized,
+        "x": pos.x,
+        "y": pos.y,
+        "width": size.width,
+        "height": size.height,
+        "drop_join_url": format!("http://127.0.0.1:{}/internal/stage/drop_join", mcp_port),
+        "updated_at": chrono::Local::now().to_rfc3339(),
+    });
+    let path = default_stage_window_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = stage_mcp::bridge::restrict_info_file_permissions(&tmp);
+            let _ = std::fs::rename(&tmp, &path);
+            let _ = stage_mcp::bridge::restrict_info_file_permissions(&path);
+        }
+    }
+}
+
+fn remove_stage_window_info() {
+    let path = default_stage_window_path();
+    let _ = std::fs::remove_file(path);
+}
+
+async fn exchange_mascot_drop_token(
+    endpoint_url: &str,
+    exchange_code: &str,
+) -> Result<(String, String, Option<String>), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let parsed = validate_local_endpoint_url(endpoint_url)?;
+    let body_bytes = serde_json::to_vec(&serde_json::json!({
+        "exchange_code": exchange_code,
+    }))
+    .map_err(|e| format!("JSON serialize error: {}", e))?;
+    let req = format!(
+        "POST /internal/stage/exchange_token HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        parsed.port,
+        body_bytes.len()
+    );
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect(("127.0.0.1", parsed.port)),
+    )
+    .await
+    .map_err(|_| "マスコットへの引換接続がタイムアウトしました".to_string())?
+    .map_err(|e| format!("マスコットへ接続できませんでした: {}", e))?;
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("引換リクエスト送信失敗: {}", e))?;
+    stream
+        .write_all(&body_bytes)
+        .await
+        .map_err(|e| format!("引換本文送信失敗: {}", e))?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut raw))
+        .await
+        .map_err(|_| "引換応答がタイムアウトしました".to_string())?
+        .map_err(|e| format!("引換応答読込失敗: {}", e))?;
+    let resp_str = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = resp_str
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "マスコットからの引換応答が不正です".to_string())?;
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    let json_val: serde_json::Value =
+        serde_json::from_str(resp_body.trim()).unwrap_or_else(|_| serde_json::json!({}));
+    if status_code != 200 {
+        let msg = json_val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("引換コードが無効または期限切れです");
+        return Err(format!("短命トークン引換に失敗しました (HTTP {}): {}", status_code, msg));
+    }
+    let token = json_val
+        .get("short_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "マスコットから短命トークンが返却されませんでした".to_string())?;
+    let tool_prefix = json_val
+        .get("tool_prefix")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let preview_avatar_base64 = json_val
+        .get("preview_avatar_base64")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok((token, tool_prefix, preview_avatar_base64))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AcceptDropJoinPayload {
+    display_name: String,
+    endpoint_url: String,
+    exchange_code: String,
+}
+
+#[tauri::command]
+async fn accept_drop_join(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: AcceptDropJoinPayload,
+) -> Result<MascotAdapterPublicInfo, String> {
+    let (short_token, tool_prefix, preview_avatar_base64) =
+        exchange_mascot_drop_token(&payload.endpoint_url, &payload.exchange_code).await?;
+    register_mascot_adapter(
+        app,
+        state,
+        RegisterMascotAdapterPayload {
+            display_name: payload.display_name,
+            endpoint_url: payload.endpoint_url,
+            auth_token: short_token,
+            tool_prefix,
+            voice_id: default_voice_mio(),
+            accent_color: default_accent_color(),
+            persist_token: false,
+            preview_avatar_base64,
+        },
+    )
+    .await
+}
+
 #[tauri::command]
 fn close_stopped_thread(
     state: State<'_, AppState>,
@@ -627,6 +779,8 @@ pub struct RegisterMascotAdapterPayload {
     pub accent_color: String,
     #[serde(default)]
     pub persist_token: bool,
+    #[serde(default)]
+    pub preview_avatar_base64: Option<String>,
 }
 
 fn default_voice_mio() -> String {
@@ -1352,9 +1506,74 @@ async fn register_mascot_adapter(
     let mut final_adapter = MascotMcpAdapter::new(final_cfg.clone())?;
     let mut updated_participant = participant.clone();
 
+    // 舞台参加リースを立ち絵取得より先に開始し、「参加させる」押下と同時に単体マスコットを即時非表示にする
+    if supports_stage_participation {
+        let _ = start_stage_participation_lease(
+            app.clone(),
+            Arc::clone(&state.stage_leases),
+            Arc::clone(&state.registry),
+            Arc::clone(&state.stashed_mascot_permissions),
+            participant.participant_id.clone(),
+            final_adapter.clone(),
+        )
+        .await;
+    }
+    // プレビュー用の1枚絵が先行到着していれば、全表情ダウンロード前に即座にキャッシュして本物アバターを浮かび上がらせる
+    if let Some(ref preview_b64) = payload.preview_avatar_base64 {
+        let preview_sprites = vec![stage_participants::avatar_cache::AvatarSpriteInput {
+            emotion: "neutral".to_string(),
+            mouth: "closed".to_string(),
+            data_base64: preview_b64.clone(),
+        }];
+        if let Ok(saved) = state.avatar_cache.store_sprites(
+            &participant.participant_id,
+            Some("preview"),
+            &preview_sprites,
+        ) {
+            if let Ok(mut reg) = state.registry.lock() {
+                if let Ok(u) = reg.update_manifest(&participant.participant_id, |m| {
+                    m.avatar_revision = Some(saved.revision.clone());
+                    m.has_avatar_sprites = true;
+                }) {
+                    updated_participant = u;
+                }
+            }
+        }
+    }
+
+    // 立ち絵ダウンロード前に先行して参加者席をUIへ反映（その真上に竜巻演出を重ねられるようにする）
+    let _ = app.emit("stage:participant_updated", &updated_participant);
+    let _ = app.emit(
+        "stage:drop_join_progress",
+        serde_json::json!({
+            "participant_id": participant.participant_id,
+            "display_name": participant.display_name,
+            "pct": 25,
+            "label": "と接続しています…",
+        }),
+    );
+
     // 対応マスコットなら公開プロフィール・立ち絵/口パク画像を自動取得して安全キャッシュへ保存（失敗しても接続は継続）
     if supports_stage_profile {
+        let _ = app.emit(
+            "stage:drop_join_progress",
+            serde_json::json!({
+                "participant_id": participant.participant_id,
+                "display_name": participant.display_name,
+                "pct": 55,
+                "label": "の立ち絵・表情データを準備しています…",
+            }),
+        );
         if let Ok(prof) = final_adapter.fetch_stage_profile().await {
+            let _ = app.emit(
+                "stage:drop_join_progress",
+                serde_json::json!({
+                    "participant_id": participant.participant_id,
+                    "display_name": participant.display_name,
+                    "pct": 85,
+                    "label": "を舞台へ配置しています…",
+                }),
+            );
             let mut cached_rev: Option<String> = None;
             if !prof.avatar_sprites.is_empty() {
                 if let Ok(saved) = state.avatar_cache.store_sprites(
@@ -1395,7 +1614,6 @@ async fn register_mascot_adapter(
 
     let public_info = final_cfg.to_public_info();
 
-    let lease_adapter = final_adapter.clone();
     {
         let mut adp = state
             .adapters
@@ -1406,18 +1624,6 @@ async fn register_mascot_adapter(
             ParticipantAdapter::MascotMcp(final_adapter),
         );
         let _ = adp.save_persisted_adapters(&default_adapters_path());
-    }
-
-    if supports_stage_participation {
-        let _ = start_stage_participation_lease(
-            app.clone(),
-            Arc::clone(&state.stage_leases),
-            Arc::clone(&state.registry),
-            Arc::clone(&state.stashed_mascot_permissions),
-            participant.participant_id.clone(),
-            lease_adapter,
-        )
-        .await;
     }
 
     if let Ok(mut scfg) = state.speech_config.lock() {
@@ -3613,9 +3819,33 @@ pub fn run() {
                     McpServerEvent::SceneChanged(rec) => {
                         let _ = mcp_app.emit("stage:scene_changed", &rec);
                     }
+                    McpServerEvent::DropJoinRequested(req) => {
+                        let _ = mcp_app.emit("stage:drop_join_requested", &req);
+                    }
+                    McpServerEvent::DropHover(ev) => {
+                        let _ = mcp_app.emit("stage:drop_hover", &ev);
+                    }
                 }),
             ))
             .ok();
+
+            if let Some(ref handle) = mcp_started {
+                let port = handle.public_status().port;
+                if let Some(main_win) = app.get_webview_window("main") {
+                    write_stage_window_info(&main_win, port);
+                    let win_for_ev = main_win.clone();
+                    main_win.on_window_event(move |ev| {
+                        if matches!(
+                            ev,
+                            tauri::WindowEvent::Moved(_)
+                                | tauri::WindowEvent::Resized(_)
+                                | tauri::WindowEvent::Focused(_)
+                        ) {
+                            write_stage_window_info(&win_for_ev, port);
+                        }
+                    });
+                }
+            }
 
             let stage_leases = Arc::new(Mutex::new(HashMap::<String, ActiveMascotLease>::new()));
 
@@ -3662,6 +3892,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             stalled_mascot_sessions,
             open_stalled_mascot_session,
+            accept_drop_join,
             close_stopped_thread,
             get_initial_state,
             get_bridge_setup_info,
@@ -3720,6 +3951,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
+            remove_stage_window_info();
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.relay.request_stop();
                 state.audio.cancel_all("アプリ終了");

@@ -107,6 +107,22 @@ pub struct CapabilityApprovalRequestEvent {
     pub declared_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropHoverEvent {
+    pub hovering: bool,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropJoinRequestEvent {
+    pub display_name: String,
+    pub provider: String,
+    pub endpoint_url: String,
+    pub exchange_code: String,
+    pub expires_in_secs: u64,
+    pub requested_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum McpServerEvent {
     ParticipantUpdated(Participant),
@@ -127,6 +143,10 @@ pub enum McpServerEvent {
     PostRetracted(PostRetractedRecord),
     /// 場面変更（背景・暗転・言葉表示モード）が JSONL へ記録されたイベント
     SceneChanged(SceneChangedRecord),
+    /// Issue #3: マスコットのドラッグドロップ参加依頼（ワンタイム引換コードのみ・秘密なし）
+    DropJoinRequested(DropJoinRequestEvent),
+    /// Issue #3: マスコットをドラッグ中にステージ上へホバーした通知（視覚演出のみ）
+    DropHover(DropHoverEvent),
 }
 
 pub type McpEventSink = Arc<dyn Fn(McpServerEvent) + Send + Sync>;
@@ -1484,6 +1504,117 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
 
     if path.starts_with("/api/v1/") {
         handle_ui_api(&mut stream, &method, path, query_str, &headers, &body, &ctx).await;
+        return;
+    }
+
+    if method == "POST" && path == "/internal/stage/drop_hover" {
+        if headers.contains_key("origin") || body.len() > 1024 {
+            write_json_response(&mut stream, 403, "Forbidden", &json!({ "error": "forbidden" })).await;
+            return;
+        }
+        let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+        let hovering = parsed.get("hovering").and_then(|v| v.as_bool()).unwrap_or(false);
+        let display_name = parsed
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().chars().take(40).collect::<String>())
+            .unwrap_or_else(|| "マスコット".to_string());
+        (ctx.sink)(McpServerEvent::DropHover(DropHoverEvent {
+            hovering,
+            display_name,
+        }));
+        write_json_response(&mut stream, 200, "OK", &json!({ "ok": true })).await;
+        return;
+    }
+
+    if method == "POST" && path == "/internal/stage/drop_join" {
+        if headers.contains_key("origin") {
+            write_json_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "Origin header is not allowed" }),
+            )
+            .await;
+            return;
+        }
+        if body.len() > 4096 {
+            write_json_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &json!({ "error": "drop_join payload too large" }),
+            )
+            .await;
+            return;
+        }
+        let parsed: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "invalid JSON" }),
+                )
+                .await;
+                return;
+            }
+        };
+        let display_name = parsed
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().chars().take(40).collect::<String>())
+            .unwrap_or_default();
+        let provider = parsed
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().chars().take(24).collect::<String>())
+            .unwrap_or_else(|| "mascot".to_string());
+        let endpoint_url = parsed
+            .get("endpoint_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let exchange_code = parsed
+            .get("exchange_code")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let expires_in_secs = parsed
+            .get("expires_in_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(10, 120);
+        if display_name.is_empty()
+            || exchange_code.len() < 16
+            || exchange_code.len() > 128
+            || stage_participants::adapter::validate_local_endpoint_url(&endpoint_url).is_err()
+        {
+            write_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &json!({ "error": "invalid drop_join fields or non-loopback endpoint_url" }),
+            )
+            .await;
+            return;
+        }
+        (ctx.sink)(McpServerEvent::DropJoinRequested(DropJoinRequestEvent {
+            display_name,
+            provider,
+            endpoint_url,
+            exchange_code,
+            expires_in_secs,
+            requested_at: Local::now().to_rfc3339(),
+        }));
+        write_json_response(
+            &mut stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "pending_human_approval": true }),
+        )
+        .await;
         return;
     }
 

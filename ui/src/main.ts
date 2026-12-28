@@ -460,6 +460,9 @@ const state: UiState = {
   },
 };
 
+let activeDropSummonName: string | null = null;
+let activeDropSummonPct = 0;
+
 const els = {
   sidebar: document.getElementById("sidebar") as HTMLElement,
   demoModeBadge: document.getElementById("demo-mode-badge") as HTMLElement,
@@ -617,6 +620,15 @@ const els = {
   stopBannerText: document.getElementById("stop-banner-text") as HTMLElement,
   stopBannerCode: document.getElementById("stop-banner-code") as HTMLElement,
   btnCloseStoppedThread: document.getElementById("btn-close-stopped-thread") as HTMLButtonElement,
+  dropJoinBanner: document.getElementById("drop-join-banner") as HTMLElement,
+  dropJoinBannerText: document.getElementById("drop-join-banner-text") as HTMLElement,
+  btnAcceptDropJoin: document.getElementById("btn-accept-drop-join") as HTMLButtonElement,
+  btnRejectDropJoin: document.getElementById("btn-reject-drop-join") as HTMLButtonElement,
+  stageDropHoverOverlay: document.getElementById("stage-drop-hover-overlay") as HTMLElement,
+  stageDropHoverLabel: document.getElementById("stage-drop-hover-label") as HTMLElement,
+  stageDropArrivalFx: document.getElementById("stage-drop-arrival-fx") as HTMLElement,
+  stageDropArrivalText: document.getElementById("stage-drop-arrival-text") as HTMLElement,
+  stageCycloneWrap: document.querySelector(".stage-cyclone-wrap") as HTMLElement,
   noticeBanner: document.getElementById("notice-banner") as HTMLElement,
   stagePane: document.getElementById("stage-pane") as HTMLElement,
   stageGrid: document.getElementById("stage-grid") as HTMLElement,
@@ -3103,6 +3115,21 @@ function renderStage(): void {
       <div class="card-resize-handle" data-resize-for="${escapeHtml(p.participant_id)}" title="ドラッグで拡大縮小">⤡</div>
     `;
     syncCardVisualState(card, p);
+    if (
+      activeDropSummonName &&
+      p.display_name === activeDropSummonName &&
+      activeDropSummonPct < 100
+    ) {
+      const imgEl = card.querySelector<HTMLElement>("img");
+      if (imgEl) {
+        const clipTop = Math.max(8, Math.min(88, 100 - activeDropSummonPct));
+        imgEl.classList.add("stage-actor-summoning");
+        imgEl.style.setProperty("--summon-clip-top", `${clipTop}%`);
+        if (p.manifest.has_avatar_sprites && !spriteUrl) {
+          imgEl.style.opacity = "0";
+        }
+      }
+    }
     els.stageGrid.appendChild(card);
   }
   updateMouthSvgs();
@@ -5759,6 +5786,233 @@ function bindEvents(): void {
     } finally {
       els.btnCloseStoppedThread.disabled = false;
     }
+  });
+
+  type PendingDropJoin = {
+    display_name: string;
+    provider: string;
+    endpoint_url: string;
+    exchange_code: string;
+    expires_in_secs: number;
+  };
+  let pendingDropJoin: PendingDropJoin | null = null;
+  let pendingDropJoinTimer: number | null = null;
+
+  const clearPendingDropJoin = (): void => {
+    pendingDropJoin = null;
+    if (pendingDropJoinTimer !== null) {
+      window.clearTimeout(pendingDropJoinTimer);
+      pendingDropJoinTimer = null;
+    }
+    els.dropJoinBanner.classList.add("hidden");
+  };
+
+  els.btnRejectDropJoin.addEventListener("click", () => {
+    clearPendingDropJoin();
+    showNotice("マスコットのドラッグ参加をキャンセルしました。");
+  });
+
+  let cycloneFollowTimer: number | null = null;
+  const stopCycloneFollow = (): void => {
+    if (cycloneFollowTimer !== null) {
+      window.clearInterval(cycloneFollowTimer);
+      cycloneFollowTimer = null;
+    }
+  };
+  const positionCycloneOverActor = (displayName: string, participantId?: string): boolean => {
+    if (!els.stageCycloneWrap) return false;
+    let actorEl: HTMLElement | null = null;
+    if (participantId) {
+      actorEl = els.stageGrid.querySelector<HTMLElement>(
+        `[data-participant-id="${CSS.escape(participantId)}"]`
+      );
+    }
+    if (!actorEl) {
+      const targetP = state.participants.find(
+        (p) => p.client_kind === "mascot" && p.display_name === displayName
+      ) ?? state.participants.find((p) => p.display_name === displayName);
+      if (targetP) {
+        actorEl = els.stageGrid.querySelector<HTMLElement>(
+          `[data-participant-id="${CSS.escape(targetP.participant_id)}"]`
+        );
+      }
+    }
+    if (actorEl) {
+      const avatarEl = actorEl.querySelector<HTMLElement>(".stage-avatar-wrap, .stage-avatar-ring, img") ?? actorEl;
+      const r = avatarEl.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        els.stageCycloneWrap.style.left = `${Math.round(r.left + r.width / 2)}px`;
+        els.stageCycloneWrap.style.top = `${Math.round(r.top + r.height / 2)}px`;
+        els.stageCycloneWrap.classList.add("is-positioned");
+        return true;
+      }
+    }
+    return false;
+  };
+
+
+
+  const applySummonClipToActor = (displayName: string, pct: number, participantId?: string): void => {
+    let actorEl: HTMLElement | null = null;
+    if (participantId) {
+      actorEl = els.stageGrid.querySelector<HTMLElement>(
+        `[data-participant-id="${CSS.escape(participantId)}"]`
+      );
+    }
+    if (!actorEl) {
+      const targetP = state.participants.find(
+        (p) => p.client_kind === "mascot" && p.display_name === displayName
+      ) ?? state.participants.find((p) => p.display_name === displayName);
+      if (targetP) {
+        actorEl = els.stageGrid.querySelector<HTMLElement>(
+          `[data-participant-id="${CSS.escape(targetP.participant_id)}"]`
+        );
+      }
+    }
+    if (!actorEl) return;
+    const avatarEl =
+      actorEl.querySelector<HTMLElement>(".stage-avatar-wrap, .stage-avatar-ring, img") ?? actorEl;
+    if (pct >= 100) {
+      avatarEl.classList.remove("stage-actor-summoning");
+      avatarEl.style.removeProperty("--summon-clip-top");
+    } else {
+      const clipTop = Math.max(8, Math.min(82, 100 - pct));
+      avatarEl.classList.add("stage-actor-summoning");
+      avatarEl.style.setProperty("--summon-clip-top", `${clipTop}%`);
+    }
+  };
+
+  void listen<{ participant_id?: string; display_name?: string; pct?: number; label?: string }>(
+    "stage:drop_join_progress",
+    (ev) => {
+      if (!activeDropSummonName) return;
+      const p = ev.payload;
+      const pct = Math.max(activeDropSummonPct, Math.min(95, Number(p?.pct || 25)));
+      activeDropSummonPct = pct;
+      const name = p?.display_name || activeDropSummonName;
+      const label = p?.label || "を舞台へお迎えしています…";
+      els.stageDropArrivalText.textContent = `✨ ${name}${label} (${pct}%)`;
+      positionCycloneOverActor(name, p?.participant_id);
+      applySummonClipToActor(name, pct, p?.participant_id);
+    }
+  );
+
+  els.btnAcceptDropJoin.addEventListener("click", async () => {
+    const req = pendingDropJoin;
+    if (!req || els.btnAcceptDropJoin.disabled) return;
+    els.btnAcceptDropJoin.disabled = true;
+    // 1. 押下と同時に確認バナーを即座に閉じ、裏の空ステージ案内を隠す（竜巻は正位置確定後に表示）
+    clearPendingDropJoin();
+    stopCycloneFollow();
+    activeDropSummonName = req.display_name;
+    activeDropSummonPct = 18;
+    els.stagePane.classList.add("is-drop-summoning");
+    els.stageCycloneWrap?.classList.remove("is-positioned");
+    els.stageDropArrivalFx.classList.remove("hidden");
+    els.stageDropArrivalFx.classList.add("is-summoning");
+    els.stageDropArrivalText.textContent = `✨ ${req.display_name} と接続しています… (18%)`;
+    positionCycloneOverActor(req.display_name);
+    cycloneFollowTimer = window.setInterval(() => {
+      positionCycloneOverActor(req.display_name);
+      // 読み込み待機中もじわっと進捗を伸ばして下から少しずつ実体化する体感を演出
+      if (activeDropSummonPct < 80) {
+        activeDropSummonPct = Math.min(80, activeDropSummonPct + 1);
+      }
+      applySummonClipToActor(req.display_name, activeDropSummonPct);
+    }, 140);
+    try {
+      const joined = await invoke<{ participant_id?: string; display_name?: string }>(
+        "accept_drop_join",
+        {
+          payload: {
+            display_name: req.display_name,
+            endpoint_url: req.endpoint_url,
+            exchange_code: req.exchange_code,
+          },
+        }
+      );
+      stopCycloneFollow();
+      activeDropSummonName = null;
+      activeDropSummonPct = 100;
+      const name = joined?.display_name || req.display_name;
+      showNotice(`✨ ${name} が舞台に参加しました！`);
+      await refreshThreads();
+
+      // 2. 登場確定：ラッキーの真上で竜巻が弾け、100% 実体化して登場
+      positionCycloneOverActor(name, joined?.participant_id);
+      applySummonClipToActor(name, 100, joined?.participant_id);
+      els.stagePane.classList.remove("is-drop-summoning");
+      els.stageDropArrivalFx.classList.remove("is-summoning");
+      els.stageDropArrivalFx.classList.add("hidden");
+      void els.stageDropArrivalFx.offsetWidth;
+      els.stageDropArrivalText.textContent = `✨ ${name} が舞台に登場しました！`;
+      els.stageDropArrivalFx.classList.remove("hidden");
+      window.setTimeout(() => {
+        if (!els.stageDropArrivalFx.classList.contains("is-summoning")) {
+          els.stageDropArrivalFx.classList.add("hidden");
+        }
+      }, 2250);
+      if (joined?.participant_id) {
+        window.setTimeout(() => {
+          positionCycloneOverActor(name, joined.participant_id);
+          applySummonClipToActor(name, 100, joined.participant_id);
+          const actorEl = els.stageGrid.querySelector<HTMLElement>(
+            `[data-participant-id="${CSS.escape(joined.participant_id!)}"]`
+          );
+          if (actorEl) {
+            actorEl.classList.remove("stage-actor-drop-enter");
+            void actorEl.offsetWidth;
+            actorEl.classList.add("stage-actor-drop-enter");
+            window.setTimeout(() => actorEl.classList.remove("stage-actor-drop-enter"), 1200);
+          }
+        }, 120);
+      }
+    } catch (err) {
+      stopCycloneFollow();
+      activeDropSummonName = null;
+      activeDropSummonPct = 0;
+      applySummonClipToActor(req.display_name, 100);
+      els.stagePane.classList.remove("is-drop-summoning");
+      els.stageDropArrivalFx.classList.remove("is-summoning");
+      els.stageDropArrivalFx.classList.add("hidden");
+      showNotice(`ドラッグ参加に失敗しました: ${String(err)}`);
+    } finally {
+      els.btnAcceptDropJoin.disabled = false;
+    }
+  });
+
+  let dropHoverClearTimer: number | null = null;
+  void listen<{ hovering: boolean; display_name: string }>("stage:drop_hover", (ev) => {
+    const payload = ev.payload;
+    if (dropHoverClearTimer !== null) {
+      window.clearTimeout(dropHoverClearTimer);
+      dropHoverClearTimer = null;
+    }
+    if (payload?.hovering) {
+      els.stageDropHoverLabel.textContent = `🎭 ここにドロップして「${payload.display_name || "マスコット"}」を参加させる`;
+      els.stageDropHoverOverlay.classList.remove("hidden");
+      dropHoverClearTimer = window.setTimeout(() => {
+        els.stageDropHoverOverlay.classList.add("hidden");
+      }, 3000);
+    } else {
+      els.stageDropHoverOverlay.classList.add("hidden");
+    }
+  });
+
+  void listen<PendingDropJoin>("stage:drop_join_requested", (ev) => {
+    els.stageDropHoverOverlay.classList.add("hidden");
+    const req = ev.payload;
+    if (!req || !req.exchange_code) return;
+    clearPendingDropJoin();
+    pendingDropJoin = req;
+    els.dropJoinBannerText.textContent = `🎭 マスコット「${req.display_name}」(${req.provider}) が舞台にドロップされました。参加させますか？`;
+    els.dropJoinBanner.classList.remove("hidden");
+    const ttlMs = Math.max(10, Math.min(120, req.expires_in_secs || 60)) * 1000;
+    pendingDropJoinTimer = window.setTimeout(() => {
+      if (pendingDropJoin?.exchange_code === req.exchange_code) {
+        clearPendingDropJoin();
+      }
+    }, ttlMs);
   });
 
   els.diaryModal.addEventListener("click", (ev) => {
