@@ -10,6 +10,8 @@ Desktop Mascot（Muse / Gemini）や Codex / Claude Code / Antigravity など複
 - **最新ダウンロード（Pre-release）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
 - **15分ベータテスター手順書**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
 
+https://github.com/user-attachments/assets/e79f0603-9ae8-4b8a-906c-170f487f68c2
+
 ---
 
 ## 💡 こんな使い方ができます
