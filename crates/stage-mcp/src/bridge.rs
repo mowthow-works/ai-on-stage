@@ -360,6 +360,8 @@ enum HttpPostOutcome {
     IoError(String),
 }
 
+pub const BRIDGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 async fn post_to_loopback_mcp(target: &VerifiedMcpTarget, raw_json: &[u8]) -> HttpPostOutcome {
     let connect_res = tokio::time::timeout(
         Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS),
@@ -373,9 +375,10 @@ async fn post_to_loopback_mcp(target: &VerifiedMcpTarget, raw_json: &[u8]) -> Ht
     };
 
     let req_head = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json; charset=utf-8\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nX-Bridge-Version: {}\r\nContent-Type: application/json; charset=utf-8\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         target.port,
         target.auth_token,
+        BRIDGE_VERSION,
         raw_json.len()
     );
 
@@ -493,6 +496,7 @@ pub struct McpStdioBridge {
     cached_target: Option<VerifiedMcpTarget>,
     active_sessions: HashMap<String, ActiveBridgeSession>,
     heartbeat_req_seq: u64,
+    pending_tools_list_changed: bool,
 }
 
 impl McpStdioBridge {
@@ -502,6 +506,7 @@ impl McpStdioBridge {
             cached_target: None,
             active_sessions: HashMap::new(),
             heartbeat_req_seq: 1,
+            pending_tools_list_changed: false,
         }
     }
 
@@ -711,6 +716,7 @@ impl McpStdioBridge {
             HttpPostOutcome::IoError(_) => io_retry_allowed,
             _ => false,
         };
+        let mut target_changed_on_reload = false;
         if needs_reload_retry && !reloaded_this_turn {
             match load_verified_mcp_server_info(&self.info_file_path) {
                 Ok(new_target) => {
@@ -718,6 +724,9 @@ impl McpStdioBridge {
                     self.cached_target = Some(new_target.clone());
                     // 401 / IoError は新しいポート・トークンへ変わった場合のみ 1 回再送（同一サーバーへの重複送信を防止）
                     if changed || matches!(outcome, HttpPostOutcome::ConnectFailed) {
+                        if changed {
+                            target_changed_on_reload = true;
+                        }
                         outcome = post_to_loopback_mcp(&new_target, raw).await;
                     }
                 }
@@ -741,8 +750,16 @@ impl McpStdioBridge {
         }
 
         match outcome {
-            HttpPostOutcome::Response { status: 202, .. } => None,
+            HttpPostOutcome::Response { status: 202, .. } => {
+                if target_changed_on_reload {
+                    self.pending_tools_list_changed = true;
+                }
+                None
+            }
             HttpPostOutcome::Response { status: 200, body } => {
+                if target_changed_on_reload {
+                    self.pending_tools_list_changed = true;
+                }
                 if is_notification {
                     None
                 } else if body.is_empty() {
@@ -840,6 +857,11 @@ impl McpStdioBridge {
                         }
                     }
                     write_stdio_message(&mut writer, &response, framing).await?;
+                }
+                if self.pending_tools_list_changed {
+                    self.pending_tools_list_changed = false;
+                    let notif = br#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+                    write_stdio_message(&mut writer, notif, framing).await?;
                 }
             }
             Ok(())
@@ -1751,5 +1773,125 @@ mod tests {
             classify_bridge_heartbeat_outcome(&unauth_resp, &mut errs2),
             HeartbeatOutcomeAction::StopSession
         );
+    }
+
+    #[tokio::test]
+    async fn issue37_bridge_sends_version_header_and_emits_tools_list_changed_on_restart() {
+        use tokio::net::TcpListener;
+        let dir = std::env::temp_dir().join(format!(
+            "aionstage_issue37_bridge_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let info_path = dir.join("mcp_server.json");
+
+        // 1つ目のモックサーバー（1回目は X-Bridge-Version 確認＋200、2回目は 401 で再読込を促す）
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let seen_ver_hdr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_ver_hdr_c = std::sync::Arc::clone(&seen_ver_hdr);
+        let srv1 = tokio::spawn(async move {
+            for attempt in 0..2 {
+                if let Ok((mut s, _)) = listener1.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if attempt == 0 {
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        *seen_ver_hdr_c.lock().unwrap() = req;
+                        let body = br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    } else {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = s.shutdown().await;
+                }
+            }
+        });
+
+        // 2つ目のモックサーバー（再起動後の新ポート・新トークン）
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener2.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = br#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        // 1回目用の mcp_server.json を書き出し
+        let info1 = json!({
+            "pid": 1001,
+            "port": port1,
+            "endpoint_url": format!("http://127.0.0.1:{}/mcp", port1),
+            "auth_token": "tok_old_1",
+            "stage_protocol_version": "0.2",
+            "started_at": "2026-12-29T00:00:00Z"
+        });
+        fs::write(&info_path, serde_json::to_vec(&info1).unwrap()).unwrap();
+        #[cfg(windows)]
+        let _ = win_acl::set_current_user_only_dacl(&info_path);
+
+        let mut bridge = McpStdioBridge::new(info_path.clone());
+        let resp1 = bridge
+            .handle_raw_message(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp1).contains("\"ok\":true"),
+            "unexpected resp1: {}",
+            String::from_utf8_lossy(&resp1)
+        );
+        assert!(!bridge.pending_tools_list_changed);
+        let raw_hdr = seen_ver_hdr.lock().unwrap().clone();
+        assert!(
+            raw_hdr.contains(&format!("X-Bridge-Version: {}", BRIDGE_VERSION)),
+            "expected X-Bridge-Version header, got: {}",
+            raw_hdr
+        );
+
+        // サーバー再起動を模擬（mcp_server.json を新ポート・新トークンへ更新）
+        let info2 = json!({
+            "pid": 2002,
+            "port": port2,
+            "endpoint_url": format!("http://127.0.0.1:{}/mcp", port2),
+            "auth_token": "tok_new_2",
+            "stage_protocol_version": "0.2",
+            "started_at": "2026-12-29T00:01:00Z"
+        });
+        fs::write(&info_path, serde_json::to_vec(&info2).unwrap()).unwrap();
+        #[cfg(windows)]
+        let _ = win_acl::set_current_user_only_dacl(&info_path);
+
+        // run_io_loop 経由で 2 回目を送ると、401→再読込→新サーバー応答直後に notifications/tools/list_changed が出力される
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let mut out_buf: Vec<u8> = Vec::new();
+        bridge
+            .run_io_loop(BufReader::new(&input[..]), &mut out_buf)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv1).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv2).await;
+
+        let out_str = String::from_utf8_lossy(&out_buf);
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2, "expected response + tools/list_changed, got: {}", out_str);
+        assert!(lines[0].contains("\"id\":2"));
+        assert!(lines[1].contains("notifications/tools/list_changed"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

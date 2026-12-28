@@ -147,6 +147,11 @@ pub enum McpServerEvent {
     DropJoinRequested(DropJoinRequestEvent),
     /// Issue #3: マスコットをドラッグ中にステージ上へホバーした通知（視覚演出のみ）
     DropHover(DropHoverEvent),
+    /// Issue #37: 旧バージョンの ai-on-stage-bridge からの接続を検知した警告イベント
+    StaleBridgeDetected {
+        bridge_version: String,
+        server_version: String,
+    },
 }
 
 pub type McpEventSink = Arc<dyn Fn(McpServerEvent) + Send + Sync>;
@@ -263,6 +268,7 @@ struct ServerContext {
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
     demo_mode: bool,
+    notified_stale_bridges: Arc<Mutex<std::collections::HashSet<String>>>,
     sink: McpEventSink,
 }
 
@@ -380,6 +386,7 @@ pub async fn start_mcp_http_server(
         pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
         pacer_config: config.pacer_config,
         demo_mode: config.demo_mode,
+        notified_stale_bridges: Arc::new(Mutex::new(std::collections::HashSet::new())),
         sink: Arc::clone(&sink),
     };
 
@@ -1649,6 +1656,30 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
     if let Err((code, msg)) = validate_http_security(&headers, ctx.port, &ctx.auth_token, true) {
         write_json_response(&mut stream, code, msg, &json!({ "error": msg })).await;
         return;
+    }
+
+    // Issue #37: ブリッジのバージョンヘッダを照合し、旧バージョンなら 1 回だけ UI へ警告通知する
+    if let Some(raw_bridge_ver) = headers.get("x-bridge-version") {
+        let bridge_ver: String = raw_bridge_ver
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        let server_ver = env!("CARGO_PKG_VERSION");
+        if !bridge_ver.is_empty() && bridge_ver != server_ver {
+            let should_emit = ctx
+                .notified_stale_bridges
+                .lock()
+                .map(|mut seen| seen.insert(bridge_ver.clone()))
+                .unwrap_or(false);
+            if should_emit {
+                (ctx.sink)(McpServerEvent::StaleBridgeDetected {
+                    bridge_version: bridge_ver,
+                    server_version: server_ver.to_string(),
+                });
+            }
+        }
     }
 
     if method != "POST" {

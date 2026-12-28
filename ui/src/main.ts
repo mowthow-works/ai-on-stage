@@ -7263,6 +7263,18 @@ async function subscribeTauriEvents(): Promise<void> {
   await listen<{ thread_id: string; message: string }>("stage:notice", (ev) => {
     showNotice(ev.payload.message);
   });
+
+  await listen<{ bridge_version: string; server_version: string }>(
+    "stage:stale_bridge_detected",
+    (ev) => {
+      const { bridge_version, server_version } = ev.payload;
+      const msg = `⚠️ 旧バージョンのローカルブリッジ（v${bridge_version} / 本体 v${server_version}）で接続中です。Codex や Claude Code 等を再起動すると最新へ更新されます。`;
+      showNotice(msg);
+      if (els.mcpHint) {
+        els.mcpHint.textContent = msg;
+      }
+    },
+  );
 }
 
 async function bootstrap(): Promise<void> {

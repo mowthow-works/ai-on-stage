@@ -3825,6 +3825,18 @@ pub fn run() {
                     McpServerEvent::DropHover(ev) => {
                         let _ = mcp_app.emit("stage:drop_hover", &ev);
                     }
+                    McpServerEvent::StaleBridgeDetected {
+                        bridge_version,
+                        server_version,
+                    } => {
+                        let _ = mcp_app.emit(
+                            "stage:stale_bridge_detected",
+                            serde_json::json!({
+                                "bridge_version": bridge_version,
+                                "server_version": server_version,
+                            }),
+                        );
+                    }
                 }),
             ))
             .ok();
