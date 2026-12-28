@@ -1,3 +1,4 @@
+import { stalledSessionJob } from "./stage/stalledSession";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ChibiSpeechPlayer } from "./audio/player";
@@ -615,6 +616,7 @@ const els = {
   stopBanner: document.getElementById("stop-banner") as HTMLElement,
   stopBannerText: document.getElementById("stop-banner-text") as HTMLElement,
   stopBannerCode: document.getElementById("stop-banner-code") as HTMLElement,
+  btnCloseStoppedThread: document.getElementById("btn-close-stopped-thread") as HTMLButtonElement,
   noticeBanner: document.getElementById("notice-banner") as HTMLElement,
   stagePane: document.getElementById("stage-pane") as HTMLElement,
   stageGrid: document.getElementById("stage-grid") as HTMLElement,
@@ -2063,6 +2065,33 @@ function applyDemoModeUi(): void {
   }
 }
 
+let stalledMascotSessions: Record<string, string> = {};
+let refreshingStalledMascots = false;
+const openingMascotSessions = new Set<string>();
+
+async function refreshStalledMascotSessions(): Promise<void> {
+  if (refreshingStalledMascots) return;
+  refreshingStalledMascots = true;
+  try {
+    const sessions = Object.values(state.mascotLeaseActive).some(Boolean)
+      ? await invoke<Record<string, string>>("stalled_mascot_sessions")
+      : {};
+    const changed = Object.keys(sessions).length !== Object.keys(stalledMascotSessions).length
+      || Object.entries(sessions).some(([id, job]) => stalledMascotSessions[id] !== job);
+    if (changed) {
+      stalledMascotSessions = sessions;
+      renderParticipantsSidebar();
+    }
+  } catch {
+    if (Object.keys(stalledMascotSessions).length > 0) {
+      stalledMascotSessions = {};
+      renderParticipantsSidebar();
+    }
+  } finally {
+    refreshingStalledMascots = false;
+  }
+}
+
 function renderParticipantsSidebar(): void {
   els.speechGlobalToggle.checked = state.speechConfig.enabled;
   const humanJoined = state.participants.some((p) => p.participant_id === HUMAN_HOST_PARTICIPANT_ID);
@@ -2170,8 +2199,19 @@ function renderParticipantsSidebar(): void {
       canConfigureIrodori && isVoicePanelOpen
         ? renderParticipantVoicePanelHtml(p, voicePref)
         : "";
+    const wakeJob = stalledSessionJob(
+      p, Boolean(state.mascotLeaseActive[p.participant_id]), stalledMascotSessions,
+    );
+    const wakeButtonHtml = wakeJob
+      ? '<button type="button" class="btn-mini" data-open-stalled-session '
+        + 'data-participant-id="' + escapeHtml(p.participant_id) + '" '
+        + 'data-job-id="' + escapeHtml(wakeJob) + '" '
+        + (openingMascotSessions.has(p.participant_id) ? 'disabled' : '')
+        + '>セッション画面を開く</button>'
+      : "";
     const kickBtnHtml = `<div class="participant-row-actions">
       ${customAvatarBtnsHtml}
+      ${wakeButtonHtml}
       ${
         canKick
           ? `<button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を舞台から強制退出させます（確認あり）">🚪 退出</button>`
@@ -2234,11 +2274,12 @@ function renderParticipantsSidebar(): void {
     els.speakerSelect.value = HUMAN_HOST_PARTICIPANT_ID;
   }
 
-  // 司会（Moderator）セレクト同期
+  // 司会（Moderator）セレクト同期（offline の離脱済み司会を除外し、再開時の司会交代をスムーズにする）
   const prevFirst = els.relayFirstSelect.value;
   els.relayFirstSelect.innerHTML = "";
   for (const p of state.participants) {
     if (!p.permissions.can_relay || !p.permissions.can_post) continue;
+    if (p.presence === "offline") continue;
     const opt = document.createElement("option");
     opt.value = p.participant_id;
     opt.textContent = p.display_name;
@@ -3317,11 +3358,16 @@ function renderStopBanner(): void {
   if (!stopped) {
     els.stopBanner.classList.remove("moderator-closed");
     els.stopBanner.classList.add("hidden");
+    els.btnCloseStoppedThread.classList.add("hidden");
     return;
   }
   els.stopBanner.classList.remove("hidden");
   const isModeratorClosed = stopped.reason === "moderator_closed";
   els.stopBanner.classList.toggle("moderator-closed", isModeratorClosed);
+  els.btnCloseStoppedThread.classList.toggle(
+    "hidden",
+    isModeratorClosed || Boolean(state.relayStatus.running)
+  );
   if (isModeratorClosed) {
     const remaining =
       (state.speechStatus.speaking_speech_id ? 1 : 0) +
@@ -3336,7 +3382,11 @@ function renderStopBanner(): void {
     }
   } else {
     const possibleNote = stopped.possible_sent ? "（送信済み可能性あり・非再送）" : "";
-    els.stopBannerText.textContent = `■ 停止: ${stopped.detail}${possibleNote}`;
+    const modRecoveryHint =
+      stopped.sub_reason === "moderator_unavailable"
+        ? " — 司会セレクトから新しい司会を選んで「▶ リレー再開」するか、「この会議を閉会する」で終了できます。"
+        : "";
+    els.stopBannerText.textContent = `■ 停止: ${stopped.detail}${possibleNote}${modRecoveryHint}`;
   }
   els.stopBannerCode.textContent = stopped.sub_reason
     ? `${stopped.reason} / ${stopped.sub_reason}`
@@ -3451,6 +3501,9 @@ function renderTopbarStatus(): void {
     const who = state.relayStatus.active_speaker_name ?? "";
     if (state.relayStatus.phase === "cooldown") {
       els.stageStatePill.textContent = `⏱ クールダウン (${who}・残り ${state.relayStatus.cooldown_remaining_secs ?? 0}s)`;
+      els.stageStatePill.className = "pill tts-loading";
+    } else if (state.relayStatus.phase === "waiting_moderator_reconnect") {
+      els.stageStatePill.textContent = `⏳ 司会の復帰待ち (${who}・残り ${state.relayStatus.cooldown_remaining_secs ?? 0}s)`;
       els.stageStatePill.className = "pill tts-loading";
     } else if (state.relayStatus.phase === "waiting_human") {
       els.stageStatePill.textContent = `🟢 あなたの番です (${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
@@ -4917,6 +4970,25 @@ function bindEvents(): void {
 
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const wakeButton = target.closest<HTMLButtonElement>("[data-open-stalled-session]");
+    if (wakeButton) {
+      const { participantId, jobId } = wakeButton.dataset;
+      if (!participantId || !jobId || openingMascotSessions.has(participantId)) return;
+      openingMascotSessions.add(participantId);
+      wakeButton.disabled = true;
+      try {
+        const message = await invoke<string>("open_stalled_mascot_session", { participantId, jobId });
+        showNotice(message);
+      } catch (error) {
+        showNotice(String(error));
+      } finally {
+        openingMascotSessions.delete(participantId);
+        wakeButton.disabled = false;
+        await refreshStalledMascotSessions();
+        renderParticipantsSidebar();
+      }
+      return;
+    }
     const toggleVoicePid = target.dataset.toggleVoicePanel;
     if (toggleVoicePid) {
       state.openVoicePanelParticipantId =
@@ -5665,6 +5737,28 @@ function bindEvents(): void {
 
   els.btnCloseDiary.addEventListener("click", () => {
     closeDiaryModal();
+  });
+
+  els.btnCloseStoppedThread.addEventListener("click", async () => {
+    const threadId = state.currentThread?.meta.thread_id ?? null;
+    if (!threadId || els.btnCloseStoppedThread.disabled) return;
+    els.btnCloseStoppedThread.disabled = true;
+    try {
+      const stopped = await invoke<NonNullable<typeof state.currentThread>["stopped"]>(
+        "close_stopped_thread",
+        { threadId }
+      );
+      if (state.currentThread && state.currentThread.meta.thread_id === threadId) {
+        state.currentThread.stopped = stopped ?? null;
+      }
+      renderStopBanner();
+      showNotice("会議を閉会しました。");
+      await refreshThreads();
+    } catch (err) {
+      showNotice(`閉会できませんでした: ${String(err)}`);
+    } finally {
+      els.btnCloseStoppedThread.disabled = false;
+    }
   });
 
   els.diaryModal.addEventListener("click", (ev) => {
@@ -6875,6 +6969,8 @@ async function bootstrap(): Promise<void> {
   }
 
   speechPlayer.warmup();
+  void refreshStalledMascotSessions();
+  window.setInterval(() => void refreshStalledMascotSessions(), 1000);
 }
 
 void bootstrap();

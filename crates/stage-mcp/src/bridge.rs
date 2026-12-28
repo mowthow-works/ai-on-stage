@@ -20,7 +20,7 @@ const DEFAULT_BRIDGE_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 pub const MAX_INFO_FILE_BYTES: u64 = 16 * 1024;
 pub const MAX_BRIDGE_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 3;
-const HTTP_IO_TIMEOUT_SECS: u64 = 45; // board_wait_for_turn 最大20秒を余裕をもって許容
+const HTTP_IO_TIMEOUT_SECS: u64 = 60; // board_wait_for_turn 最大45秒を余裕をもって許容
 
 pub const ERR_CODE_AUTH_FAILED: i64 = -32001;
 pub const ERR_CODE_NOT_RUNNING: i64 = -32002;
@@ -517,19 +517,10 @@ impl McpStdioBridge {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        if tool_name == "board_leave" {
-            if let Some(pid) = rpc
-                .get("params")
-                .and_then(|p| p.get("arguments"))
-                .and_then(|a| a.get("participant_id"))
-                .and_then(|v| v.as_str())
-            {
-                self.active_sessions.remove(pid);
-            }
-            return;
-        }
-
-        if tool_name != "board_join" && tool_name != "board_hello" {
+        let leaving = tool_name == "board_leave"
+            || (tool_name == "board_heartbeat"
+                && rpc.pointer("/params/arguments/leave").and_then(Value::as_bool) == Some(true));
+        if !leaving && tool_name != "board_join" && tool_name != "board_hello" {
             return;
         }
 
@@ -555,6 +546,13 @@ impl McpStdioBridge {
         let Some(pid) = sc.get("participant_id").and_then(|v| v.as_str()) else {
             return;
         };
+        if leaving {
+            let session_id = rpc.pointer("/params/arguments/session_id").and_then(Value::as_str);
+            if self.active_sessions.get(pid).is_some_and(|session| Some(session.session_id.as_str()) == session_id) {
+                self.active_sessions.remove(pid);
+            }
+            return;
+        }
         let Some(sid) = sc.get("session_id").and_then(|v| v.as_str()) else {
             return;
         };
@@ -647,7 +645,10 @@ impl McpStdioBridge {
                 Err(_) => continue,
             };
 
-            let outcome = post_to_loopback_mcp(&target, &payload).await;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                post_to_loopback_mcp(&target, &payload),
+            ).await.unwrap_or_else(|_| HttpPostOutcome::IoError("heartbeat timeout".into()));
             if let Some(sess) = self.active_sessions.get_mut(&pid) {
                 match classify_bridge_heartbeat_outcome(&outcome, &mut sess.consecutive_errors) {
                     HeartbeatOutcomeAction::ResetAndContinue
@@ -742,9 +743,6 @@ impl McpStdioBridge {
         match outcome {
             HttpPostOutcome::Response { status: 202, .. } => None,
             HttpPostOutcome::Response { status: 200, body } => {
-                if !body.is_empty() {
-                    self.update_active_sessions_from_exchange(&rpc, &body);
-                }
                 if is_notification {
                     None
                 } else if body.is_empty() {
@@ -824,38 +822,57 @@ impl McpStdioBridge {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut reader = reader;
-        loop {
-            if let Some(deadline) = self.next_heartbeat_deadline() {
-                tokio::select! {
-                    biased;
-                    msg_res = read_stdio_message(&mut reader) => {
-                        match msg_res? {
-                            Some((raw, framing)) => {
-                                if let Some(resp_bytes) = self.handle_raw_message(&raw).await {
-                                    write_stdio_message(&mut writer, &resp_bytes, framing).await?;
-                                }
-                            }
-                            None => break,
+        let mut heartbeat = Self::new(self.info_file_path.clone());
+        heartbeat.cached_target = self.cached_target.clone();
+        heartbeat.active_sessions = std::mem::take(&mut self.active_sessions);
+        let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let requests = async {
+            let mut reader = reader;
+            while let Some((raw, framing)) = read_stdio_message(&mut reader).await? {
+                if let Some(response) = self.handle_raw_message(&raw).await {
+                    if let Ok(rpc) = serde_json::from_slice::<Value>(&raw) {
+                        if matches!(rpc.pointer("/params/name").and_then(Value::as_str),
+                            Some("board_join" | "board_hello" | "board_leave"))
+                            || (rpc.pointer("/params/name").and_then(Value::as_str) == Some("board_heartbeat")
+                                && rpc.pointer("/params/arguments/leave").and_then(Value::as_bool) == Some(true))
+                        {
+                            let _ = updates_tx.send((rpc, response.clone(), self.cached_target.clone()));
                         }
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
-                        self.send_due_heartbeats().await;
-                    }
-                }
-            } else {
-                match read_stdio_message(&mut reader).await? {
-                    Some((raw, framing)) => {
-                        if let Some(resp_bytes) = self.handle_raw_message(&raw).await {
-                            write_stdio_message(&mut writer, &resp_bytes, framing).await?;
-                        }
-                    }
-                    None => break,
+                    write_stdio_message(&mut writer, &response, framing).await?;
                 }
             }
+            Ok(())
+        };
+        tokio::select! {
+            result = requests => result,
+            () = heartbeat.run_heartbeat_loop(updates_rx) => Ok(()),
         }
-        Ok(())
     }
+
+    async fn run_heartbeat_loop(
+        &mut self,
+        mut updates: tokio::sync::mpsc::UnboundedReceiver<(Value, Vec<u8>, Option<VerifiedMcpTarget>)>,
+    ) {
+        loop {
+            let update = match self.next_heartbeat_deadline() {
+                Some(deadline) => tokio::select! {
+                    update = updates.recv() => update,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        self.send_due_heartbeats().await;
+                        continue;
+                    }
+                },
+                None => updates.recv().await,
+            };
+            let Some((rpc, response, target)) = update else { break };
+            if let Some(target) = target {
+                self.cached_target = Some(target);
+            }
+            self.update_active_sessions_from_exchange(&rpc, &response);
+        }
+    }
+
 }
 
 /// 本番バイナリ `ai-on-stage-bridge` のエントリポイント（標準入出力 ↔ ローカル HTTP MCP）。
@@ -1533,6 +1550,90 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn bridge_sends_heartbeats_while_waiting_for_mcp_response() {
+        use tokio::net::TcpListener;
+
+        async fn read_request(stream: &mut TcpStream) -> Value {
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value)
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        async fn reply(stream: &mut TcpStream, body: Value) {
+            let body = serde_json::to_vec(&body).unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut bridge = McpStdioBridge::new(PathBuf::from("unused"));
+        bridge.cached_target = Some(VerifiedMcpTarget {
+            pid: std::process::id(),
+            port: listener.local_addr().unwrap().port(),
+            auth_token: "test-token".to_string(),
+        });
+        let interval = Duration::from_millis(100);
+        bridge.active_sessions.insert("p_test".into(), ActiveBridgeSession {
+            participant_id: "p_test".into(),
+            session_id: "test-session".into(),
+            interval,
+            next_due: tokio::time::Instant::now() + interval,
+            consecutive_errors: 0,
+        });
+
+        let (mut client_w, bridge_r) = tokio::io::duplex(8192);
+        let (bridge_w, client_r) = tokio::io::duplex(8192);
+        let bridge_task = tokio::spawn(async move {
+            bridge.run_io_loop(BufReader::new(bridge_r), bridge_w).await.unwrap();
+        });
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"board_wait_for_turn","arguments":{"wait_seconds":20}
+        }});
+        write_stdio_message(&mut client_w, &serde_json::to_vec(&request).unwrap(), StdioFraming::Ndjson).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut waiting = None;
+            let mut heartbeats = 0;
+            while waiting.is_none() || heartbeats < 2 {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let rpc = read_request(&mut conn).await;
+                match rpc["params"]["name"].as_str().unwrap() {
+                    "board_wait_for_turn" => waiting = Some(conn),
+                    "board_heartbeat" => {
+                        assert_eq!(rpc["params"]["arguments"]["session_id"], "test-session");
+                        if waiting.is_some() {
+                            heartbeats += 1;
+                        }
+                        reply(&mut conn, json!({"jsonrpc":"2.0","id":rpc["id"],"result":{}})).await;
+                    }
+                    name => panic!("unexpected tool: {name}"),
+                }
+            }
+            reply(&mut waiting.unwrap(), json!({"jsonrpc":"2.0","id":1,"result":{}})).await;
+            let (raw, _) = read_stdio_message(&mut BufReader::new(client_r)).await.unwrap().unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap()["id"], 1);
+        }).await.expect("heartbeats must continue while the tool response is held");
+
+        drop(client_w);
+        tokio::time::timeout(Duration::from_secs(2), bridge_task).await.unwrap().unwrap();
+    }
+
     #[test]
     fn bridge_tracks_multiple_sessions_and_clears_only_left_participant() {
         let mut bridge = McpStdioBridge::new(PathBuf::from("dummy_mcp_server.json"));
@@ -1595,7 +1696,10 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "board_leave", "arguments": { "participant_id": "p_codex", "session_id": "sess_1" } }
         });
-        bridge.update_active_sessions_from_exchange(&leave_req_1, b"{}");
+        bridge.update_active_sessions_from_exchange(
+            &leave_req_1,
+            br#"{"result":{"structuredContent":{"participant_id":"p_codex","left":true}}}"#,
+        );
         assert!(!bridge.active_sessions.contains_key("p_codex"));
         assert!(bridge.active_sessions.contains_key("p_claude"));
     }

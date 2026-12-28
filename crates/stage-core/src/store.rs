@@ -176,6 +176,10 @@ pub struct ThreadSummary {
     pub completed_rounds: u32,
     pub running: bool,
     pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderator_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderator_name: Option<String>,
     pub created_at: String,
 }
 
@@ -1461,6 +1465,10 @@ impl ConversationStore {
             if let Ok(detail) = self.load_thread(stem) {
                 let completed_rounds = detail.posts.iter().map(|p| p.round).max().unwrap_or(0);
                 let running = active_running_thread_id == Some(detail.meta.thread_id.as_str());
+                let moderator_id = detail.meta.moderator_id.clone();
+                let moderator_name = moderator_id
+                    .as_deref()
+                    .and_then(|id| detail.meta.display_names.get(id).cloned());
                 out.push(ThreadSummary {
                     thread_id: detail.meta.thread_id,
                     mode: detail.meta.mode,
@@ -1471,6 +1479,8 @@ impl ConversationStore {
                     completed_rounds,
                     running,
                     stop_reason: detail.stopped.map(|s| s.reason),
+                    moderator_id,
+                    moderator_name,
                     created_at: detail.meta.created_at,
                 });
             }

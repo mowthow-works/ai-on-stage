@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite",
     "build:ui": "tsc --noEmit && vite build",
-    "tauri:dev": "tauri dev",
+    "tauri:dev": "cargo build --bin ai-on-stage-bridge && tauri dev",
     "tauri:build": "node scripts/prepare-bridge-sidecar.mjs && tauri build --config src-tauri/tauri.release.conf.json",
     "test:unit": "vitest run",
     "test:rust": "cargo test --workspace",

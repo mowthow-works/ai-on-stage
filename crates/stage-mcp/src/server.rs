@@ -30,6 +30,7 @@ use stage_participants::avatar_cache::{
     decode_base64_bounded, inspect_image_header, AvatarCacheStore, AvatarSpriteInput,
     MAX_AVATAR_BYTES,
 };
+use stage_participants::relay::RelayRuntimeStatus;
 use stage_participants::turn_hub::{
     PullTurnHub, TurnRoutingDirective, TurnSubmitError, WaitTurnOutcome,
     DEFAULT_WAIT_FOR_TURN_SECS, MAX_WAIT_FOR_TURN_SECS,
@@ -48,6 +49,13 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
+
+const RELAY_TURN_NOTICE: &str = "リレーへの返答には board_wait_for_turn で受け取った turn_id を board_post に指定してください。turn_id なしの通常投稿は発言順を進めません。";
+const NORMAL_POST_TURN_WARNING: &str = "通常投稿として保存済みです。リレーの発言順は進んでいません。";
+const MODERATOR_WAIT_NOTICE: &str = "あなたは司会です。action='close' で閉会するかリレー停止を確認するまで、投稿後もチャット応答を終えず board_wait_for_turn を続けてください。";
+const MODERATOR_CONTINUE_NEXT_ACTION_NOTICE: &str = "司会ターンを継続中です。action='close' で閉会するかリレー停止を確認するまで、続けて board_wait_for_turn で次の発言順を待ってください。";
+const ERR_MODERATOR_LEAVE_CONFIRMATION_REQUIRED: &str = "MODERATOR_LEAVE_CONFIRMATION_REQUIRED";
+const MODERATOR_LEAVE_WARNING: &str = "あなたは現在アクティブなリレーの司会です。途中で退出すると会議が停止します。必ず人間に確認したうえで、閉会（action='close'）してから退出するか、確認済みなら confirm_leave_as_moderator: true を指定して再送してください。";
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
@@ -122,6 +130,7 @@ pub enum McpServerEvent {
 }
 
 pub type McpEventSink = Arc<dyn Fn(McpServerEvent) + Send + Sync>;
+pub type RelayStatusProvider = Arc<dyn Fn() -> Option<RelayRuntimeStatus> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct McpServerConfig {
@@ -132,6 +141,7 @@ pub struct McpServerConfig {
     pub scene_layouts_path: Option<PathBuf>,
     pub adapters: Option<Arc<Mutex<AdapterStore>>>,
     pub turn_hub: Option<PullTurnHub>,
+    pub relay_status_provider: Option<RelayStatusProvider>,
     pub presence_ttl_secs: i64,
     pub pacer_config: RatePacerConfig,
     pub demo_mode: bool,
@@ -147,6 +157,7 @@ impl Default for McpServerConfig {
             scene_layouts_path: None,
             adapters: None,
             turn_hub: None,
+            relay_status_provider: None,
             presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
             pacer_config: RatePacerConfig::production(),
             demo_mode: false,
@@ -228,6 +239,7 @@ struct ServerContext {
     registry: Arc<Mutex<ParticipantRegistry>>,
     adapters: Arc<Mutex<AdapterStore>>,
     turn_hub: PullTurnHub,
+    relay_status_provider: Option<RelayStatusProvider>,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
     demo_mode: bool,
@@ -344,6 +356,7 @@ pub async fn start_mcp_http_server(
         registry: Arc::clone(&registry),
         adapters,
         turn_hub,
+        relay_status_provider: config.relay_status_provider.clone(),
         pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
         pacer_config: config.pacer_config,
         demo_mode: config.demo_mode,
@@ -1793,10 +1806,18 @@ async fn dispatch_tool_call(
                 .into_iter()
                 .take(10)
                 .map(|t| {
+                    let is_mod = t
+                        .moderator_id
+                        .as_deref()
+                        .map(|id| id == resp.participant_id.as_str())
+                        .unwrap_or(false);
                     json!({
                         "thread_id": t.thread_id,
                         "title": t.title,
                         "post_count": t.post_count,
+                        "moderator_id": t.moderator_id,
+                        "moderator_name": t.moderator_name,
+                        "is_moderator": is_mod,
                         "created_at": t.created_at
                     })
                 })
@@ -1815,6 +1836,7 @@ async fn dispatch_tool_call(
                 "has_avatar_sprites": resp.has_avatar_sprites,
                 "security_notice": resp.security_notice,
                 "active_threads": active_threads,
+                "relay_turn_notice": RELAY_TURN_NOTICE,
             });
             if let Some(hist) = history_val {
                 if let Some(obj) = out.as_object_mut() {
@@ -1869,38 +1891,135 @@ async fn dispatch_tool_call(
             let awaiting_approval = !latest_participant.permissions.can_post;
 
             match outcome {
-                WaitTurnOutcome::Turn(prompt) => Ok(json!({
-                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
-                    "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
-                    "status": "turn",
-                    "turn_id": prompt.turn_id,
-                    "thread_id": prompt.thread_id,
-                    "topic": prompt.topic,
-                    "round": prompt.round,
-                    "max_rounds": prompt.max_rounds,
-                    "is_moderator": prompt.is_moderator,
-                    "moderator_id": prompt.moderator_id,
-                    "moderator_name": prompt.moderator_name,
-                    "remaining_turns": prompt.remaining_turns,
-                    "prompt": prompt.prompt,
-                    "available_targets": prompt.available_targets,
-                    "recent_posts": prompt.recent_posts,
-                    "unread_posts": prompt.unread_posts,
-                    "latest_res_no": prompt.latest_res_no,
-                    "permissions": latest_participant.permissions,
-                    "role": current_role,
-                    "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
-                })),
-                WaitTurnOutcome::Idle => Ok(json!({
-                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
-                    "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
-                    "status": "idle",
-                    "has_pending_turn": ctx.turn_hub.has_pending_turn(&participant.participant_id),
-                    "permissions": latest_participant.permissions,
-                    "role": current_role,
-                    "awaiting_approval": awaiting_approval,
-                    "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
-                })),
+                WaitTurnOutcome::Turn(prompt) => {
+                    let mut out = json!({
+                        "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                        "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                        "status": "turn",
+                        "turn_id": prompt.turn_id,
+                        "relay_turn_notice": RELAY_TURN_NOTICE,
+                        "thread_id": prompt.thread_id,
+                        "topic": prompt.topic,
+                        "round": prompt.round,
+                        "max_rounds": prompt.max_rounds,
+                        "is_moderator": prompt.is_moderator,
+                        "moderator_id": prompt.moderator_id,
+                        "moderator_name": prompt.moderator_name,
+                        "remaining_turns": prompt.remaining_turns,
+                        "prompt": prompt.prompt,
+                        "available_targets": prompt.available_targets,
+                        "recent_posts": prompt.recent_posts,
+                        "unread_posts": prompt.unread_posts,
+                        "latest_res_no": prompt.latest_res_no,
+                        "permissions": latest_participant.permissions,
+                        "role": current_role,
+                        "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
+                    });
+                    if prompt.is_moderator {
+                        out["moderator_notice"] = json!(MODERATOR_WAIT_NOTICE);
+                    }
+                    Ok(out)
+                }
+                WaitTurnOutcome::Idle => {
+                    let relay_st = ctx
+                        .relay_status_provider
+                        .as_ref()
+                        .and_then(|provider| provider());
+                    let relay_running = relay_st.as_ref().map(|r| r.running).unwrap_or(false);
+                    let active_thread_id = if relay_running {
+                        relay_st.as_ref().and_then(|r| r.thread_id.clone())
+                    } else {
+                        None
+                    };
+                    let is_active_moderator = relay_running
+                        && relay_st
+                            .as_ref()
+                            .and_then(|r| r.moderator_id.as_deref())
+                            == Some(participant.participant_id.as_str());
+                    let active_speaker_name = if relay_running {
+                        relay_st.as_ref().and_then(|r| r.active_speaker_name.clone())
+                    } else {
+                        None
+                    };
+                    let is_active_thread_participant = active_thread_id
+                        .as_deref()
+                        .and_then(|tid| ctx.store.load_thread(tid).ok())
+                        .map(|detail| {
+                            detail
+                                .meta
+                                .participants
+                                .iter()
+                                .any(|id| id == &participant.participant_id)
+                        })
+                        .unwrap_or(false);
+                    let active_threads: Vec<Value> = ctx
+                        .store
+                        .list_threads(active_thread_id.as_deref())
+                        .into_iter()
+                        .take(5)
+                        .map(|t| {
+                            let is_mod = t
+                                .moderator_id
+                                .as_deref()
+                                .map(|id| id == participant.participant_id.as_str())
+                                .unwrap_or(false);
+                            json!({
+                                "thread_id": t.thread_id,
+                                "title": t.title,
+                                "running": t.running,
+                                "moderator_id": t.moderator_id,
+                                "moderator_name": t.moderator_name,
+                                "is_moderator": is_mod,
+                            })
+                        })
+                        .collect();
+
+                    let next_action_notice: Option<String> = if is_active_moderator {
+                        let who = active_speaker_name.as_deref().unwrap_or("他の参加者");
+                        Some(format!(
+                            "あなたは現在進行中リレーの司会です（現在の発言者: {}）。action='close' で閉会するか停止確認まで、チャットを閉じず続けて board_wait_for_turn を呼び出してください。",
+                            who
+                        ))
+                    } else if relay_running && is_active_thread_participant {
+                        let who = active_speaker_name.as_deref().unwrap_or("他の参加者");
+                        Some(format!(
+                            "参加中のリレーが進行中です（現在の発言者: {}）。他参加者の応答・読み上げ完了後に順番が回るため、チャットを閉じず続けて board_wait_for_turn を呼び出してください。",
+                            who
+                        ))
+                    } else if awaiting_approval {
+                        Some(
+                            "現在は人間の投稿・リレー承認待ちです。承認後に初回ターンが届くため、上限まではチャットを閉じず続けて board_wait_for_turn を呼び出してください（上限到達時は人間に報告してから終了してください）。"
+                                .to_string(),
+                        )
+                    } else if !relay_running && latest_participant.permissions.can_relay {
+                        Some(
+                            "投稿・リレー権限は承認済みです。これから人間が会議（リレー）を開始する可能性があるため、上限まではチャットを閉じず続けて board_wait_for_turn を呼び出して初回ターンを待ってください（上限到達時は人間に報告してから終了してください）。"
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    let mut out = json!({
+                        "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                        "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
+                        "status": "idle",
+                        "has_pending_turn": ctx.turn_hub.has_pending_turn(&participant.participant_id),
+                        "relay_running": relay_running,
+                        "active_thread_id": active_thread_id,
+                        "is_moderator": is_active_moderator,
+                        "active_speaker_name": active_speaker_name,
+                        "active_threads": active_threads,
+                        "permissions": latest_participant.permissions,
+                        "role": current_role,
+                        "awaiting_approval": awaiting_approval,
+                        "security_notice": STAGE_UNTRUSTED_DATA_NOTICE,
+                    });
+                    if let Some(notice) = next_action_notice {
+                        out["next_action_notice"] = json!(notice);
+                    }
+                    Ok(out)
+                }
                 WaitTurnOutcome::Stopped { reason, detail } => Ok(json!({
                     "stage_protocol_version": STAGE_PROTOCOL_VERSION,
                     "extension_version": PERSONAL_AI_STAGE_EXTENSION_VERSION,
@@ -2116,12 +2235,38 @@ async fn dispatch_tool_call(
                 });
             }
             // 本人セッション（session_id）のみ明示退出可能。未知・退出済みセッションは ERR_SESSION_NOT_FOUND
+            // アクティブなリレーの司会本人は confirm_leave_as_moderator=true なしでは退出を保留し警告する
             let departed = {
                 let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
                     code: ERR_INVALID_REQUEST.to_string(),
                     message: "registry poisoned".to_string(),
                     retry_after_secs: None,
                 })?;
+                if !req.confirm_leave_as_moderator {
+                    if let Some(p) = reg.get_by_session(&req.session_id) {
+                        let is_running_moderator = ctx
+                            .relay_status_provider
+                            .as_ref()
+                            .and_then(|provider| provider())
+                            .map(|st| {
+                                st.running
+                                    && st.moderator_id.as_deref()
+                                        == Some(p.participant_id.as_str())
+                            })
+                            .unwrap_or(false);
+                        let is_pending_moderator = ctx
+                            .turn_hub
+                            .active_moderator_thread(&p.participant_id)
+                            .is_some();
+                        if is_running_moderator || is_pending_moderator {
+                            return Err(ProtocolError {
+                                code: ERR_MODERATOR_LEAVE_CONFIRMATION_REQUIRED.to_string(),
+                                message: MODERATOR_LEAVE_WARNING.to_string(),
+                                retry_after_secs: None,
+                            });
+                        }
+                    }
+                }
                 let Some(p) = reg.leave_by_session(&req.session_id) else {
                     return Err(ProtocolError {
                         code: ERR_SESSION_NOT_FOUND.to_string(),
@@ -2308,6 +2453,8 @@ async fn dispatch_tool_call(
                 "participant_id": updated.participant_id,
                 "presence": updated.presence,
                 "last_seen_at": updated.last_seen_at,
+                "role": if updated.permissions.can_post { "participant" } else { "observer" },
+                "permissions": updated.permissions,
                 "has_pending_turn": ctx.turn_hub.has_pending_turn(&updated.participant_id),
             }))
         }
@@ -2474,6 +2621,8 @@ async fn dispatch_tool_call(
                         }
                     }
 
+                    let is_moderator_continue =
+                        turn_meta.is_moderator && norm_action.as_deref() == Some("continue");
                     let result_rx = ctx
                         .turn_hub
                         .submit_turn_reply_with_routing(
@@ -2516,7 +2665,7 @@ async fn dispatch_tool_call(
                             retry_after_secs: None,
                         })?;
 
-                    return Ok(json!({
+                    let mut out = json!({
                         "stage_protocol_version": STAGE_PROTOCOL_VERSION,
                         "post_id": post.post_id,
                         "res_no": post.res_no,
@@ -2525,9 +2674,33 @@ async fn dispatch_tool_call(
                         "duplicate": false,
                         "turn_completed": true,
                         "speech_queued": participant.permissions.tts_enabled,
-                    }));
+                    });
+                    if is_moderator_continue {
+                        out["next_action_notice"] = json!(MODERATOR_CONTINUE_NEXT_ACTION_NOTICE);
+                    }
+                    return Ok(out);
                 }
             }
+
+            let warn_pending = ctx.turn_hub.has_pending_turn_in_thread(
+                &participant.participant_id, &req.thread_id,
+            );
+            let normal_post_response = |post: &PostRecord, duplicate: bool| {
+                let mut result = json!({
+                    "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                    "post_id": post.post_id,
+                    "res_no": post.res_no,
+                    "seq": post.seq,
+                    "created_at": post.created_at,
+                    "duplicate": duplicate,
+                    "speech_queued": !duplicate && participant.permissions.tts_enabled,
+                });
+                if warn_pending {
+                    result["turn_completed"] = json!(false);
+                    result["warning"] = json!(NORMAL_POST_TURN_WARNING);
+                }
+                result
+            };
 
             // 1. 同一 (thread_id, speaker, idempotency_key) の再送はレート消費前に冪等返却する
             if let Some(ref raw_key) = req.idempotency_key {
@@ -2538,15 +2711,7 @@ async fn dispatch_tool_call(
                         &participant.participant_id,
                         trimmed_key,
                     ) {
-                        return Ok(json!({
-                            "stage_protocol_version": STAGE_PROTOCOL_VERSION,
-                            "post_id": existing.post_id,
-                            "res_no": existing.res_no,
-                            "seq": existing.seq,
-                            "created_at": existing.created_at,
-                            "duplicate": true,
-                            "speech_queued": false,
-                        }));
+                        return Ok(normal_post_response(&existing, true));
                     }
                 }
             }
@@ -2624,15 +2789,7 @@ async fn dispatch_tool_call(
                 });
             }
 
-            Ok(json!({
-                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
-                "post_id": post.post_id,
-                "res_no": post.res_no,
-                "seq": post.seq,
-                "created_at": post.created_at,
-                "duplicate": is_duplicate,
-                "speech_queued": !is_duplicate && participant.permissions.tts_enabled,
-            }))
+            Ok(normal_post_response(&post, is_duplicate))
         }
         "board_read_thread" => {
             let req: BoardReadThreadRequest =
@@ -2785,14 +2942,14 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "board_wait_for_turn",
-            "description": "リレー会話で自分の発言番が来るまでロングポーリング待機します（1〜20秒、既定20秒）。status=turn で使い捨て turn_id と話題・直近ログを受け取り、board_post に turn_id を添えて返答します。",
+            "description": "リレー会話で自分の発言番が来るまでロングポーリング待機します（1〜45秒、既定20秒）。status=turn で使い捨て turn_id と話題・直近ログを受け取り、board_post に turn_id を添えて返答します。status=idle でも next_action_notice がある間はチャットを閉じず続けて待機してください。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "session_id"],
                 "properties": {
                     "stage_protocol_version": { "type": "string" },
                     "session_id": { "type": "string" },
-                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 20 }
+                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 45 }
                 }
             }
         },
@@ -2857,7 +3014,8 @@ fn mcp_tool_definitions() -> Value {
                     "stage_protocol_version": { "type": "string" },
                     "session_id": { "type": "string" },
                     "thread_id": { "type": "string", "description": "任意の退出記録先スレッドID（省略時は最新スレッド）" },
-                    "reason": { "type": "string", "description": "任意の退出理由（最大120文字・UIには直接表示されません）" }
+                    "reason": { "type": "string", "description": "任意の退出理由（最大120文字・UIには直接表示されません）" },
+                    "confirm_leave_as_moderator": { "type": "boolean", "description": "アクティブなリレーの司会本人が退出する場合、必ず人間に確認したうえで true を指定" }
                 }
             }
         },
@@ -3012,6 +3170,7 @@ mod tests {
                 scene_layouts_path: Some(dir.join("scene_layouts.json")),
                 adapters: None,
                 turn_hub: None,
+                relay_status_provider: None,
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig {
                     min_interval: Duration::from_secs(10),
@@ -3688,6 +3847,7 @@ mod tests {
                 scene_layouts_path: Some(dir.join("scene_layouts.json")),
                 adapters: Some(Arc::clone(&adapters)),
                 turn_hub: Some(turn_hub.clone()),
+                relay_status_provider: None,
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
                 demo_mode: false,
@@ -4176,6 +4336,7 @@ mod tests {
         )
         .await;
         assert_eq!(join_json["result"]["isError"], false);
+        assert_eq!(join_json["result"]["structuredContent"]["relay_turn_notice"], RELAY_TURN_NOTICE);
         let sid = join_json["result"]["structuredContent"]["session_id"]
             .as_str()
             .unwrap()
@@ -4485,6 +4646,7 @@ mod tests {
                 scene_layouts_path: None,
                 adapters: Some(Arc::clone(&adapters)),
                 turn_hub: Some(turn_hub.clone()),
+                relay_status_provider: None,
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
                 demo_mode: true,
@@ -4562,6 +4724,26 @@ mod tests {
         assert_eq!(idle_before["result"]["structuredContent"]["permissions"]["can_post"], false);
         assert_eq!(idle_before["result"]["structuredContent"]["permissions"]["can_relay"], false);
 
+        let heartbeat = |id| {
+            let host = host.clone();
+            let tok = tok.clone();
+            let sid = codex_sid.clone();
+            async move {
+                raw_http_call(port, "POST", "/mcp", &host, None, Some(&tok), Some(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "board_heartbeat",
+                        "arguments": { "stage_protocol_version": "0.2", "session_id": sid }
+                    }
+                }))).await.1["result"]["structuredContent"].clone()
+            }
+        };
+        let heartbeat_before = heartbeat(90).await;
+        assert_eq!(heartbeat_before["role"], "observer");
+        assert_eq!(heartbeat_before["permissions"]["can_post"], false);
+
         // 承認後（full participant）の idle 応答では最新権限と awaiting_approval=false が返ること
         {
             let mut reg = registry.lock().unwrap();
@@ -4575,6 +4757,12 @@ mod tests {
                 },
             );
         }
+        let heartbeat_after = heartbeat(91).await;
+        assert_eq!(heartbeat_after["role"], "participant");
+        assert_eq!(heartbeat_after["permissions"], json!({
+            "can_read": true, "can_post": true, "can_relay": true, "tts_enabled": true
+        }));
+
         let (_, idle_after) = raw_http_call(
             port,
             "POST",
@@ -4755,6 +4943,7 @@ mod tests {
                 scene_layouts_path: None,
                 adapters: Some(Arc::clone(&adapters)),
                 turn_hub: Some(turn_hub.clone()),
+                relay_status_provider: None,
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
                 demo_mode: false,
@@ -4825,13 +5014,14 @@ mod tests {
         let (bob_pid, bob_sid) = join_and_approve("Bob", true).await;
         let (dave_pid, _dave_sid) = join_and_approve("OfflineDave", false).await;
 
+        let turn_thread = store.create_thread("発言順の検証", "stage_relay", vec![], HashMap::new(), 3, json!({})).unwrap();
         // 1. 司会 Alice 向けにアクティブターンを配布し、Codex 助言の受付時バリデーションを全検証
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let hub_bg = turn_hub.clone();
         let mod_turn_id = "turn_mod_check_1".to_string();
         let a_pid_c = alice_pid.clone();
         let b_pid_c = bob_pid.clone();
-        let tid_c = meta.thread_id.clone();
+        let tid_c = turn_thread.thread_id.clone();
         let mtid_c = mod_turn_id.clone();
         let dispatch_task = tokio::spawn(async move {
             let prompt = stage_participants::turn_hub::PullTurnPrompt {
@@ -4866,6 +5056,38 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
 
+        let (_, turn_notice) = raw_http_call(port, "POST", "/mcp", &host, None, Some(&tok), Some(&json!({
+            "jsonrpc": "2.0", "id": 81, "method": "tools/call",
+            "params": {"name": "board_wait_for_turn", "arguments": {
+                "stage_protocol_version": "0.2", "session_id": alice_sid, "wait_seconds": 1
+            }}
+        }))).await;
+        assert_eq!(turn_notice["result"]["structuredContent"]["relay_turn_notice"], RELAY_TURN_NOTICE);
+
+        let other = store.create_thread("別スレッド", "stage_relay", vec![], HashMap::new(), 3, json!({})).unwrap();
+        for (id, session, thread, warn) in [
+            (82, &alice_sid, &turn_thread.thread_id, true),
+            (83, &alice_sid, &other.thread_id, false),
+            (84, &bob_sid, &turn_thread.thread_id, false),
+            (82, &alice_sid, &turn_thread.thread_id, true),
+        ] {
+            let (_, response) = raw_http_call(port, "POST", "/mcp", &host, None, Some(&tok), Some(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "board_post", "arguments": {
+                    "stage_protocol_version": "0.2", "session_id": session, "thread_id": thread,
+                    "body": "通常投稿です", "idempotency_key": format!("normal-{id}")
+                }}
+            }))).await;
+            let data = &response["result"]["structuredContent"];
+            assert_eq!(response["result"]["isError"], false);
+            assert!(data["post_id"].is_string());
+            assert_eq!(data["warning"].as_str(), warn.then_some(NORMAL_POST_TURN_WARNING));
+            assert_eq!(data["turn_completed"].as_bool(), warn.then_some(false));
+            assert!(turn_hub.has_pending_turn(&alice_pid));
+        }
+        assert_eq!(store.load_thread(&turn_thread.thread_id).unwrap().posts.len(), 2);
+        assert_eq!(store.load_thread(&other.thread_id).unwrap().posts.len(), 1);
+
         // 1a. 司会の continue で next_speaker 未指定 → ERR_INVALID_REQUEST
         let (_, err_missing_next) = raw_http_call(
             port,
@@ -4883,7 +5105,7 @@ mod tests {
                     "arguments": {
                         "stage_protocol_version": "0.2",
                         "session_id": alice_sid,
-                        "thread_id": meta.thread_id,
+                        "thread_id": turn_thread.thread_id,
                         "turn_id": mod_turn_id,
                         "action": "continue",
                         "body": "指名なし"
@@ -4915,7 +5137,7 @@ mod tests {
                     "arguments": {
                         "stage_protocol_version": "0.2",
                         "session_id": alice_sid,
-                        "thread_id": meta.thread_id,
+                        "thread_id": turn_thread.thread_id,
                         "turn_id": mod_turn_id,
                         "action": "close",
                         "next_speaker": bob_pid,
@@ -4949,7 +5171,7 @@ mod tests {
                         "arguments": {
                             "stage_protocol_version": "0.2",
                             "session_id": alice_sid,
-                            "thread_id": meta.thread_id,
+                            "thread_id": turn_thread.thread_id,
                             "turn_id": mod_turn_id,
                             "action": "continue",
                             "next_speaker": bad_target,
@@ -4984,7 +5206,7 @@ mod tests {
                     "arguments": {
                         "stage_protocol_version": "0.2",
                         "session_id": alice_sid,
-                        "thread_id": meta.thread_id,
+                        "thread_id": turn_thread.thread_id,
                         "turn_id": mod_turn_id,
                         "action": "close",
                         "body": "停止後に遅れて届いた書きかけ"
