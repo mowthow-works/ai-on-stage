@@ -95,6 +95,8 @@ pub struct BoardLeaveRequest {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub confirm_leave_as_moderator: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

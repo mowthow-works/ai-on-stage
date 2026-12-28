@@ -176,6 +176,31 @@ fn stalled_mascot_sessions(state: State<'_, AppState>) -> HashMap<String, String
 }
 
 #[tauri::command]
+fn close_stopped_thread(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<stage_core::store::StoppedRecord, String> {
+    if state.relay.is_running() {
+        return Err("リレー実行中は閉会できません。先に停止してください".to_string());
+    }
+    let detail = state.store.load_thread(&thread_id)?;
+    if let Some(ref stopped) = detail.stopped {
+        if stopped.reason == stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED {
+            return Ok(stopped.clone());
+        }
+    }
+    let last_round = detail.posts.iter().map(|p| p.round).max().unwrap_or(0);
+    state.store.append_stopped(
+        &thread_id,
+        stage_core::stop_reason::StopReason::ModeratorClosed,
+        Some("human_closed_after_stop"),
+        false,
+        "人間により会議を閉会しました",
+        last_round,
+    )
+}
+
+#[tauri::command]
 async fn open_stalled_mascot_session(
     state: State<'_, AppState>,
     participant_id: String,
@@ -3531,6 +3556,7 @@ pub fn run() {
             let mcp_speech_cfg = Arc::clone(&speech_config);
             let mcp_voice_prefs = Arc::clone(&voice_prefs);
             let mcp_audio = Arc::clone(&audio);
+            let relay_for_mcp = Arc::clone(&relay);
             let mcp_started = tauri::async_runtime::block_on(start_mcp_http_server(
                 store.clone(),
                 Arc::clone(&registry),
@@ -3542,6 +3568,7 @@ pub fn run() {
                     scene_layouts_path: Some(default_scene_layouts_path()),
                     adapters: Some(Arc::clone(&adapters)),
                     turn_hub: Some(turn_hub.clone()),
+                    relay_status_provider: Some(Arc::new(move || Some(relay_for_mcp.status()))),
                     presence_ttl_secs: 30,
                     pacer_config: RatePacerConfig::production(),
                     demo_mode,
@@ -3635,6 +3662,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             stalled_mascot_sessions,
             open_stalled_mascot_session,
+            close_stopped_thread,
             get_initial_state,
             get_bridge_setup_info,
             get_mcp_status,

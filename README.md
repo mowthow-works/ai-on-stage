@@ -121,6 +121,7 @@ docs/                     # 仕様書（protocol-v0.1.md / personal-ai-stage-v0.
 - **超軽量 `stdio → HTTP` ローカルブリッジ（`ai-on-stage-bridge`）**: `crates/stage-mcp/src/bin/ai-on-stage-bridge.rs` として独立したコンソールバイナリを提供。`%LOCALAPPDATA%\AIonStage\mcp_server.json` から最新のループバックポートと Bearer トークンを自動発見し、`stdin`/`stdout` の NDJSON および `Content-Length` フレーミング両対応で `127.0.0.1:<port>/mcp` へ中継する（リダイレクト禁止・トークン非露出）
 - **セキュリティ検証と自動追従**: `mcp_server.json` 書き出し時およびブリッジ読み込み時の双方で、シンボリックリンク／リパースポイント拒否・16KB 上限・現在ユーザー限定 ACL を検証（fail-closed）。AI on Stage 再起動によるポート・トークン変更時は最大 1 回のみ自動再読込して追従し、再読込後も 401 の場合は秘密を含まない案内エラーを返却（未起動時も分かりやすい JSON-RPC エラーを返却）
 - **ツール別参加導線とトークン節約ガイド**: サイドバー「🔌 AIを舞台へ招待」へ `Codex` / `Claude Code` / `直接HTTP` タブを追加。初回 1 回だけブリッジを登録すれば 2 回目以降はトークンコピー・環境変数設定が一切不要になり、普段の作業で LLM トークンを消費しない `enabled = false` ＋遊ぶときだけ `codex -c mcp_servers.ai-on-stage.enabled=true` の起動導線も 1 クリックコピー可能（コピー文にトークンは一切含まれない）
+- **ブリッジプロセスのライフサイクル（常駐位置づけ）**: `ai-on-stage-bridge.exe` は AI on Stage 本体ではなく、MCP クライアント（Codex / Claude Code 等）が子プロセスとして自動起動する。Codex と Claude のように複数クライアントから接続すると、親ごとに独立したプロセス（例：2 プロセス）が起動する。未参加・`board_leave` 後は通信・ハートビート停止の無負荷待機となり、AI on Stage 本体を閉じても終了せず、親クライアントが完全終了（stdio EOF）したときに自動終了する（アップデート・再ビルド・アンインストール時は親クライアントを完全終了すること）
 
 ## Issue #15（明示的な舞台退出 MCP ツール `board_leave`）の機能
 

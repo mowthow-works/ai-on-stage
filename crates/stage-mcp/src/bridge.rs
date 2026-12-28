@@ -20,7 +20,7 @@ const DEFAULT_BRIDGE_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 pub const MAX_INFO_FILE_BYTES: u64 = 16 * 1024;
 pub const MAX_BRIDGE_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 3;
-const HTTP_IO_TIMEOUT_SECS: u64 = 45; // board_wait_for_turn 最大20秒を余裕をもって許容
+const HTTP_IO_TIMEOUT_SECS: u64 = 60; // board_wait_for_turn 最大45秒を余裕をもって許容
 
 pub const ERR_CODE_AUTH_FAILED: i64 = -32001;
 pub const ERR_CODE_NOT_RUNNING: i64 = -32002;

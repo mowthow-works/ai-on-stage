@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
-pub const MAX_WAIT_FOR_TURN_SECS: u64 = 20;
+pub const MAX_WAIT_FOR_TURN_SECS: u64 = 45;
 pub const DEFAULT_WAIT_FOR_TURN_SECS: u64 = 20;
 pub const MAX_CONCURRENT_WAITERS: usize = 16;
 const MAX_CONSUMED_TURN_HISTORY: usize = 256;
@@ -177,6 +177,31 @@ impl PullTurnHub {
             hub.pending_turns.get(participant_id).is_some_and(|turn| {
                 !turn.used && turn.reply_tx.is_some() && turn.prompt.thread_id == thread_id
             })
+        })
+    }
+
+    /// 指定参加者がアクティブなリレーターンの司会であれば、対象スレッド ID を返す。
+    pub fn active_moderator_thread(&self, participant_id: &str) -> Option<String> {
+        self.inner.lock().ok().and_then(|hub| {
+            hub.pending_turns
+                .values()
+                .find(|turn| {
+                    !turn.used
+                        && turn.reply_tx.is_some()
+                        && turn.prompt.is_moderator
+                        && turn.prompt.moderator_id == participant_id
+                })
+                .map(|turn| turn.prompt.thread_id.clone())
+                .or_else(|| {
+                    hub.pending_turns
+                        .values()
+                        .find(|turn| {
+                            !turn.used
+                                && turn.reply_tx.is_some()
+                                && turn.prompt.moderator_id == participant_id
+                        })
+                        .map(|turn| turn.prompt.thread_id.clone())
+                })
         })
     }
 

@@ -116,6 +116,7 @@ pub struct RelayCoordinator {
     pre_turn_guard: Arc<Mutex<Option<PreTurnLeaseGuard>>>,
     speech_waiter: Arc<Mutex<Option<SpeechIdleWaiter>>>,
     wait_for_speech: Arc<AtomicBool>,
+    moderator_grace_cfg: Arc<Mutex<(u64, u64)>>,
     sink: RelayEventSink,
 }
 
@@ -157,6 +158,7 @@ impl RelayCoordinator {
             pre_turn_guard: Arc::new(Mutex::new(None)),
             speech_waiter: Arc::new(Mutex::new(None)),
             wait_for_speech: Arc::new(AtomicBool::new(true)),
+            moderator_grace_cfg: Arc::new(Mutex::new((30, 90))),
             sink,
         })
     }
@@ -168,6 +170,13 @@ impl RelayCoordinator {
     pub fn set_pre_turn_guard(&self, guard: PreTurnLeaseGuard) {
         if let Ok(mut slot) = self.pre_turn_guard.lock() {
             *slot = Some(guard);
+        }
+    }
+
+    /// 司会一時オフライン時の復帰猶予（1ターン上限秒数, 累計上限秒数）を設定する。既定は (30, 90)。
+    pub fn set_moderator_offline_grace(&self, per_turn_secs: u64, total_secs: u64) {
+        if let Ok(mut slot) = self.moderator_grace_cfg.lock() {
+            *slot = (per_turn_secs, total_secs);
         }
     }
 
@@ -411,6 +420,12 @@ impl RelayCoordinator {
         let mut current_speaker_id = moderator_id.clone();
         let mut last_post_id: Option<String> = None;
         let mut completed_rounds: u32 = 0;
+        let mut moderator_grace_used_total_secs: u64 = 0;
+        let (moderator_offline_grace_secs, moderator_offline_grace_total_secs) = self
+            .moderator_grace_cfg
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((30, 90));
 
         // 既存スレッド再開時は現在の最新 res_no を初期既読ベースラインとして記録（今回のセッションからの新着を明確化）
         if let Ok(existing) = self.store.load_thread(&thread_id) {
@@ -442,17 +457,74 @@ impl RelayCoordinator {
             let round = (turn_idx / turns_per_round) + 1;
             let remaining_turns = max_turns.saturating_sub(turn_idx);
 
-            // Muse レビュー案A：司会が途中離脱・強制退出・オフラインになった場合は別 AI へ権限移譲せず安全停止する
-            if let Err((reason, _sub, _detail)) = self.check_participant_still_eligible(&moderator_id)
+            // Muse レビュー案A＋Issue #35：
+            // 司会が明示退出・権限解除・アダプタ切断された場合は即時安全停止する。
+            // 一時的な Offline のみ TTL 相当（最大 30 秒、累計上限 90 秒）だけ復帰猶予を設け、復帰すれば続行する。
+            if let Err((reason, sub, _detail)) = self.check_participant_still_eligible(&moderator_id)
             {
-                final_reason = reason;
-                final_sub = Some("moderator_unavailable".to_string());
-                final_possible_sent = false;
-                final_detail = format!(
-                    "司会「{}」が離脱（オフライン・退出または権限解除）したため安全停止しました。別の司会を選んで再開してください",
-                    moderator_name
-                );
-                break;
+                let mut recovered = false;
+                if sub == "participant_offline"
+                    && moderator_grace_used_total_secs < moderator_offline_grace_total_secs
+                {
+                    let remaining_budget =
+                        moderator_offline_grace_total_secs - moderator_grace_used_total_secs;
+                    let grace_secs = moderator_offline_grace_secs.min(remaining_budget);
+                    for elapsed in 0..grace_secs {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        self.emit_status_update(|rt| {
+                            rt.phase = "waiting_moderator_reconnect".to_string();
+                            rt.cooldown_remaining_secs = Some(grace_secs.saturating_sub(elapsed));
+                            rt.active_speaker = Some(moderator_id.clone());
+                            rt.active_speaker_name = Some(moderator_name.clone());
+                        });
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                        moderator_grace_used_total_secs =
+                            moderator_grace_used_total_secs.saturating_add(1);
+                        match self.check_participant_still_eligible(&moderator_id) {
+                            Ok(_) => {
+                                recovered = true;
+                                self.emit_status_update(|rt| {
+                                    rt.phase = "sending".to_string();
+                                    rt.cooldown_remaining_secs = None;
+                                });
+                                break;
+                            }
+                            Err((_, "participant_offline", _)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if !recovered {
+                    final_reason = if *stop_rx.borrow() {
+                        StopReason::HumanStop
+                    } else {
+                        reason
+                    };
+                    final_sub = Some(if *stop_rx.borrow() {
+                        "user_stopped".to_string()
+                    } else {
+                        "moderator_unavailable".to_string()
+                    });
+                    final_possible_sent = false;
+                    final_detail = if *stop_rx.borrow() {
+                        "停止ボタンによりリレー会話を停止しました".to_string()
+                    } else {
+                        format!(
+                            "司会「{}」が離脱（オフライン・退出または権限解除）したため安全停止しました。別の司会を選んで再開してください",
+                            moderator_name
+                        )
+                    };
+                    break;
+                }
             }
 
             // リレー中の現発言者の権限・presence・アダプタ生存を再チェック
@@ -2184,6 +2256,7 @@ mod tests {
                 }
             }
         });
+        coord.set_moderator_offline_grace(0, 0);
         coord
             .start_relay(
                 meta2.thread_id.clone(),
