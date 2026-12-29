@@ -87,6 +87,7 @@ pub struct AppState {
     pub voice_prefs: Arc<Mutex<VoicePrefsStore>>,
     pub relay_prompt_prefs: Arc<Mutex<RelayPromptPrefs>>,
     pub recording_prefs: Arc<Mutex<RecordingPrefs>>,
+    pub recording_index: Arc<Mutex<Vec<RecordingIndexEntry>>>,
     pub startup_voice_cleanup_notice: Arc<Mutex<Option<String>>>,
     pub exported_html_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub active_recordings: Arc<Mutex<HashMap<String, ActiveRecordingSession>>>,
@@ -3690,10 +3691,270 @@ fn reveal_exported_html_in_folder(
 
 #[derive(Debug)]
 pub struct ActiveRecordingSession {
+    pub thread_id: Option<String>,
+    pub mode: String,
+    pub extension: String,
     pub part_path: PathBuf,
     pub final_path: PathBuf,
     pub file: std::fs::File,
     pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingIndexEntry {
+    pub recording_id: String,
+    pub thread_id: Option<String>,
+    pub mode: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub duration_ms: u64,
+    pub bytes_written: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadRecordingItem {
+    pub recording_id: String,
+    pub thread_id: Option<String>,
+    pub mode: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub duration_ms: u64,
+    pub bytes_written: u64,
+    pub created_at: String,
+    pub stream_url: String,
+}
+
+fn default_recording_index_path() -> PathBuf {
+    default_adapters_path()
+        .parent()
+        .map(|p| p.join("recording_index.json"))
+        .unwrap_or_else(|| PathBuf::from("recording_index.json"))
+}
+
+fn load_recording_index(path: &std::path::Path) -> Vec<RecordingIndexEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<RecordingIndexEntry>>(&raw).unwrap_or_default()
+}
+
+fn save_recording_index(
+    path: &std::path::Path,
+    entries: &[RecordingIndexEntry],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("録画インデックスフォルダの作成に失敗しました: {}", e))?;
+    }
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("録画インデックスのシリアライズに失敗しました: {}", e))?;
+    std::fs::write(path, json)
+        .map_err(|e| format!("録画インデックスの保存に失敗しました: {}", e))
+}
+
+fn build_recording_stream_url(recording_id: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("http://stage-rec.localhost/video/{}", recording_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("stage-rec://localhost/video/{}", recording_id)
+    }
+}
+
+fn filter_thread_recordings(
+    entries: &[RecordingIndexEntry],
+    thread_id: &str,
+) -> Vec<ThreadRecordingItem> {
+    let target = thread_id.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .rev()
+        .filter(|e| e.thread_id.as_deref() == Some(target))
+        .filter(|e| std::path::Path::new(&e.file_path).is_file())
+        .map(|e| ThreadRecordingItem {
+            recording_id: e.recording_id.clone(),
+            thread_id: e.thread_id.clone(),
+            mode: e.mode.clone(),
+            file_path: e.file_path.clone(),
+            file_name: e.file_name.clone(),
+            extension: e.extension.clone(),
+            duration_ms: e.duration_ms,
+            bytes_written: e.bytes_written,
+            created_at: e.created_at.clone(),
+            stream_url: build_recording_stream_url(&e.recording_id),
+        })
+        .collect()
+}
+
+fn parse_single_http_range(range_header: &str, file_len: u64) -> Option<(u64, u64)> {
+    let spec = range_header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    if file_len == 0 {
+        return None;
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = file_len.saturating_sub(suffix);
+        return Some((start, file_len - 1));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= file_len {
+        return None;
+    }
+    let max_chunk: u64 = 2 * 1024 * 1024;
+    let end = if end_s.trim().is_empty() {
+        (start.saturating_add(max_chunk - 1)).min(file_len - 1)
+    } else {
+        let parsed_end: u64 = end_s.trim().parse().ok()?;
+        parsed_end.min(file_len - 1).min(start.saturating_add(max_chunk - 1))
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn serve_stage_recording_protocol(
+    app: &AppHandle,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let build_err = |status: u16, msg: &str| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(msg.as_bytes().to_vec())
+            .unwrap()
+    };
+
+    if request.method().as_str().eq_ignore_ascii_case("OPTIONS") {
+        return tauri::http::Response::builder()
+            .status(204)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .header("Access-Control-Allow-Headers", "Range")
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    let path_str = request.uri().path();
+    let Some(rec_id) = path_str
+        .strip_prefix("/video/")
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    else {
+        return build_err(400, "invalid recording id");
+    };
+
+    let entry = {
+        let state = app.state::<AppState>();
+        let Ok(guard) = state.recording_index.lock() else {
+            return build_err(500, "index lock error");
+        };
+        guard.iter().rev().find(|e| e.recording_id == rec_id).cloned()
+    };
+    let Some(entry) = entry else {
+        return build_err(404, "recording not found");
+    };
+
+    let Ok(mut file) = std::fs::File::open(&entry.file_path) else {
+        return build_err(404, "recording file missing");
+    };
+    let Ok(meta) = file.metadata() else {
+        return build_err(500, "metadata error");
+    };
+    let file_len = meta.len();
+    let mime = if entry.extension.eq_ignore_ascii_case("webm") {
+        "video/webm"
+    } else {
+        "video/mp4"
+    };
+
+    if request.method().as_str().eq_ignore_ascii_case("HEAD") {
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", file_len.to_string())
+            .header("Cache-Control", "no-store")
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    if let Some(range_val) = request.headers().get("range").and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_single_http_range(range_val, file_len) else {
+            return tauri::http::Response::builder()
+                .status(416)
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Content-Range", format!("bytes */{}", file_len))
+                .body(Vec::new())
+                .unwrap();
+        };
+        let len = (end - start + 1) as usize;
+        let mut buf = vec![0u8; len];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+            return build_err(500, "read error");
+        }
+        return tauri::http::Response::builder()
+            .status(206)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes {}-{}/{}", start, end, file_len))
+            .header("Content-Length", len.to_string())
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .unwrap();
+    }
+
+    // Range ヘッダなし（小ファイルは200全返却、大きいファイルは先頭2MBを206返却）
+    let cap: u64 = 8 * 1024 * 1024;
+    if file_len <= cap {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return build_err(500, "read error");
+        }
+        tauri::http::Response::builder()
+            .status(200)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", buf.len().to_string())
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .unwrap()
+    } else {
+        let end = (2 * 1024 * 1024u64 - 1).min(file_len - 1);
+        let len = (end + 1) as usize;
+        let mut buf = vec![0u8; len];
+        if file.read_exact(&mut buf).is_err() {
+            return build_err(500, "read error");
+        }
+        tauri::http::Response::builder()
+            .status(206)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes 0-{}/{}", end, file_len))
+            .header("Content-Length", len.to_string())
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .unwrap()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3961,8 +4222,16 @@ fn start_stage_recording(
     mode: Option<String>,
     extension: String,
 ) -> Result<StartRecordingResponse, String> {
-    let _ = (thread_id, mode);
     let ext = sanitize_recording_ext(&extension)?;
+    let mode_tag = match mode.as_deref().map(|s| s.trim()) {
+        Some("replay") => "replay",
+        Some("window") => "window",
+        _ => "live",
+    };
+    let clean_thread_id = thread_id
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let dir = {
         let prefs = state
@@ -3999,6 +4268,9 @@ fn start_stage_recording(
     guard.insert(
         recording_id.clone(),
         ActiveRecordingSession {
+            thread_id: clean_thread_id,
+            mode: mode_tag.to_string(),
+            extension: ext.to_string(),
             part_path,
             final_path,
             file,
@@ -4063,6 +4335,9 @@ fn finish_stage_recording(
     };
 
     let bytes_written = session.bytes_written;
+    let thread_id = session.thread_id;
+    let mode = session.mode;
+    let extension = session.extension;
     let part_path = session.part_path;
     let final_path = session.final_path;
     let _ = session.file.sync_all();
@@ -4104,12 +4379,89 @@ fn finish_stage_recording(
         .and_then(|n| n.to_str())
         .map(|s| s.to_string());
 
+    let entry = RecordingIndexEntry {
+        recording_id: recording_id.clone(),
+        thread_id,
+        mode,
+        file_path: cleaned.to_string_lossy().to_string(),
+        file_name: file_name.clone().unwrap_or_else(|| "recording.mp4".to_string()),
+        extension,
+        duration_ms: duration_ms.unwrap_or(0),
+        bytes_written,
+        created_at: chrono::Local::now().to_rfc3339(),
+    };
+    if let Ok(mut idx) = state.recording_index.lock() {
+        idx.push(entry);
+        // 最大 500 件まで保持（古いものから自動トリム）
+        if idx.len() > 500 {
+            let drain_n = idx.len() - 500;
+            idx.drain(0..drain_n);
+        }
+        let _ = save_recording_index(&default_recording_index_path(), &idx);
+    }
+
     Ok(FinishRecordingResponse {
         saved: true,
         file_path: Some(cleaned.to_string_lossy().to_string()),
         file_name,
         bytes_written,
     })
+}
+
+#[tauri::command]
+fn list_thread_recordings(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Vec<ThreadRecordingItem> {
+    let Ok(guard) = state.recording_index.lock() else {
+        return Vec::new();
+    };
+    filter_thread_recordings(&guard, &thread_id)
+}
+
+#[tauri::command]
+fn open_stage_recording_in_player(
+    state: State<'_, AppState>,
+    recording_id: String,
+) -> Result<(), String> {
+    let path_str = {
+        let guard = state
+            .recording_index
+            .lock()
+            .map_err(|_| "recording_index lock poisoned".to_string())?;
+        guard
+            .iter()
+            .rev()
+            .find(|e| e.recording_id == recording_id.trim())
+            .map(|e| e.file_path.clone())
+            .ok_or_else(|| "指定された録画ファイルがインデックスに見つかりません".to_string())?
+    };
+    let canonical = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(&path_str)
+            .map_err(|_| "録画ファイルが見つかりません（移動または削除された可能性があります）".to_string())?,
+    );
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("外部動画プレーヤーの起動に失敗しました: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("外部動画プレーヤーの起動に失敗しました: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("外部動画プレーヤーの起動に失敗しました: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -4130,7 +4482,18 @@ fn reveal_stage_recording_in_folder(
             &std::fs::canonicalize(raw_trimmed)
                 .map_err(|_| "録画ファイルが見つかりません".to_string())?,
         );
-        if !guard.contains(&target) {
+        let in_index = state
+            .recording_index
+            .lock()
+            .map(|idx| {
+                idx.iter().any(|e| {
+                    std::fs::canonicalize(&e.file_path)
+                        .map(|p| strip_windows_verbatim_prefix(&p) == target)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if !guard.contains(&target) && !in_index {
             return Err("許可されていない録画ファイルパスです".to_string());
         }
         target
@@ -4761,6 +5124,9 @@ fn report_speech_result(
 pub fn run() {
     let demo_mode = parse_demo_mode_flag(std::env::args().skip(1));
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("stage-rec", |ctx, request| {
+            serve_stage_recording_protocol(ctx.app_handle(), request)
+        })
         .setup(move |app| {
             let store = ConversationStore::new(default_threads_dir());
             let avatar_cache = AvatarCacheStore::new(default_avatar_cache_dir());
@@ -5031,6 +5397,9 @@ pub fn run() {
                 let _ = cleanup_stale_recording_parts(&custom_rec_dir);
             }
             let recording_prefs = Arc::new(Mutex::new(recording_prefs_initial));
+            let recording_index = Arc::new(Mutex::new(load_recording_index(
+                &default_recording_index_path(),
+            )));
             let relay_prompt_initial = load_relay_prompt_prefs(&default_relay_prompt_path());
             relay.set_custom_style_prompt(relay_prompt_initial.custom_style_prompt.clone());
             let relay_prompt_prefs = Arc::new(Mutex::new(relay_prompt_initial));
@@ -5045,6 +5414,7 @@ pub fn run() {
                 voice_prefs,
                 relay_prompt_prefs,
                 recording_prefs,
+                recording_index,
                 startup_voice_cleanup_notice,
                 exported_html_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 active_recordings: Arc::new(Mutex::new(HashMap::new())),
@@ -5117,6 +5487,8 @@ pub fn run() {
             append_stage_recording_chunk,
             finish_stage_recording,
             reveal_stage_recording_in_folder,
+            list_thread_recordings,
+            open_stage_recording_in_player,
             get_recording_prefs,
             update_recording_prefs,
             open_recording_save_dir,
@@ -5516,5 +5888,51 @@ mod tests {
         let mdhd_off = tkhd_off + 44 + 8;
         assert_eq!(u64::from_be_bytes(out[mdhd_off + 32..mdhd_off + 40].try_into().unwrap()), 375_000);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn recording_index_persists_and_filters_by_thread_and_existence() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_rec_idx_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("AIonStage_test.mp4");
+        std::fs::write(&existing, b"dummy mp4").unwrap();
+        let missing = dir.join("AIonStage_missing.mp4");
+        let idx_path = dir.join("recording_index.json");
+
+        let entries = vec![
+            RecordingIndexEntry {
+                recording_id: "rec_old".to_string(),
+                thread_id: Some("th_1".to_string()),
+                mode: "window".to_string(),
+                file_path: missing.to_string_lossy().to_string(),
+                file_name: "AIonStage_missing.mp4".to_string(),
+                extension: "mp4".to_string(),
+                duration_ms: 5000,
+                bytes_written: 100,
+                created_at: "2026-12-29T21:00:00+09:00".to_string(),
+            },
+            RecordingIndexEntry {
+                recording_id: "rec_ok".to_string(),
+                thread_id: Some("th_1".to_string()),
+                mode: "window".to_string(),
+                file_path: existing.to_string_lossy().to_string(),
+                file_name: "AIonStage_test.mp4".to_string(),
+                extension: "mp4".to_string(),
+                duration_ms: 12000,
+                bytes_written: 200,
+                created_at: "2026-12-29T21:05:00+09:00".to_string(),
+            },
+        ];
+        save_recording_index(&idx_path, &entries).unwrap();
+        let loaded = load_recording_index(&idx_path);
+        let filtered = filter_thread_recordings(&loaded, "th_1");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].recording_id, "rec_ok");
+        assert!(filtered[0].stream_url.ends_with("/video/rec_ok"));
+        assert!(filter_thread_recordings(&loaded, "th_other").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
