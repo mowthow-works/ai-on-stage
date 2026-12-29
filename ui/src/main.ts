@@ -230,6 +230,20 @@ interface UiState {
   recordingQuality: RecordingQualityPreset;
   recordingEffectiveDir: string;
   recordingDefaultDir: string;
+  threadRecordings: Array<{
+    recording_id: string;
+    thread_id: string | null;
+    mode: string;
+    file_path: string;
+    file_name: string;
+    extension: string;
+    duration_ms: number;
+    bytes_written: number;
+    created_at: string;
+    stream_url: string;
+  }>;
+  recordingReplayModalOpen: boolean;
+  activeReplayRecordingId: string | null;
   relayPromptDefault: string;
   relayPromptMaxChars: number;
   relayPromptIsCustom: boolean;
@@ -394,6 +408,9 @@ const state: UiState = {
   recordingQuality: "standard",
   recordingEffectiveDir: "",
   recordingDefaultDir: "",
+  threadRecordings: [],
+  recordingReplayModalOpen: false,
+  activeReplayRecordingId: null,
   relayPromptDefault: "",
   relayPromptMaxChars: 1200,
   relayPromptIsCustom: false,
@@ -667,8 +684,18 @@ const els = {
   btnStartRelay: document.getElementById("btn-start-relay") as HTMLButtonElement,
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
   btnReplayToggle: document.getElementById("btn-replay-toggle") as HTMLButtonElement,
-  btnRecordReplay: document.getElementById("btn-record-replay") as HTMLButtonElement,
   btnExportHtml: document.getElementById("btn-export-html") as HTMLButtonElement,
+  recordingReplayModal: document.getElementById("recording-replay-modal") as HTMLElement,
+  recordingReplayTitle: document.getElementById("recording-replay-title") as HTMLElement,
+  recordingReplaySub: document.getElementById("recording-replay-sub") as HTMLElement,
+  btnOpenRecordingExternal: document.getElementById("btn-open-recording-external") as HTMLButtonElement,
+  btnRevealRecordingModal: document.getElementById("btn-reveal-recording-modal") as HTMLButtonElement,
+  btnCloseRecordingReplay: document.getElementById("btn-close-recording-replay") as HTMLButtonElement,
+  recordingReplayPicker: document.getElementById("recording-replay-picker") as HTMLElement,
+  recordingReplaySelect: document.getElementById("recording-replay-select") as HTMLSelectElement,
+  recordingReplayMeta: document.getElementById("recording-replay-meta") as HTMLElement,
+  recordingReplayVideo: document.getElementById("recording-replay-video") as HTMLVideoElement,
+  recordingReplayEmpty: document.getElementById("recording-replay-empty") as HTMLElement,
   btnOpenDiary: document.getElementById("btn-open-diary") as HTMLButtonElement,
   btnToggleEdit: document.getElementById("btn-toggle-edit") as HTMLButtonElement,
   btnToggleLog: document.getElementById("btn-toggle-log") as HTMLButtonElement,
@@ -3837,9 +3864,7 @@ function renderThreadDetail(): void {
   els.btnSubmitPost.disabled = !hasThread || state.replay.active;
   els.btnDemoDialogue.disabled = !hasThread || busy;
   els.btnStartRelay.disabled = !hasThread || busy;
-  els.btnReplayToggle.disabled = !hasPosts || state.demoRunning || state.relayStatus.running;
-  els.btnRecordReplay.disabled =
-    !hasPosts || state.demoRunning || state.relayStatus.running || stageRecorder.isRecording();
+  els.btnReplayToggle.disabled = !hasThread || state.demoRunning || state.relayStatus.running;
   els.btnExportHtml.disabled = !hasThread;
 
   if (!detail) {
@@ -4057,12 +4082,10 @@ function renderTopbarStatus(): void {
   els.btnStartRelay.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
   els.btnStartRelay.textContent = hasPosts ? "▶ リレー再開" : "▶ リレー開始";
   els.btnDemoDialogue.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
-  els.btnReplayToggle.disabled = !hasPosts || relayRunning || state.demoRunning;
-  els.btnReplayToggle.textContent = replayRunning ? "🎞 振り返り中…" : "🎞 振り返り再生";
-  els.btnRecordReplay.disabled =
-    !hasPosts || relayRunning || state.demoRunning || replayRunning || stageRecorder.isRecording();
-  els.btnRecordReplay.textContent =
-    stageRecorder.currentMode() === "replay" ? "🔴 録画中…" : "🎥 録画して振り返り";
+  els.btnReplayToggle.disabled = !state.currentThread || relayRunning || state.demoRunning;
+  const recCount = state.threadRecordings.length;
+  els.btnReplayToggle.textContent =
+    recCount > 0 ? `🎞 振り返り再生 (${recCount})` : "🎞 振り返り再生";
   els.btnExportHtml.disabled = !state.currentThread;
   els.queuePill.textContent = `キュー ${state.speechStatus.queue_len} / ${state.speechStatus.max_queue_len}`;
   els.relayRoundPill.textContent = `各 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds} 回`;
@@ -4150,7 +4173,93 @@ async function selectThread(threadId: string): Promise<void> {
   renderSpeechDisplay();
   renderThreadList();
   renderThreadDetail();
+  void refreshCurrentThreadRecordings();
   renderTopbarStatus();
+}
+
+async function refreshCurrentThreadRecordings(): Promise<void> {
+  const tid = state.currentThread?.meta.thread_id;
+  if (!tid) {
+    state.threadRecordings = [];
+    renderTopbarStatus();
+    return;
+  }
+  try {
+    const items = await invoke<typeof state.threadRecordings>("list_thread_recordings", {
+      threadId: tid,
+    });
+    if (state.currentThread?.meta.thread_id === tid) {
+      state.threadRecordings = items;
+      renderTopbarStatus();
+    }
+  } catch {
+    state.threadRecordings = [];
+    renderTopbarStatus();
+  }
+}
+
+function selectReplayRecordingItem(recordingId: string): void {
+  const item = state.threadRecordings.find((r) => r.recording_id === recordingId) ?? null;
+  state.activeReplayRecordingId = item?.recording_id ?? null;
+  if (!item) {
+    els.recordingReplayVideo.pause();
+    els.recordingReplayVideo.removeAttribute("src");
+    els.recordingReplayVideo.load();
+    els.recordingReplayVideo.classList.add("hidden");
+    els.recordingReplayEmpty.classList.remove("hidden");
+    els.recordingReplayPicker.classList.add("hidden");
+    els.btnOpenRecordingExternal.classList.add("hidden");
+    els.btnRevealRecordingModal.classList.add("hidden");
+    return;
+  }
+  els.recordingReplayEmpty.classList.add("hidden");
+  els.recordingReplayVideo.classList.remove("hidden");
+  els.btnOpenRecordingExternal.classList.remove("hidden");
+  els.btnRevealRecordingModal.classList.remove("hidden");
+  const mb = (item.bytes_written / (1024 * 1024)).toFixed(1);
+  const durStr =
+    item.duration_ms > 0 ? formatRecElapsed(Math.max(1, Math.round(item.duration_ms / 1000))) : "--:--";
+  els.recordingReplayMeta.textContent = `${durStr} ・ ${mb} MB ・ ${formatShortTime(item.created_at)}`;
+  els.recordingReplayPicker.classList.remove("hidden");
+  els.recordingReplayVideo.src = item.stream_url;
+  els.recordingReplayVideo.load();
+  void els.recordingReplayVideo.play().catch(() => {
+    // autoplay制限時はコントロールから再生可能
+  });
+}
+
+async function openRecordingReplayModal(): Promise<void> {
+  if (!state.currentThread) return;
+  await refreshCurrentThreadRecordings();
+  state.recordingReplayModalOpen = true;
+  els.recordingReplayModal.classList.remove("hidden");
+  els.recordingReplayTitle.textContent = `🎞 振り返り再生：${state.currentThread.meta.topic}`;
+  els.recordingReplaySelect.innerHTML = "";
+  for (const item of state.threadRecordings) {
+    const opt = document.createElement("option");
+    opt.value = item.recording_id;
+    const dur =
+      item.duration_ms > 0 ? formatRecElapsed(Math.max(1, Math.round(item.duration_ms / 1000))) : "--:--";
+    opt.textContent = `${item.file_name} (${dur})`;
+    els.recordingReplaySelect.appendChild(opt);
+  }
+  if (state.threadRecordings.length > 0) {
+    els.recordingReplaySub.textContent =
+      "本物の声・映像のまま録画ファイルを再生しています。大きく見たい場合は右下の全画面ボタンか「外部アプリで再生」をお使いください。";
+    selectReplayRecordingItem(state.threadRecordings[0].recording_id);
+  } else {
+    els.recordingReplaySub.textContent = "このスレッドに紐づく録画ファイルは見つかりませんでした。";
+    selectReplayRecordingItem("");
+  }
+}
+
+function closeRecordingReplayModal(): void {
+  state.recordingReplayModalOpen = false;
+  state.activeReplayRecordingId = null;
+  els.recordingReplayVideo.pause();
+  els.recordingReplayVideo.removeAttribute("src");
+  els.recordingReplayVideo.load();
+  els.recordingReplayModal.classList.add("hidden");
 }
 
 function setStageTheme(theme: string): void {
@@ -4729,6 +4838,7 @@ async function stopAndSaveStageRecording(discard = false): Promise<void> {
     renderTopbarStatus();
     if (res && res.saved) {
       showRecordingSavedToast(res);
+      void refreshCurrentThreadRecordings();
     }
   } catch (err) {
     updateRecPill(false);
@@ -4865,13 +4975,13 @@ async function exportCurrentThreadHtml(): Promise<void> {
     showNotice(
       `📄 静的HTML（無音・自己完結版）を書き出しました ${truncNote} [${kb} KB]: ${safePath}`,
     );
-    els.btnExportHtml.textContent = "✓ 書き出し完了";
+    els.btnExportHtml.textContent = "✓ 完了";
     state.exportBtnResetTimer = window.setTimeout(() => {
-      els.btnExportHtml.textContent = "📄 HTML書き出し";
+      els.btnExportHtml.textContent = "📄 HTML";
       state.exportBtnResetTimer = null;
     }, 2600);
   } catch (err) {
-    els.btnExportHtml.textContent = "📄 HTML書き出し";
+    els.btnExportHtml.textContent = "📄 HTML";
     showNotice(`静的HTML書き出しエラー: ${String(err)}`);
   } finally {
     els.btnExportHtml.disabled = !state.currentThread;
@@ -6509,17 +6619,42 @@ function bindEvents(): void {
   });
 
   els.btnReplayToggle.addEventListener("click", () => {
-    if (state.replay.active) {
-      exitReplayMode();
-    } else {
-      void enterReplayMode();
+    void openRecordingReplayModal();
+  });
+
+  els.btnCloseRecordingReplay.addEventListener("click", () => {
+    closeRecordingReplayModal();
+  });
+
+  els.recordingReplayModal.addEventListener("click", (ev) => {
+    if (ev.target === els.recordingReplayModal) {
+      closeRecordingReplayModal();
     }
   });
-  els.btnRecordReplay.addEventListener("click", () => {
-    if (state.replay.active) {
-      exitReplayMode();
-    } else {
-      void enterReplayMode({ recordVideo: true });
+
+  els.recordingReplaySelect.addEventListener("change", () => {
+    selectReplayRecordingItem(els.recordingReplaySelect.value);
+  });
+
+  els.btnOpenRecordingExternal.addEventListener("click", async () => {
+    if (!state.activeReplayRecordingId) return;
+    els.recordingReplayVideo.pause();
+    try {
+      await invoke("open_stage_recording_in_player", {
+        recordingId: state.activeReplayRecordingId,
+      });
+    } catch (err) {
+      showNotice(`外部アプリで再生できませんでした: ${String(err)}`);
+    }
+  });
+
+  els.btnRevealRecordingModal.addEventListener("click", async () => {
+    const item = state.threadRecordings.find((r) => r.recording_id === state.activeReplayRecordingId);
+    if (!item) return;
+    try {
+      await invoke("reveal_stage_recording_in_folder", { filePath: item.file_path });
+    } catch (err) {
+      showNotice(`フォルダを開けませんでした: ${String(err)}`);
     }
   });
 
@@ -7678,6 +7813,11 @@ function bindEvents(): void {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (state.recordingReplayModalOpen) {
+        ev.preventDefault();
+        closeRecordingReplayModal();
+        return;
+      }
       if (state.settingsModalOpen) {
         ev.preventDefault();
         closeSettingsModal();

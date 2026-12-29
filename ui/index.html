@@ -148,9 +148,7 @@
       <div class="top-actions">
         <button type="button" class="btn-secondary" id="btn-start-relay" disabled>▶ リレー開始</button>
         <button type="button" class="btn-secondary hidden" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
-        <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled>🎞 振り返り再生</button>
-        <button type="button" class="btn-secondary" id="btn-record-replay" disabled title="このスレッドを振り返り再生しながら MP4/WebM 動画として録画保存します">🎥 録画して振り返り</button>
-        <button type="button" class="btn-secondary" id="btn-export-html" disabled>📄 HTML書き出し</button>
+        <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled title="このスレッドに紐づく録画（MP4/WebM）をアプリ内で再生します">🎞 振り返り再生</button>
         <button type="button" class="btn-secondary" id="btn-open-diary" aria-haspopup="dialog" title="スレッド横断の自分の投稿一覧・検索・撤回管理（リレーを止めずに開けます）">📓 観察日記</button>
         <button type="button" class="btn-secondary" id="btn-toggle-edit" aria-pressed="false">✏️ 場面編集</button>
         <button type="button" class="btn-secondary" id="btn-toggle-log" aria-pressed="true">📋 ログ</button>
@@ -327,7 +325,10 @@
             <h1 class="thread-title" id="thread-title">スレッドを選択するか、左のフォームから新しいスレッドを立ててください</h1>
             <div class="thread-meta-line" id="thread-meta-line"></div>
           </div>
-          <button type="button" class="btn-mini" id="btn-close-log" title="ログドロワーを閉じる">×</button>
+          <div class="log-drawer-head-actions">
+            <button type="button" class="btn-mini" id="btn-export-html" disabled title="会話ログを静的HTMLファイル（議事録）として書き出します">📄 HTML</button>
+            <button type="button" class="btn-mini" id="btn-close-log" title="ログドロワーを閉じる">×</button>
+          </div>
         </div>
         <section class="board-scroll" id="board-scroll" aria-live="polite">
           <div class="res-list" id="res-list"></div>
@@ -391,6 +392,40 @@
       </div>
     </form>
   </main>
+
+  <div class="diary-modal-backdrop hidden" id="recording-replay-modal" role="dialog" aria-modal="true" aria-labelledby="recording-replay-title">
+    <div class="diary-modal recording-replay-modal">
+      <div class="diary-modal-header">
+        <div>
+          <h2 id="recording-replay-title">🎞 振り返り再生（録画）</h2>
+          <p class="diary-modal-sub" id="recording-replay-sub">このスレッドに紐づく録画ファイルをアプリ内で再生します（フルスクリーン対応）。</p>
+        </div>
+        <div class="recording-replay-head-actions">
+          <button type="button" class="btn-secondary hidden" id="btn-open-recording-external" title="Windows標準の動画プレーヤーなど外部アプリで再生します">🎬 外部アプリで再生</button>
+          <button type="button" class="btn-mini hidden" id="btn-reveal-recording-modal" title="録画ファイルの保存フォルダをエクスプローラーで開きます">📁 フォルダ</button>
+          <button type="button" class="btn-mini" id="btn-close-recording-replay" title="振り返り再生を閉じる">× 閉じる</button>
+        </div>
+      </div>
+
+      <div class="recording-replay-picker hidden" id="recording-replay-picker">
+        <label for="recording-replay-select">録画ファイル:</label>
+        <select id="recording-replay-select" class="diary-select"></select>
+        <span class="recording-replay-meta" id="recording-replay-meta"></span>
+      </div>
+
+      <div class="recording-replay-stage" id="recording-replay-stage">
+        <video id="recording-replay-video" class="recording-replay-video hidden" controls playsinline></video>
+        <div class="recording-replay-empty hidden" id="recording-replay-empty" role="status">
+          <div class="recording-replay-empty-icon">🎬</div>
+          <div class="recording-replay-empty-title">このスレッドの録画はありません</div>
+          <div class="recording-replay-empty-desc">
+            会話ログ（テキスト）は右側のログパネルからそのまま閲覧できます。<br>
+            次回は通常画面または没入モードの「🎥 録画」ボタン（またはリレー開始時の自動録画）で録画すると、ここから本物の声・映像のまま見返せます。
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div class="diary-modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
     <div class="diary-modal settings-modal">
