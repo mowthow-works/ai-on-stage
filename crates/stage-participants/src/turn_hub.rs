@@ -105,10 +105,19 @@ pub enum WaitTurnOutcome {
     Superseded,
 }
 
+/// ターン返答の受理・確定結果（通常確定 vs 先読み保留の即 ACK を明確に分離）。
+#[derive(Debug, Clone)]
+pub enum TurnCommitOutcome {
+    /// 通常ターン：JSONL 保存・UI 表示・TTS キュー投入まで確定済み
+    Committed(PostRecord),
+    /// 先読みターン：前話者の TTS 完了待ちでメモリ上に 1 件保留（受理済み・未確定）
+    QueuedForSpeech { turn_id: String },
+}
+
 pub struct TurnSubmission {
     pub raw_text: String,
     pub routing: TurnRoutingDirective,
-    pub result_tx: oneshot::Sender<Result<PostRecord, String>>,
+    pub result_tx: oneshot::Sender<Result<TurnCommitOutcome, String>>,
 }
 
 struct ActiveWaiter {
@@ -286,7 +295,7 @@ impl PullTurnHub {
         (
             String,
             TurnRoutingDirective,
-            oneshot::Sender<Result<PostRecord, String>>,
+            oneshot::Sender<Result<TurnCommitOutcome, String>>,
         ),
         AdapterSendFailure,
     > {
@@ -413,7 +422,7 @@ impl PullTurnHub {
         (
             String,
             TurnRoutingDirective,
-            oneshot::Sender<Result<PostRecord, String>>,
+            oneshot::Sender<Result<TurnCommitOutcome, String>>,
         ),
         AdapterSendFailure,
     > {
@@ -483,7 +492,7 @@ impl PullTurnHub {
         turn_id: &str,
         raw_text: String,
         routing: TurnRoutingDirective,
-    ) -> Result<oneshot::Receiver<Result<PostRecord, String>>, TurnSubmitError> {
+    ) -> Result<oneshot::Receiver<Result<TurnCommitOutcome, String>>, TurnSubmitError> {
         let trimmed_tid = turn_id.trim();
         if trimmed_tid.is_empty() {
             return Err(TurnSubmitError::Invalid("turn_id が空です".to_string()));
@@ -543,7 +552,7 @@ impl PullTurnHub {
         participant_id: &str,
         turn_id: &str,
         raw_text: String,
-    ) -> Result<oneshot::Receiver<Result<PostRecord, String>>, String> {
+    ) -> Result<oneshot::Receiver<Result<TurnCommitOutcome, String>>, String> {
         self.submit_turn_reply_with_routing(
             participant_id,
             turn_id,

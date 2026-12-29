@@ -2809,7 +2809,7 @@ async fn dispatch_tool_call(
                             },
                         })?;
 
-                    let post = tokio::time::timeout(Duration::from_secs(10), result_rx)
+                    let outcome = tokio::time::timeout(Duration::from_secs(10), result_rx)
                         .await
                         .map_err(|_| ProtocolError {
                             code: ERR_INVALID_REQUEST.to_string(),
@@ -2827,16 +2827,32 @@ async fn dispatch_tool_call(
                             retry_after_secs: None,
                         })?;
 
-                    let mut out = json!({
-                        "stage_protocol_version": STAGE_PROTOCOL_VERSION,
-                        "post_id": post.post_id,
-                        "res_no": post.res_no,
-                        "seq": post.seq,
-                        "created_at": post.created_at,
-                        "duplicate": false,
-                        "turn_completed": true,
-                        "speech_queued": participant.permissions.tts_enabled,
-                    });
+                    let mut out = match outcome {
+                        stage_participants::turn_hub::TurnCommitOutcome::Committed(post) => json!({
+                            "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                            "post_id": post.post_id,
+                            "res_no": post.res_no,
+                            "seq": post.seq,
+                            "created_at": post.created_at,
+                            "duplicate": false,
+                            "accepted": true,
+                            "queued_for_speech": false,
+                            "turn_completed": true,
+                            "speech_queued": participant.permissions.tts_enabled,
+                        }),
+                        stage_participants::turn_hub::TurnCommitOutcome::QueuedForSpeech {
+                            turn_id,
+                        } => json!({
+                            "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                            "turn_id": turn_id,
+                            "duplicate": false,
+                            "accepted": true,
+                            "queued_for_speech": true,
+                            "turn_completed": false,
+                            "speech_queued": false,
+                            "notice": "前話者の読み上げ完了後に確定表示・保存されます（メモリ上に 1 件のみ保留されるため、確定前の停止またはアプリ終了時は未確定のまま破棄されます）",
+                        }),
+                    };
                     if is_moderator_continue {
                         out["next_action_notice"] = json!(MODERATOR_CONTINUE_NEXT_ACTION_NOTICE);
                     }

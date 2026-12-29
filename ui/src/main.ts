@@ -619,6 +619,8 @@ const els = {
   relayAdvancedDetails: document.getElementById("relay-advanced-details") as HTMLDetailsElement,
   relayAdvancedSummary: document.getElementById("relay-advanced-summary") as HTMLElement,
   relayWaitSpeechCheckbox: document.getElementById("relay-wait-speech-checkbox") as HTMLInputElement,
+  relayPrefetchCheckbox: document.getElementById("relay-prefetch-checkbox") as HTMLInputElement,
+  relayPrefetchLabel: document.getElementById("relay-prefetch-label") as HTMLElement,
   relayMaxRounds: document.getElementById("relay-max-rounds") as HTMLInputElement,
   btnCreateAndRelay: document.getElementById("btn-create-and-relay") as HTMLButtonElement,
   btnCreateThreadOnly: document.getElementById("btn-create-thread-only") as HTMLButtonElement,
@@ -3483,6 +3485,25 @@ function renderThreadDetail(): void {
 function renderStopBanner(): void {
   const stopped = state.currentThread?.stopped ?? null;
   if (!stopped) {
+    const isClosingSpeech =
+      state.relayStatus.running &&
+      state.relayStatus.phase === "closing_speech" &&
+      (!state.relayStatus.thread_id ||
+        state.relayStatus.thread_id === state.currentThread?.meta.thread_id);
+    if (isClosingSpeech) {
+      els.stopBanner.classList.remove("hidden");
+      els.stopBanner.classList.add("moderator-closed");
+      els.btnCloseStoppedThread.classList.add("hidden");
+      const remaining =
+        (state.speechStatus.speaking_speech_id ? 1 : 0) +
+        Math.max(0, state.speechStatus.queue_len || 0);
+      els.stopBannerText.textContent =
+        remaining > 0
+          ? `⏳ 閉会中（読み上げ完了待ち・残り ${remaining} 件）…`
+          : "⏳ 閉会中（読み上げ完了待ち）…";
+      els.stopBannerCode.textContent = "closing_speech";
+      return;
+    }
     els.stopBanner.classList.remove("moderator-closed");
     els.stopBanner.classList.add("hidden");
     els.btnCloseStoppedThread.classList.add("hidden");
@@ -3618,6 +3639,7 @@ function renderTopbarStatus(): void {
 
   syncAutoImmersiveState();
   renderHumanTurnBar();
+  renderStopBanner();
 
   if (replayRunning) {
     els.stageStatePill.textContent = state.replay.playing
@@ -3626,6 +3648,7 @@ function renderTopbarStatus(): void {
     els.stageStatePill.className = "pill tts-ready";
   } else if (relayRunning) {
     const who = state.relayStatus.active_speaker_name ?? "";
+    const prefetchWho = state.relayStatus.prefetch_speaker_name ?? "";
     if (state.relayStatus.phase === "cooldown") {
       els.stageStatePill.textContent = `⏱ クールダウン (${who}・残り ${state.relayStatus.cooldown_remaining_secs ?? 0}s)`;
       els.stageStatePill.className = "pill tts-loading";
@@ -3635,8 +3658,13 @@ function renderTopbarStatus(): void {
     } else if (state.relayStatus.phase === "waiting_human") {
       els.stageStatePill.textContent = `🟢 あなたの番です (${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
       els.stageStatePill.className = "pill speaking";
+    } else if (state.relayStatus.phase === "closing_speech") {
+      els.stageStatePill.textContent = `⏳ 閉会中（読み上げ完了待ち・${who}）`;
+      els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "waiting_speech") {
-      els.stageStatePill.textContent = `🔊 読み上げ完了待ち (${who})`;
+      els.stageStatePill.textContent = prefetchWho
+        ? `🔊 読み上げ中 (${who}・次: ${prefetchWho} 準備中)`
+        : `🔊 読み上げ完了待ち (${who})`;
       els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "waiting_reply") {
       els.stageStatePill.textContent = `⏳ 返信待ち中 (${who}・${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
@@ -4504,6 +4532,8 @@ async function startRelayForCurrentThread(): Promise<void> {
         moderator_id: moderatorId,
         max_rounds: maxRounds,
         wait_for_speech: els.relayWaitSpeechCheckbox.checked,
+        prefetch_next_speaker:
+          els.relayWaitSpeechCheckbox.checked && els.relayPrefetchCheckbox.checked,
       },
     });
   } catch (err) {
@@ -5567,6 +5597,14 @@ function bindEvents(): void {
     els.relayMaxRounds.value = String(clampRelayMaxRounds(els.relayMaxRounds.value));
     syncCreateThreadActionUi();
   });
+
+  const syncPrefetchCheckboxState = () => {
+    const waitEnabled = els.relayWaitSpeechCheckbox.checked;
+    els.relayPrefetchCheckbox.disabled = !waitEnabled;
+    els.relayPrefetchLabel.style.opacity = waitEnabled ? "1" : "0.5";
+  };
+  els.relayWaitSpeechCheckbox.addEventListener("change", syncPrefetchCheckboxState);
+  syncPrefetchCheckboxState();
 
   els.joinToastStack.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;

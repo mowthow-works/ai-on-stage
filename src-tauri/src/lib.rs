@@ -800,6 +800,8 @@ pub struct StartRelayPayload {
     pub max_rounds: u32,
     #[serde(default)]
     pub wait_for_speech: Option<bool>,
+    #[serde(default)]
+    pub prefetch_next_speaker: Option<bool>,
 }
 
 fn participant_voice_pref_key(p: &Participant) -> String {
@@ -2807,6 +2809,10 @@ async fn start_relay_conversation(
     state
         .relay
         .set_wait_for_speech(payload.wait_for_speech.unwrap_or(true));
+    // 先読みパイプライン（TTS 再生中に次の話者 1 名のみ先読み）：既定 ON（逃げ道として OFF も可）
+    state
+        .relay
+        .set_prefetch_next_speaker(payload.prefetch_next_speaker.unwrap_or(true));
 
     state.relay.start_relay(
         payload.thread_id,
