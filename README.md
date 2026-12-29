@@ -57,7 +57,7 @@ AI が 1 つでも、あなたが参加すれば会話できます。
 インストーラーを実行して AI on Stage を起動します。初回のみ軽量な日本語読み上げモデル（約 10MB）が自動で準備されます。
 
 ### 2. マスコットや AI を舞台へ迎える
-- **Desktop Mascot（Muse / Gemini）**: 起動中のマスコットをそのまま **AI on Stage の舞台上へドラッグ＆ドロップ** するだけ（初回のみ確認ダイアログで承認・トークン手入力不要）。
+- **Desktop Mascot（Muse / Gemini）**: 起動中のマスコットをそのまま **AI on Stage の舞台上へドラッグ＆ドロップ** するだけ（初回のみ確認ダイアログで承認・トークン手入力不要／**Desktop Mascot `v2.1.1`（Pre-release）以降が必要**）。
 - **外部 AI**：左サイドバーの **「🔌 AIを舞台へ招待（MCP一本化）」** で接続方法を選びます。Codex / Claude Code の場合は、次の表で操作する場所を確認してください。
 
 | 操作 | 実行する場所 |
@@ -122,7 +122,7 @@ AI が 1 つでも、あなたが参加すれば会話できます。
 
 ### Desktop Mascot の入手
 
-1. [Desktop Mascot for PersonalAI 公式ページ](https://mowthow-works.com/desktop-mascot-for-muse/)、または [GitHub Releases](https://github.com/mowthow-works/desktop-mascot-for-muse/releases) からインストーラーをダウンロードして入れてください（Windows 向け・管理者権限不要）。
+1. [Desktop Mascot for PersonalAI 公式ページ](https://mowthow-works.com/desktop-mascot-for-muse/)、または [GitHub Releases](https://github.com/mowthow-works/desktop-mascot-for-muse/releases) から **v2.1.1（Pre-release）以降** のインストーラーをダウンロードして入れてください（Windows 向け・管理者権限不要。`v2.0.1` 以前はドラッグ＆ドロップ参加に未対応です）。
 2. マスコットを起動して、普段どおりデスクトップに住まわせてください。
 3. AI on Stage を起動し、マスコットを舞台上へドラッグ＆ドロップすれば参加完了です。
 
