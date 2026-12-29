@@ -220,7 +220,10 @@ interface UiState {
   bulkLeaveConfirmSource: "sidebar" | "banner" | null;
   bulkLeaveBusy: boolean;
   settingsModalOpen: boolean;
-  settingsTab: "invite" | "voice" | "advanced";
+  settingsTab: "invite" | "voice" | "advanced" | "prompt";
+  relayPromptDefault: string;
+  relayPromptMaxChars: number;
+  relayPromptIsCustom: boolean;
   humanSelectedTargetId: string | null;
   participantVisualPrev: Record<string, AvatarVisualState>;
   enteringUntil: Record<string, number>;
@@ -379,6 +382,9 @@ const state: UiState = {
   bulkLeaveBusy: false,
   settingsModalOpen: false,
   settingsTab: "invite",
+  relayPromptDefault: "",
+  relayPromptMaxChars: 1200,
+  relayPromptIsCustom: false,
   humanSelectedTargetId: null,
   participantVisualPrev: {},
   enteringUntil: {},
@@ -740,9 +746,19 @@ const els = {
   settingsTabInvite: document.getElementById("settings-tab-invite") as HTMLButtonElement,
   settingsTabVoice: document.getElementById("settings-tab-voice") as HTMLButtonElement,
   settingsTabAdvanced: document.getElementById("settings-tab-advanced") as HTMLButtonElement,
+  settingsTabPrompt: document.getElementById("settings-tab-prompt") as HTMLButtonElement,
   settingsPanelInvite: document.getElementById("settings-panel-invite") as HTMLElement,
   settingsPanelVoice: document.getElementById("settings-panel-voice") as HTMLElement,
   settingsPanelAdvanced: document.getElementById("settings-panel-advanced") as HTMLElement,
+  settingsPanelPrompt: document.getElementById("settings-panel-prompt") as HTMLElement,
+  relayPromptShortcutState: document.getElementById("relay-prompt-shortcut-state") as HTMLElement,
+  btnEditRelayPrompt: document.getElementById("btn-edit-relay-prompt") as HTMLButtonElement,
+  relayPromptModeBadge: document.getElementById("relay-prompt-mode-badge") as HTMLElement,
+  relayPromptTextarea: document.getElementById("relay-prompt-textarea") as HTMLTextAreaElement,
+  relayPromptCharCount: document.getElementById("relay-prompt-char-count") as HTMLElement,
+  btnResetRelayPrompt: document.getElementById("btn-reset-relay-prompt") as HTMLButtonElement,
+  btnSaveRelayPrompt: document.getElementById("btn-save-relay-prompt") as HTMLButtonElement,
+  relayPromptStatusBox: document.getElementById("relay-prompt-status-box") as HTMLElement,
   btnPendingApprovalsBadge: document.getElementById("btn-pending-approvals-badge") as HTMLButtonElement,
   btnOpenInviteMini: document.getElementById("btn-open-invite-mini") as HTMLButtonElement,
   participantConnectionStatus: document.getElementById("participant-connection-status") as HTMLElement,
@@ -1900,12 +1916,13 @@ function renderMcpCard(): void {
   renderParticipantHeaderGuides();
 }
 
-function setSettingsTab(tab: "invite" | "voice" | "advanced"): void {
+function setSettingsTab(tab: "invite" | "voice" | "advanced" | "prompt"): void {
   state.settingsTab = tab;
   const pairs: Array<[typeof tab, HTMLButtonElement, HTMLElement]> = [
     ["invite", els.settingsTabInvite, els.settingsPanelInvite],
-    ["voice", els.settingsTabVoice, els.settingsPanelVoice],
     ["advanced", els.settingsTabAdvanced, els.settingsPanelAdvanced],
+    ["voice", els.settingsTabVoice, els.settingsPanelVoice],
+    ["prompt", els.settingsTabPrompt, els.settingsPanelPrompt],
   ];
   for (const [key, btn, panel] of pairs) {
     const active = key === tab;
@@ -1915,7 +1932,7 @@ function setSettingsTab(tab: "invite" | "voice" | "advanced"): void {
   }
 }
 
-function openSettingsModal(tab?: "invite" | "voice" | "advanced"): void {
+function openSettingsModal(tab?: "invite" | "voice" | "advanced" | "prompt"): void {
   if (tab) {
     setSettingsTab(tab);
   } else {
@@ -1924,6 +1941,89 @@ function openSettingsModal(tab?: "invite" | "voice" | "advanced"): void {
   state.settingsModalOpen = true;
   els.settingsModal.classList.remove("hidden");
   renderMcpCard();
+}
+
+function syncRelayPromptCharCount(): void {
+  const len = Array.from(els.relayPromptTextarea.value).length;
+  els.relayPromptCharCount.textContent = `${len} / ${state.relayPromptMaxChars} 文字`;
+}
+
+function showRelayPromptStatus(msg: string | null, isErr = false): void {
+  if (!msg) {
+    els.relayPromptStatusBox.classList.add("hidden");
+    els.relayPromptStatusBox.classList.remove("ok", "err");
+    els.relayPromptStatusBox.textContent = "";
+    return;
+  }
+  els.relayPromptStatusBox.classList.remove("hidden", "ok", "err");
+  els.relayPromptStatusBox.classList.add(isErr ? "err" : "ok");
+  els.relayPromptStatusBox.textContent = msg;
+}
+
+function applyRelayPromptPrefsUi(res: {
+  custom_style_prompt: string | null;
+  default_style_prompt: string;
+  effective_style_prompt: string;
+  is_custom: boolean;
+  max_chars: number;
+}): void {
+  state.relayPromptDefault = res.default_style_prompt;
+  state.relayPromptMaxChars = res.max_chars || 1200;
+  state.relayPromptIsCustom = res.is_custom;
+  els.relayPromptTextarea.maxLength = state.relayPromptMaxChars;
+  els.relayPromptTextarea.value = res.effective_style_prompt;
+  els.relayPromptModeBadge.textContent = res.is_custom ? "カスタム適用中" : "既定";
+  els.relayPromptShortcutState.textContent = res.is_custom ? "カスタム適用中" : "既定";
+  syncRelayPromptCharCount();
+}
+
+async function loadRelayPromptPrefs(): Promise<void> {
+  try {
+    const res = await invoke<{
+      custom_style_prompt: string | null;
+      default_style_prompt: string;
+      effective_style_prompt: string;
+      is_custom: boolean;
+      max_chars: number;
+    }>("get_relay_prompt_prefs");
+    applyRelayPromptPrefsUi(res);
+  } catch (err) {
+    console.warn("get_relay_prompt_prefs failed:", err);
+  }
+}
+
+async function saveRelayPromptPrefs(resetToDefault: boolean): Promise<void> {
+  els.btnSaveRelayPrompt.disabled = true;
+  els.btnResetRelayPrompt.disabled = true;
+  showRelayPromptStatus(null);
+  try {
+    const raw = resetToDefault ? null : els.relayPromptTextarea.value;
+    const isSameAsDefault =
+      !resetToDefault &&
+      raw !== null &&
+      raw.replace(/\r\n/g, "\n").trim() === state.relayPromptDefault.replace(/\r\n/g, "\n").trim();
+    const res = await invoke<{
+      custom_style_prompt: string | null;
+      default_style_prompt: string;
+      effective_style_prompt: string;
+      is_custom: boolean;
+      max_chars: number;
+    }>("update_relay_prompt_prefs", {
+      customStylePrompt: resetToDefault || isSameAsDefault ? null : raw,
+    });
+    applyRelayPromptPrefsUi(res);
+    showRelayPromptStatus(
+      res.is_custom
+        ? "カスタム会話プロンプトを保存しました（次回の会話開始から適用されます）"
+        : "既定の会話プロンプトへ戻しました",
+      false,
+    );
+  } catch (err) {
+    showRelayPromptStatus(`保存エラー: ${String(err)}`, true);
+  } finally {
+    els.btnSaveRelayPrompt.disabled = false;
+    els.btnResetRelayPrompt.disabled = false;
+  }
 }
 
 function closeSettingsModal(): void {
@@ -6115,6 +6215,24 @@ function bindEvents(): void {
   els.settingsTabInvite.addEventListener("click", () => setSettingsTab("invite"));
   els.settingsTabVoice.addEventListener("click", () => setSettingsTab("voice"));
   els.settingsTabAdvanced.addEventListener("click", () => setSettingsTab("advanced"));
+  els.settingsTabPrompt.addEventListener("click", () => {
+    setSettingsTab("prompt");
+    showRelayPromptStatus(null);
+  });
+  els.btnEditRelayPrompt.addEventListener("click", () => {
+    showRelayPromptStatus(null);
+    openSettingsModal("prompt");
+    els.relayPromptTextarea.focus();
+  });
+  els.relayPromptTextarea.addEventListener("input", () => {
+    syncRelayPromptCharCount();
+  });
+  els.btnSaveRelayPrompt.addEventListener("click", () => {
+    void saveRelayPromptPrefs(false);
+  });
+  els.btnResetRelayPrompt.addEventListener("click", () => {
+    void saveRelayPromptPrefs(true);
+  });
   els.btnPendingApprovalsBadge.addEventListener("click", () => {
     if (state.pendingApproval) {
       els.approvalBanner.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -7635,6 +7753,7 @@ async function bootstrap(): Promise<void> {
   renderMascotAdapterList();
   void refreshNearbyMascots();
   void loadVoicePrefsInitial();
+  void loadRelayPromptPrefs();
   renderApprovalBanner();
   renderCapabilityApprovalBanner();
   renderParticipantsSidebar();

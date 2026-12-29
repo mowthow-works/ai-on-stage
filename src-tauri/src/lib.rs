@@ -85,6 +85,7 @@ pub struct AppState {
     pub stashed_mascot_permissions: Arc<Mutex<HashMap<String, ParticipantPermissions>>>,
     pub avatar_cache: AvatarCacheStore,
     pub voice_prefs: Arc<Mutex<VoicePrefsStore>>,
+    pub relay_prompt_prefs: Arc<Mutex<RelayPromptPrefs>>,
     pub startup_voice_cleanup_notice: Arc<Mutex<Option<String>>>,
     pub exported_html_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub render_speech_limiter: Arc<Semaphore>,
@@ -97,6 +98,100 @@ pub struct AppState {
     pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_demo_thread_id: Arc<Mutex<Option<String>>>,
     pub demo_mode: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayPromptPrefs {
+    #[serde(default)]
+    pub custom_style_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelayPromptPrefsResponse {
+    pub custom_style_prompt: Option<String>,
+    pub default_style_prompt: String,
+    pub effective_style_prompt: String,
+    pub is_custom: bool,
+    pub max_chars: usize,
+}
+
+fn default_relay_prompt_path() -> PathBuf {
+    default_adapters_path()
+        .parent()
+        .map(|p| p.join("relay_prompt.json"))
+        .unwrap_or_else(|| PathBuf::from("relay_prompt.json"))
+}
+
+fn load_relay_prompt_prefs(path: &std::path::Path) -> RelayPromptPrefs {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return RelayPromptPrefs::default();
+    };
+    let Ok(mut prefs) = serde_json::from_str::<RelayPromptPrefs>(&raw) else {
+        return RelayPromptPrefs::default();
+    };
+    if let Some(ref text) = prefs.custom_style_prompt {
+        prefs.custom_style_prompt = stage_core::prefix::normalize_custom_relay_style_prompt(text)
+            .ok()
+            .flatten();
+    }
+    prefs
+}
+
+fn save_relay_prompt_prefs(path: &std::path::Path, prefs: &RelayPromptPrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("設定ディレクトリの作成に失敗しました: {}", e))?;
+    }
+    let body = serde_json::to_string_pretty(prefs)
+        .map_err(|e| format!("会話プロンプト設定のシリアライズに失敗しました: {}", e))?;
+    std::fs::write(path, body)
+        .map_err(|e| format!("会話プロンプト設定の保存に失敗しました: {}", e))
+}
+
+fn build_relay_prompt_response(prefs: &RelayPromptPrefs) -> RelayPromptPrefsResponse {
+    let default_str = stage_core::prefix::DEFAULT_RELAY_STYLE_PROMPT.to_string();
+    let is_custom = prefs.custom_style_prompt.is_some();
+    let effective = prefs
+        .custom_style_prompt
+        .clone()
+        .unwrap_or_else(|| default_str.clone());
+    RelayPromptPrefsResponse {
+        custom_style_prompt: prefs.custom_style_prompt.clone(),
+        default_style_prompt: default_str,
+        effective_style_prompt: effective,
+        is_custom,
+        max_chars: stage_core::prefix::MAX_CUSTOM_RELAY_STYLE_PROMPT_CHARS,
+    }
+}
+
+#[tauri::command]
+fn get_relay_prompt_prefs(state: State<'_, AppState>) -> RelayPromptPrefsResponse {
+    let prefs = state
+        .relay_prompt_prefs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    build_relay_prompt_response(&prefs)
+}
+
+#[tauri::command]
+fn update_relay_prompt_prefs(
+    state: State<'_, AppState>,
+    custom_style_prompt: Option<String>,
+) -> Result<RelayPromptPrefsResponse, String> {
+    let normalized = match custom_style_prompt {
+        Some(raw) => stage_core::prefix::normalize_custom_relay_style_prompt(&raw)?,
+        None => None,
+    };
+    let next = RelayPromptPrefs {
+        custom_style_prompt: normalized.clone(),
+    };
+    save_relay_prompt_prefs(&default_relay_prompt_path(), &next)?;
+    if let Ok(mut guard) = state.relay_prompt_prefs.lock() {
+        *guard = next.clone();
+    }
+    state.relay.set_custom_style_prompt(normalized);
+    Ok(build_relay_prompt_response(&next))
 }
 
 /// 5 秒間隔の `renew` で一時的な通信エラーを許容する連続回数（3 回 = 15 秒 ＜ TTL 45 秒）。
@@ -3065,6 +3160,13 @@ async fn start_relay_conversation(
     state
         .relay
         .set_prefetch_next_speaker(payload.prefetch_next_speaker.unwrap_or(true));
+    // カスタム会話プロンプト（設定済みなら反映）
+    let custom_prompt = state
+        .relay_prompt_prefs
+        .lock()
+        .ok()
+        .and_then(|g| g.custom_style_prompt.clone());
+    state.relay.set_custom_style_prompt(custom_prompt);
 
     state.relay.start_relay(
         payload.thread_id,
@@ -4137,6 +4239,10 @@ pub fn run() {
                 })
             }));
 
+            let relay_prompt_initial = load_relay_prompt_prefs(&default_relay_prompt_path());
+            relay.set_custom_style_prompt(relay_prompt_initial.custom_style_prompt.clone());
+            let relay_prompt_prefs = Arc::new(Mutex::new(relay_prompt_initial));
+
             app.manage(AppState {
                 store,
                 registry,
@@ -4145,6 +4251,7 @@ pub fn run() {
                 stashed_mascot_permissions: Arc::new(Mutex::new(HashMap::new())),
                 avatar_cache,
                 voice_prefs,
+                relay_prompt_prefs,
                 startup_voice_cleanup_notice,
                 exported_html_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 render_speech_limiter: Arc::new(Semaphore::new(1)),
@@ -4187,6 +4294,8 @@ pub fn run() {
             get_custom_participant_avatar,
             clear_custom_participant_avatar,
             get_voice_prefs,
+            get_relay_prompt_prefs,
+            update_relay_prompt_prefs,
             update_irodori_cpu_config,
             probe_irodori_cpu_server,
             get_participant_voice_pref,

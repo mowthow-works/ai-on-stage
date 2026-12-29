@@ -19,7 +19,7 @@ use crate::{ClientKind, Participant, ParticipantRegistry, PresenceState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stage_core::prefix::{
-    build_moderated_relay_prompt, parse_relay_reply, validate_unique_prefix_targets,
+    build_moderated_relay_prompt_with_style, parse_relay_reply, validate_unique_prefix_targets,
     BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
 };
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
@@ -122,6 +122,7 @@ pub struct RelayCoordinator {
     speech_waiter: Arc<Mutex<Option<SpeechIdleWaiter>>>,
     wait_for_speech: Arc<AtomicBool>,
     prefetch_next_speaker: Arc<AtomicBool>,
+    custom_style_prompt: Arc<Mutex<Option<String>>>,
     moderator_grace_cfg: Arc<Mutex<(u64, u64)>>,
     sink: RelayEventSink,
 }
@@ -165,6 +166,7 @@ impl RelayCoordinator {
             speech_waiter: Arc::new(Mutex::new(None)),
             wait_for_speech: Arc::new(AtomicBool::new(true)),
             prefetch_next_speaker: Arc::new(AtomicBool::new(true)),
+            custom_style_prompt: Arc::new(Mutex::new(None)),
             moderator_grace_cfg: Arc::new(Mutex::new((30, 90))),
             sink,
         })
@@ -199,6 +201,12 @@ impl RelayCoordinator {
 
     pub fn set_prefetch_next_speaker(&self, enabled: bool) {
         self.prefetch_next_speaker.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_custom_style_prompt(&self, prompt: Option<String>) {
+        if let Ok(mut slot) = self.custom_style_prompt.lock() {
+            *slot = prompt;
+        }
     }
 
     pub fn status(&self) -> RelayRuntimeStatus {
@@ -655,7 +663,12 @@ impl RelayCoordinator {
             })
             .collect();
 
-        let prompt = build_moderated_relay_prompt(
+        let custom_style = self
+            .custom_style_prompt
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let prompt = build_moderated_relay_prompt_with_style(
             &recipient.display_name,
             is_moderator,
             moderator_name,
@@ -667,6 +680,7 @@ impl RelayCoordinator {
             max_rounds,
             remaining_turns,
             supports_structured_routing,
+            custom_style.as_deref(),
         );
 
         // 送信前に保守的にレート履歴記録
