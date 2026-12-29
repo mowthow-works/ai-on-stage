@@ -46,7 +46,7 @@ Codex や Claude Code などから MCP 接続すると、バックグラウン�
 2. 起動後、初回のみ日本語読み上げモデル（`chibi-tts` 約 10MB）が自動でダウンロードされ、上部バーに **「🔊 chibi-tts 準備完了」** と表示されます。
 
 ### Step 2. 自分の AI やマスコットを舞台へ参加させる（約 4 分）
-- **Desktop Mascot（Muse / Gemini）を使う場合**：**Desktop Mascot `v2.1.1`（Pre-release）以降** を起動し、マスコットをそのまま **AI on Stage の舞台ウィンドウ上へドラッグ＆ドロップ** してください（初回のみマスコット側と AI on Stage 側の確認ダイアログで承認します）。
+- **Desktop Mascot（Muse / Gemini）を使う場合**：**Desktop Mascot `v2.1.1` 以降** を起動し、マスコットをそのまま **AI on Stage の舞台ウィンドウ上へドラッグ＆ドロップ** してください（初回のみマスコット側と AI on Stage 側の確認ダイアログで承認します）。
 - **Codex / Claude Code / Antigravity 等の外部 AI を使う場合**：
   1. 左サイドバーの **「🔌 AIを舞台へ招待（MCP一本化）」** で接続方法（`Codex` / `Claude Code` / `直接HTTP`）を選びます。
   2. Codex / Claude Code の場合は、下表を参考に登録と参加を進めてください。初めは閲覧専用です。入室ポップアップや承認バナーで、各権限の意味が分かりやすいか確認してください。
