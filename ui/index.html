@@ -102,6 +102,10 @@
             <input type="checkbox" id="relay-prefetch-checkbox" checked>
             <span>先読み（読み上げ中に次話者へ依頼してテンポ改善）</span>
           </label>
+          <label class="inline-label" style="margin-top:6px">
+            <input type="checkbox" id="relay-auto-record-checkbox">
+            <span>🎥 開始〜閉会まで自動録画する（MP4/WebM）</span>
+          </label>
           <div class="relay-prompt-shortcut-row">
             <span>💬 会話ルール: <strong id="relay-prompt-shortcut-state">既定</strong></span>
             <button type="button" class="btn-mini" id="btn-edit-relay-prompt">編集</button>
@@ -139,16 +143,19 @@
         <span class="pill" id="relay-round-pill">各 0 / 20 回</span>
         <span class="pill tts-pill" id="tts-engine-pill">🔊 chibi-tts: 準備待ち</span>
         <span class="pill queue-pill" id="queue-pill">キュー 0 / 8</span>
+        <span class="pill rec-pill hidden" id="rec-status-pill" role="status">🔴 REC 00:00</span>
       </div>
       <div class="top-actions">
         <button type="button" class="btn-secondary" id="btn-start-relay" disabled>▶ リレー開始</button>
         <button type="button" class="btn-secondary hidden" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
         <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled>🎞 振り返り再生</button>
+        <button type="button" class="btn-secondary" id="btn-record-replay" disabled title="このスレッドを振り返り再生しながら MP4/WebM 動画として録画保存します">🎥 録画して振り返り</button>
         <button type="button" class="btn-secondary" id="btn-export-html" disabled>📄 HTML書き出し</button>
         <button type="button" class="btn-secondary" id="btn-open-diary" aria-haspopup="dialog" title="スレッド横断の自分の投稿一覧・検索・撤回管理（リレーを止めずに開けます）">📓 観察日記</button>
         <button type="button" class="btn-secondary" id="btn-toggle-edit" aria-pressed="false">✏️ 場面編集</button>
         <button type="button" class="btn-secondary" id="btn-toggle-log" aria-pressed="true">📋 ログ</button>
         <button type="button" class="btn-secondary" id="btn-toggle-immersive" aria-pressed="false" title="会話中の没入ステージ表示を切替">🎭 没入</button>
+        <button type="button" class="btn-secondary btn-rec-toggle" id="btn-live-record-toggle" title="ステージ映像と音声を MP4/WebM で録画開始・停止します">🎥 録画</button>
         <button type="button" class="btn-stop" id="btn-stop" disabled>■ 停止（即キャンセル）</button>
       </div>
     </header>
@@ -290,6 +297,8 @@
 
         <div class="immersive-fab hidden" id="immersive-fab" aria-label="没入モード操作バー">
           <span class="immersive-esc-hint hidden" id="immersive-esc-hint">Esc でメニューへ戻れます</span>
+          <span class="pill rec-pill hidden" id="immersive-rec-pill" role="status">🔴 REC 00:00</span>
+          <button type="button" class="btn-fab btn-rec-toggle" id="btn-immersive-record" title="ステージ映像と音声を MP4/WebM で録画開始・停止します">🎥 録画</button>
           <button type="button" class="btn-stop immersive-stop" id="btn-immersive-stop" disabled>■ 停止</button>
           <button type="button" class="btn-fab" id="btn-immersive-log">📋 ログ</button>
           <button type="button" class="btn-fab" id="btn-immersive-edit">✏️ 編集</button>
@@ -399,6 +408,7 @@
           <button type="button" class="seg-btn" id="settings-tab-advanced" data-settings-tab="advanced" role="tab" aria-selected="false">🎭 マスコット・MCP</button>
           <button type="button" class="seg-btn" id="settings-tab-voice" data-settings-tab="voice" role="tab" aria-selected="false">🎙 ローカル音声</button>
           <button type="button" class="seg-btn" id="settings-tab-prompt" data-settings-tab="prompt" role="tab" aria-selected="false">💬 会話プロンプト</button>
+          <button type="button" class="seg-btn" id="settings-tab-recording" data-settings-tab="recording" role="tab" aria-selected="false">🎥 録画</button>
         </div>
       </div>
 
@@ -601,6 +611,46 @@
             </div>
           </div>
           <div class="irodori-status-box hidden" id="relay-prompt-status-box" role="status"></div>
+        </section>
+
+        <section class="settings-panel hidden" id="settings-panel-recording" aria-label="録画の画質と保存先設定">
+          <div class="card-h-row">
+            <span class="card-h">🎥 録画設定（画質・保存先）</span>
+            <span class="mcp-status-tag" id="recording-quality-badge">標準</span>
+          </div>
+          <div class="irodori-note">
+            通常画面や没入モードの「🎥 録画」ボタン（ウィンドウ全体そのまま録画）および自動録画に適用される画質と保存先を設定します。変更内容は<strong>次回の録画開始</strong>から反映されます（上限 2GB / 回）。
+          </div>
+
+          <label class="field-label">画質プリセット（H.264 High Profile 優先・30fps）</label>
+          <div class="seg-group" id="recording-quality-group" role="radiogroup" aria-label="録画画質プリセット">
+            <button type="button" class="seg-btn active" data-recording-quality="standard" role="radio" aria-checked="true">標準（軽量・既定）</button>
+            <button type="button" class="seg-btn" data-recording-quality="high" role="radio" aria-checked="false">高画質</button>
+            <button type="button" class="seg-btn" data-recording-quality="ultra" role="radio" aria-checked="false">超高画質</button>
+          </div>
+          <div class="irodori-note" id="recording-quality-desc">
+            標準（軽量）：4.5 Mbps（ウィンドウ録画）・目安 約 34 MB/分。長めの会議でも容量を抑えて保存できます。
+          </div>
+
+          <label class="field-label" for="recording-save-dir-input">録画ファイルの保存先フォルダ</label>
+          <div class="recording-dir-row">
+            <input
+              type="text"
+              id="recording-save-dir-input"
+              class="recording-dir-input"
+              placeholder="既定フォルダ（空欄で既定に戻ります）"
+            >
+            <button type="button" class="btn-mini" id="btn-pick-recording-dir" title="フォルダ選択ダイアログを開く">📂 参照</button>
+            <button type="button" class="btn-mini" id="btn-open-recording-dir" title="現在の録画保存先フォルダをエクスプローラーで開く">📁 開く</button>
+          </div>
+          <div class="relay-prompt-meta-row">
+            <span class="relay-prompt-char-count" id="recording-default-dir-hint">既定: %LOCALAPPDATA%\AIonStage\recordings</span>
+            <div class="relay-prompt-actions">
+              <button type="button" class="btn-mini" id="btn-reset-recording-dir">↺ 既定に戻す</button>
+              <button type="button" class="btn-primary" id="btn-save-recording-prefs">💾 保存</button>
+            </div>
+          </div>
+          <div class="irodori-status-box hidden" id="recording-prefs-status-box" role="status"></div>
         </section>
       </div>
     </div>
