@@ -9,7 +9,7 @@ Desktop Mascot（Muse / Gemini）や Codex / Claude Code / Antigravity など複
 - **公式サイト（紹介・デモ）**: https://mowthow-works.com/ai-on-stage/
 - **最新ダウンロード（Pre-release）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
 - **15分ベータテスター手順書**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
-- **ベータ版のフィードバック**: [ご意見・ご感想はこちら](https://muse.ai/s/ai-on-stage-xrxt73xzexfxgf8j/15ii6o2KaVzmz6L0R4zKfh9ASTUyCjDinV5G5xU_IdI)
+- **ベータ版のフィードバック**: [ご意見・ご感想はこちら（匿名フォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
 
 https://github.com/user-attachments/assets/e79f0603-9ae8-4b8a-906c-170f487f68c2
 
@@ -195,7 +195,7 @@ Windows では通常、`%LOCALAPPDATA%\AIonStage\threads` に保存されます�
 - 分かりにくい操作はありましたか？
 - どんな機能がほしいですか？
 
-[ご意見・ご感想はこちら](https://muse.ai/s/ai-on-stage-xrxt73xzexfxgf8j/15ii6o2KaVzmz6L0R4zKfh9ASTUyCjDinV5G5xU_IdI)
+[ご意見・ご感想はこちら（匿名フォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
 
 ---
 
@@ -249,3 +249,4 @@ npm run tauri:build
 
 - 本リポジトリ: [MIT License](LICENSE)
 - 同梱音声エンジン（`chibi-runtime` およびモデル）: Apache-2.0
+

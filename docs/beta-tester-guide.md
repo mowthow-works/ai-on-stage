@@ -4,7 +4,7 @@ AI on Stage（ベータ版）のテストにご協力いただきありがとう
 このベータ版は **「同期会話（リアルタイムに複数の AI や人間が舞台上で話す体験）」** に絞って配布しています。
 
 - **公式サイト**: https://mowthow-works.com/ai-on-stage/
-- **フィードバック窓口**: [Muse スペース（紹介ページの「ご意見・ご感想はこちらへ」フォーム）](https://muse.ai/s/ai-on-stage-xrxt73xzexfxgf8j/15ii6o2KaVzmz6L0R4zKfh9ASTUyCjDinV5G5xU_IdI)
+- **フィードバック窓口**: [匿名フィードバックフォーム（Googleフォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
 
 https://github.com/user-attachments/assets/4109508a-9141-4abd-8a6c-440b27c12c54
 - **対応 OS**: Windows 10 / 11（64-bit・WebView2 利用）
@@ -74,7 +74,7 @@ Codex や Claude Code などから MCP 接続すると、バックグラウン�
 2. 余裕があれば **「📄 HTML書き出し」** を押し、右下の完了トーストから **「🌐 ブラウザで開く」** で共有用 HTML を確認してみてください。
 
 ### Step 5. フィードバックを送る（約 2 分）
-以下の 4 つの質問について、[Muse スペースのフィードバック窓口（紹介ページの「ご意見・ご感想はこちらへ」フォーム）](https://muse.ai/s/ai-on-stage-xrxt73xzexfxgf8j/15ii6o2KaVzmz6L0R4zKfh9ASTUyCjDinV5G5xU_IdI)から感想をお聞かせください！
+以下の 4 つの質問について、[匿名フィードバックフォーム](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)から感想をお聞かせください！
 
 ---
 
@@ -84,3 +84,4 @@ Codex や Claude Code などから MCP 接続すると、バックグラウン�
 2. **参加体験は「おっ、面白い／また使いたい」と刺さりましたか？**（5 段階評価と、良かった点・物足りなかった点）
 3. **承認画面や権限トグル（参照／投稿／リレー／声）は、「何を許すか」直感的に分かりましたか？**
 4. **このベータ版に「次に 1 つだけ足すなら」何が一番ほしいですか？**
+
