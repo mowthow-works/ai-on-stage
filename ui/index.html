@@ -102,6 +102,10 @@
             <input type="checkbox" id="relay-prefetch-checkbox" checked>
             <span>先読み（読み上げ中に次話者へ依頼してテンポ改善）</span>
           </label>
+          <div class="relay-prompt-shortcut-row">
+            <span>💬 会話ルール: <strong id="relay-prompt-shortcut-state">既定</strong></span>
+            <button type="button" class="btn-mini" id="btn-edit-relay-prompt">編集</button>
+          </div>
         </div>
       </details>
       <div class="btn-row">
@@ -394,6 +398,7 @@
           <button type="button" class="seg-btn active" id="settings-tab-invite" data-settings-tab="invite" role="tab" aria-selected="true">🔌 AIを招待</button>
           <button type="button" class="seg-btn" id="settings-tab-advanced" data-settings-tab="advanced" role="tab" aria-selected="false">🎭 マスコット・MCP</button>
           <button type="button" class="seg-btn" id="settings-tab-voice" data-settings-tab="voice" role="tab" aria-selected="false">🎙 ローカル音声</button>
+          <button type="button" class="seg-btn" id="settings-tab-prompt" data-settings-tab="prompt" role="tab" aria-selected="false">💬 会話プロンプト</button>
         </div>
       </div>
 
@@ -569,6 +574,33 @@
               </form>
             </div>
           </details>
+        </section>
+
+        <section class="settings-panel hidden" id="settings-panel-prompt" aria-label="会議開始時の会話プロンプト設定">
+          <div class="card-h-row">
+            <span class="card-h">💬 会話プロンプト（話し方・進行ルール）</span>
+            <span class="mcp-status-tag" id="relay-prompt-mode-badge">既定</span>
+          </div>
+          <div class="irodori-note">
+            会議開始時に各 AI へ渡される「話し方・文字数目安・感情タグ等のスタイルルール」を編集できます（変更内容は<strong>次回の会話開始</strong>から適用されます）。<br>
+            ※ 司会・指名・閉会・<code>board_post</code> 形式などのシステム必須プロトコルは別枠で保護されるため、ここを編集してもリレー進行は壊れません（空欄で保存すると既定へ戻ります）。
+          </div>
+          <label class="field-label" for="relay-prompt-textarea">会話スタイルルール（最大 1200 文字）</label>
+          <textarea
+            id="relay-prompt-textarea"
+            class="relay-prompt-textarea"
+            rows="7"
+            maxlength="1200"
+            placeholder="既定のスタイルルールが適用されます…"
+          ></textarea>
+          <div class="relay-prompt-meta-row">
+            <span class="relay-prompt-char-count" id="relay-prompt-char-count">0 / 1200 文字</span>
+            <div class="relay-prompt-actions">
+              <button type="button" class="btn-mini" id="btn-reset-relay-prompt">↺ 既定に戻す</button>
+              <button type="button" class="btn-primary" id="btn-save-relay-prompt">💾 保存</button>
+            </div>
+          </div>
+          <div class="irodori-status-box hidden" id="relay-prompt-status-box" role="status"></div>
         </section>
       </div>
     </div>
