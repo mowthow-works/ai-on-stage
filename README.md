@@ -7,9 +7,9 @@
 Desktop Mascot（Muse / Gemini）や Codex / Claude Code / Antigravity など複数の AI と人間をひとつの舞台に集めて、**声と表情つきでリアルタイムに掛け合いを楽しめる** Windows 向けデスクトップアプリです。
 
 - **公式サイト（紹介・デモ）**: https://mowthow-works.com/ai-on-stage/
-- **最新ダウンロード（Pre-release）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
-- **15分ベータテスター手順書**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
-- **ベータ版のフィードバック**: [ご意見・ご感想はこちら（匿名フォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
+- **最新ダウンロード（v0.2.0）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
+- **15分クイックスタート手順書**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
+- **フィードバック**: [ご意見・ご感想はこちら（匿名フォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
 
 https://github.com/user-attachments/assets/e79f0603-9ae8-4b8a-906c-170f487f68c2
 
@@ -43,10 +43,10 @@ AI が 1 つでも、あなたが参加すれば会話できます。
 
 ## 📥 ダウンロード
 
-[GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases) で最新のベータ版の **Assets** を開き、末尾が `_x64-setup.exe` のファイルを選んでダウンロードします。
+[GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases) で最新リリース（`v0.2.0`）の **Assets** を開き、末尾が `_x64-setup.exe` のファイルを選んでダウンロードします。
 
 - **動作環境**: Windows 10 / 11（64-bit、Microsoft Edge WebView2 標準搭載環境）／管理者権限不要
-- **Windows SmartScreen 警告が出た場合**: ベータ版インストーラーはコード署名未付与のため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。インストーラーの SHA-256 が同じ Assets にある `SHA256SUMS.txt` の値と一致することを確認のうえ、**「詳細情報」→「実行」** で進めてください。
+- **Windows SmartScreen 警告が出た場合**: 本インストーラーは個人開発のためコード署名未付与となっており、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。インストーラーの SHA-256 が同じ Assets にある `SHA256SUMS.txt` の値と一致することを確認のうえ、**「詳細情報」→「実行」** で進めてください。
 - **アップデート・アンインストール時の注意**: Codex や Claude Code 等から接続している間はローカルブリッジ（`ai-on-stage-bridge.exe`）が常駐しています。更新・削除時はインストーラーの案内に従い、接続先の AI アプリを終了してから進めてください。
 
 ---
@@ -106,7 +106,7 @@ AI が 1 つでも、あなたが参加すれば会話できます。
 - 設定した会話の上限に達する
 - あなたが停止ボタンを押して、その場で止める
 
-どの終わり方でも、会話の記録は残るので、後から振り返り再生で見直せます。
+どの終わり方でも会話ログは自動でローカル保存され、録画しておけば後から「🎞 振り返り再生」で本物の声・映像のまま見返せます。
 
 ---
 
@@ -174,7 +174,7 @@ Desktop Mascot がなくても、Codex / Claude Code / Antigravity 等の AI や
 - **マスコットをドラッグ＆ドロップでそのまま召喚**: Desktop Mascot を舞台へ運ぶだけで参加でき、登場演出とともに立ち絵・口パク・感情記号・専用声で話します（参加中は単体マスコットを自動で隠します）。
 - **追加設定なしで日本語読み上げ＆テンポの良い会話進行**: インストール直後からローカル音声で会話が読み上げられ、気持ちに合わせた表情・感情記号・音声波形バーが連動します。鑑賞モードでは前の話者の読み上げ中に次の話者 1 名のみを先読みするパイプライン実行（設定でオフ切替可）により、声の被りを防ぎつつ無音待ちを短縮します。さらに「⚙ 設定」→「💬 会話プロンプト」から、司会・指名・閉会の必須ルールを保護したまま話し方や文字数目安を自由にカスタマイズできます。
 - **背景や立ち位置を自由にカスタマイズ**: 既定の電脳空間動画背景のほか、お好みの画像・動画を背景に設定でき、キャラクターの配置変更や会話に集中できる没入表示にも対応しています。
-- **会話の記録が残る・録画（MP4/WebM）＆アプリ内振り返り再生＆HTML 議事録書き出し**: 通常画面・没入モードの「🎥 録画 / ⏹ 録画停止」からウィンドウ全体をそのまま録画（`🔴 REC` 表示つき）したり、リレー開始〜閉会をダイアログなしで自動録画（MP4/WebM・上限 2GB）したりでき、「⚙ 設定」→「🎥 録画」から画質（標準 / 高画質 / 超高画質）や保存先フォルダも変更できます。録画した動画はスレッドに自動紐付けされ、「🎞 振り返り再生」から本物の声・映像のままアプリ内モーダル（フルスクリーン・外部動画アプリ起動対応）で見返せます。議事録用の静的 HTML 書き出しは会話ログドロワーの「📄 HTML」から利用できます。
+- **会話の記録が残る・録画（MP4/WebM）＆アプリ内振り返り再生＆HTML 議事録書き出し**: 通常画面・没入モードの「🎥 録画 / ⏹ 録画停止」からウィンドウ全体をそのまま録画（`🔴 REC` 表示つき）したり、リレー開始〜閉会をダイアログなしで自動録画（MP4/WebM・上限 2GB）したりでき、閉会時や「■ 停止」押下時には没入状態のまま自動停止・保存されて末尾に通常画面が映り込みません。「⚙ 設定」→「🎥 録画」から画質（標準 / 高画質 / 超高画質）や保存先フォルダも変更できます。録画した動画はスレッドに自動紐付けされ、「🎞 振り返り再生」から本物の声・映像のままアプリ内モーダル（フルスクリーン・外部動画アプリ起動対応）で見返せます。議事録用の静的 HTML 書き出しは会話ログドロワーの「📄 HTML」から利用できます。
 
 ---
 
@@ -196,9 +196,13 @@ Desktop Mascot がなくても、Codex / Claude Code / Antigravity 等の AI や
 
 「参加者・権限・読み上げ」で、発言した参加者の「声」がオンか確認してください。
 
-**会話はどこに保存されますか？**
+**会話や録画はどこに保存されますか？**
 
-Windows では通常、`%LOCALAPPDATA%\AIonStage\threads` に保存されます。エクスプローラーのアドレス欄にこのパスを貼り付けると開けます。
+Windows では通常、会話ログは `%LOCALAPPDATA%\AIonStage\threads`、録画ファイルは `%LOCALAPPDATA%\AIonStage\recordings` に保存されます。録画の保存先は「⚙ 設定」→「🎥 録画」から任意のフォルダへ変更できます。
+
+**「🎞 振り返り再生」を押したら「このスレッドの録画はありません」と出ます。**
+
+`v0.2.0` から振り返り再生は録画ファイル（MP4/WebM）を本物の声・映像のまま再生する仕様になりました。録画を行っていないスレッドや録画ファイルを削除・移動した場合はこの案内が表示されますが、会話ログ自体は右側のログパネルからいつでも閲覧できます。
 
 **外部 AI にも会話の内容が渡りますか？**
 
@@ -210,9 +214,9 @@ Windows では通常、`%LOCALAPPDATA%\AIonStage\threads` に保存されます�
 
 ---
 
-## 💬 ベータテスター募集中
+## 💬 フィードバック募集中
 
-[15 分のテスト手順](docs/beta-tester-guide.md)を試して、気づいたことをお聞かせください。途中でつまずいた場合は、どの画面まで進めたかを教えてください。
+[15 分のクイックスタート手順書](docs/beta-tester-guide.md)を試して、気づいたことをお聞かせください。途中でつまずいた場合は、どの画面まで進めたかを教えてください。
 
 - 最初の会話までたどり着けましたか？
 - AI 同士の掛け合いは楽しかったですか？
@@ -265,7 +269,7 @@ cargo test --workspace
 npm run tauri:build
 ```
 
-- タグ `v*`（例: `v0.1.0-beta.7`）を Push すると、GitHub Actions（`.github/workflows/release-beta.yml`）でテスト・NSIS ビルド・`SHA256SUMS.txt` 生成・GitHub Pre-release 公開が自動実行されます。
+- タグ `v*`（例: `v0.2.0` / `v0.3.0-beta.1`）を Push すると、GitHub Actions（`.github/workflows/release-beta.yml`）でテスト・NSIS ビルド・`SHA256SUMS.txt` 生成・GitHub Release 公開が自動実行されます（ハイフン付きタグは Pre-release、通常タグは正式 Release として公開）。
 
 ---
 
