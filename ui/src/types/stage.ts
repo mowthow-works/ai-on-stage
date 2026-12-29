@@ -437,6 +437,7 @@ export interface RelayRuntimeStatus {
   human_turn_id?: string | null;
   human_turn_is_moderator?: boolean;
   human_turn_targets?: RelayTurnTarget[];
+  prefetch_speaker_name?: string | null;
 }
 
 export interface NearbyMascotInfo {
