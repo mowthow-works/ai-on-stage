@@ -28,6 +28,16 @@
         </div>
       </div>
       <div class="participant-list" id="participant-list"></div>
+      <div class="bulk-leave-area hidden" id="bulk-leave-sidebar-area">
+        <button type="button" class="btn-mini btn-kick" id="btn-bulk-leave-sidebar" title="参加中の全 AI／マスコットを一括で舞台から退出させます（マスコットは単体へ安全復帰）">🚪 全員退出</button>
+        <div class="kick-confirm-bar hidden" id="bulk-leave-confirm-sidebar" role="alertdialog" aria-label="全員退出の確認">
+          <span id="bulk-leave-confirm-sidebar-text"></span>
+          <div class="kick-confirm-actions">
+            <button type="button" class="btn-kick-execute" id="btn-bulk-leave-confirm-sidebar">✓ 実行</button>
+            <button type="button" class="btn-mini" id="btn-bulk-leave-cancel-sidebar">キャンセル</button>
+          </div>
+        </div>
+      </div>
       <input type="file" id="custom-avatar-file-input" accept="image/png,image/webp,image/jpeg" class="hidden">
       <input type="file" id="ref-voice-wav-input" accept=".wav,audio/wav,audio/x-wav" class="hidden">
     </section>
@@ -465,6 +475,14 @@
             <span id="stop-banner-text"></span>
             <span class="stop-code" id="stop-banner-code"></span>
             <button type="button" class="btn-mini hidden" id="btn-close-stopped-thread">この会議を閉会する</button>
+            <button type="button" class="btn-mini btn-kick hidden" id="btn-bulk-leave-banner" title="参加中の全 AI／マスコットを一括で舞台から退出させます（マスコットは単体へ安全復帰）">🚪 参加者を全員退出</button>
+            <div class="kick-confirm-bar hidden" id="bulk-leave-confirm-banner" role="alertdialog" aria-label="全員退出の確認">
+              <span id="bulk-leave-confirm-banner-text"></span>
+              <div class="kick-confirm-actions">
+                <button type="button" class="btn-kick-execute" id="btn-bulk-leave-confirm-banner">✓ 実行</button>
+                <button type="button" class="btn-mini" id="btn-bulk-leave-cancel-banner">キャンセル</button>
+              </div>
+            </div>
           </div>
           <div class="notice-banner hidden" id="notice-banner"></div>
         </section>

@@ -504,6 +504,48 @@ async fn release_stage_participation_lease(
     }
 }
 
+/// 舞台参加リースの解除を試みる（一括退出用）。
+/// - リース未保持の場合は `Ok(false)`
+/// - `leave` 成功時はリースを削除・自動更新タスクを停止して `Ok(true)`
+/// - `leave` がタイムアウト・通信エラー等で失敗した場合はリースを削除せず `Err(理由)` を返し、
+///   呼び出し側でその参加者をリストに残して再試行できるようにする（Muse レビュー要件）。
+async fn try_release_stage_participation_lease(
+    stage_leases: &Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
+    participant_id: &str,
+) -> Result<bool, String> {
+    let target = stage_leases.lock().ok().and_then(|map| {
+        map.get(participant_id)
+            .map(|e| (e.lease_id.clone(), e.adapter.clone()))
+    });
+    let Some((lease_id, adapter)) = target else {
+        return Ok(false);
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.stage_participation(
+            "leave",
+            Some(&lease_id),
+            DEFAULT_STAGE_LEASE_TTL_SECS,
+            "AI on Stage",
+        ),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            if let Some(entry) = stage_leases
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(participant_id))
+            {
+                let _ = entry.stop_tx.send(true);
+            }
+            Ok(true)
+        }
+        Ok(Err(e)) => Err(format!("単体復帰（leave）に失敗しました: {}", e)),
+        Err(_) => Err("単体復帰（leave）がタイムアウトしました（3秒）".to_string()),
+    }
+}
+
 /// 舞台参加リース対応マスコットの生存を厳密な `renew(lease_id)` で確認する。
 /// マスコット側でトレイ手動復帰・別セッション上書き・連携OFF等が起きていた場合は、
 /// 自動再 enter せずリースを終了して UI へ `🔓 単体復帰中` を通知し、二重発話防止のため Err を返す。
@@ -692,6 +734,216 @@ async fn kick_participant(
         "kicked": true,
         "thread_id": target_thread_id,
     }))
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BulkLeaveFailure {
+    pub participant_id: String,
+    pub display_name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkLeaveResult {
+    pub departed_count: usize,
+    pub departed_ids: Vec<String>,
+    pub departed_names: Vec<String>,
+    pub failed: Vec<BulkLeaveFailure>,
+}
+
+/// 一括退出の実行可否ガード（会議進行中および閉会読み上げ中・再生中は拒否する）。
+fn check_bulk_leave_allowed(relay_running: bool, audio_idle: bool) -> Result<(), String> {
+    if relay_running {
+        return Err(
+            "リレー会話が進行中のため一括退出できません。停止または閉会完了後に実行してください"
+                .to_string(),
+        );
+    }
+    if !audio_idle {
+        return Err(
+            "読み上げ再生中（閉会読み上げ待ちを含む）のため一括退出できません。読み上げ完了後または停止後に実行してください"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 一括退出の対象となる外部 AI（Agent）およびマスコット（Mascot）のみ抽出する。
+/// 人間（Human）およびデモ参加者（LocalDemo）は対象外。
+fn collect_bulk_leave_targets(reg: &ParticipantRegistry) -> Vec<Participant> {
+    reg.list()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.client_kind,
+                stage_participants::ClientKind::Agent | stage_participants::ClientKind::Mascot
+            )
+        })
+        .collect()
+}
+
+/// 会議終了後（閉会後・停止中・読み上げ完了後）に、参加中の全 AI／マスコットを一括で舞台から退出させる。
+/// - マスコットは舞台参加リースを解除して単体表示へ安全復帰させたうえで舞台リストから外す（`persist_token=true` の接続設定は残す）。
+/// - 単体復帰に失敗したマスコットは舞台リストへ残して再試行可能とし、他の参加者の退出処理は続行する。
+#[tauri::command]
+async fn leave_all_participants(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<BulkLeaveResult, String> {
+    check_bulk_leave_allowed(state.relay.is_running(), state.audio.is_idle())?;
+
+    let targets = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        collect_bulk_leave_targets(&reg)
+    };
+
+    if targets.is_empty() {
+        return Ok(BulkLeaveResult {
+            departed_count: 0,
+            departed_ids: Vec::new(),
+            departed_names: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
+
+    let target_thread_id = thread_id
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            state
+                .store
+                .list_threads(None)
+                .first()
+                .map(|t| t.thread_id.clone())
+        });
+
+    let mut departed_ids = Vec::new();
+    let mut departed_names = Vec::new();
+    let mut failed = Vec::new();
+    let mut had_mascot_adapter = false;
+
+    for target in targets {
+        let pid = target.participant_id.clone();
+
+        // マスコットの場合はまず舞台参加リースを安全解除（失敗したらリストに残して次へ進む）
+        if target.client_kind == stage_participants::ClientKind::Mascot {
+            match try_release_stage_participation_lease(&state.stage_leases, &pid).await {
+                Ok(released) => {
+                    if released {
+                        let _ = app.emit(
+                            "stage:mascot_lease_changed",
+                            json!({
+                                "participant_id": pid,
+                                "active": false,
+                                "reason": "bulk_leave_after_close",
+                            }),
+                        );
+                    }
+                }
+                Err(reason) => {
+                    failed.push(BulkLeaveFailure {
+                        participant_id: pid,
+                        display_name: target.display_name,
+                        reason,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let removed = {
+            let Ok(mut reg) = state.registry.lock() else {
+                failed.push(BulkLeaveFailure {
+                    participant_id: pid,
+                    display_name: target.display_name,
+                    reason: "registry lock poisoned".to_string(),
+                });
+                continue;
+            };
+            reg.remove_participant(&pid)
+        };
+        let Some(departed) = removed else {
+            continue;
+        };
+
+        if let Ok(mut stashed) = state.stashed_mascot_permissions.lock() {
+            stashed.remove(&departed.participant_id);
+        }
+
+        state.turn_hub.cancel_participant(
+            &departed.participant_id,
+            "session_closed",
+            "会議終了により舞台から一括退出されました",
+        );
+
+        state
+            .avatar_cache
+            .remove_participant_cache(&departed.participant_id);
+        cleanup_participant_ephemeral_voices(
+            &app,
+            &state.voice_prefs,
+            &participant_voice_pref_key(&departed),
+        );
+
+        if let Ok(mut adp) = state.adapters.lock() {
+            if let Some(m) = adp.get_mascot_adapter(&departed.participant_id) {
+                had_mascot_adapter = true;
+                if !m.config.persist_token {
+                    adp.remove(&departed.participant_id);
+                    let _ = adp.save_persisted_adapters(&default_adapters_path());
+                }
+            } else {
+                adp.remove(&departed.participant_id);
+            }
+        }
+
+        if let Some(tid) = target_thread_id.as_deref() {
+            let _ = state.store.append_presence(
+                tid,
+                &departed.participant_id,
+                &departed.display_name,
+                "left",
+                "offline",
+            );
+        }
+
+        let _ = app.emit(
+            "stage:participant_left",
+            json!({
+                "participant_id": departed.participant_id,
+                "display_name": departed.display_name,
+                "kicked": false,
+                "bulk_leave": true,
+            }),
+        );
+
+        departed_ids.push(departed.participant_id);
+        departed_names.push(departed.display_name);
+    }
+
+    if had_mascot_adapter {
+        let _ = app.emit(
+            "stage:mascot_adapters_updated",
+            state
+                .adapters
+                .lock()
+                .map(|a| a.list_mascot_public_info())
+                .unwrap_or_default(),
+        );
+    }
+
+    Ok(BulkLeaveResult {
+        departed_count: departed_ids.len(),
+        departed_ids,
+        departed_names,
+        failed,
+    })
 }
 
 fn resolve_bridge_setup_info() -> BridgeSetupInfo {
@@ -3920,6 +4172,7 @@ pub fn run() {
             discover_nearby_mascots,
             summon_discovered_mascot,
             kick_participant,
+            leave_all_participants,
             parse_stage_manifest_text,
             release_mascot_stage_lease,
             refresh_mascot_profile,
@@ -4199,5 +4452,36 @@ mod tests {
             ),
             LeaseRenewAction::Lost("user_restored_from_tray".to_string())
         );
+    }
+
+    #[test]
+    fn bulk_leave_guard_blocks_relay_and_speech_and_selects_only_ai_and_mascots() {
+        // 実行中・読み上げ中は両方とも fail-closed で拒否
+        assert!(check_bulk_leave_allowed(true, true).is_err());
+        assert!(check_bulk_leave_allowed(false, false).is_err());
+        assert!(check_bulk_leave_allowed(true, false).is_err());
+        assert!(check_bulk_leave_allowed(false, true).is_ok());
+
+        // 対象抽出は Agent と Mascot のみ（Human / LocalDemo は除外）
+        let mut reg = ParticipantRegistry::new();
+        reg.register_human_participant(HUMAN_HOST_PARTICIPANT_ID, "あなた");
+        reg.register_local_participant("p_demo", "ミオ", ParticipantManifest::default());
+        reg.register_mascot_participant(Some("m_muse"), "Muse", ParticipantManifest::default());
+        let agent = reg
+            .register_external_hello(
+                "0.2",
+                "Codex",
+                stage_participants::ClientKind::Agent,
+                ParticipantManifest::default(),
+            )
+            .unwrap();
+
+        let targets = collect_bulk_leave_targets(&reg);
+        let ids: Vec<String> = targets.into_iter().map(|p| p.participant_id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"m_muse".to_string()));
+        assert!(ids.contains(&agent.participant_id));
+        assert!(!ids.contains(&HUMAN_HOST_PARTICIPANT_ID.to_string()));
+        assert!(!ids.contains(&"p_demo".to_string()));
     }
 }
