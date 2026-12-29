@@ -1830,6 +1830,7 @@ function syncAutoImmersiveState(): void {
     sessionStarted,
     speechStillActive,
     hasDraftOrFocus: hasActiveDraftOrFocus(),
+    recordingActive: stageRecorder.isRecording(),
   });
   state.immersiveDismissedForSession = decision.nextDismissedForSession;
   if (decision.changed) {
@@ -1903,6 +1904,9 @@ function setLiveSpeechDisplay(
 }
 
 async function stopStageAction(): Promise<void> {
+  if (stageRecorder.isRecording()) {
+    await stopAndSaveStageRecording(false);
+  }
   if (state.replay.active) {
     exitReplayMode();
   }
@@ -1913,9 +1917,6 @@ async function stopStageAction(): Promise<void> {
     });
   } catch (err) {
     showNotice(String(err));
-  }
-  if (stageRecorder.isRecording() && stageRecorder.currentMode() !== "window") {
-    await stopAndSaveStageRecording(false);
   }
 }
 
@@ -4075,7 +4076,13 @@ function renderTopbarStatus(): void {
   const relayRunning = state.relayStatus.running;
   const replayRunning = state.replay.active;
   const hasPosts = Boolean(state.currentThread && state.currentThread.posts.length > 0);
-  const active = relayRunning || state.demoRunning || isSpeaking || hasQueued || replayRunning;
+  const active =
+    relayRunning ||
+    state.demoRunning ||
+    isSpeaking ||
+    hasQueued ||
+    replayRunning ||
+    stageRecorder.isRecording();
 
   els.btnStop.disabled = !active;
   els.btnImmersiveStop.disabled = !active;
@@ -4723,6 +4730,9 @@ function updateRecPill(active: boolean, elapsedSecs = 0): void {
   els.btnImmersiveRecord.textContent = btnText;
   els.btnImmersiveRecord.classList.toggle("is-recording", active);
   els.btnImmersiveRecord.setAttribute("aria-pressed", String(active));
+  els.btnImmersiveRecord.title = active
+    ? "没入状態のまま録画を停止・保存します（録画確定後に通常画面へ戻ります）"
+    : "没入状態のままウィンドウ全体を MP4/WebM で録画開始します";
 }
 
 const stageRecorder = new StageRecorder({
@@ -4769,6 +4779,7 @@ async function toggleManualWindowRecording(): Promise<void> {
   } catch (err) {
     updateRecPill(false);
     renderTopbarStatus();
+    syncAutoImmersiveState();
     if (err instanceof RecordingCancelledError) {
       showNotice("録画をキャンセルしました");
     } else {
@@ -4844,6 +4855,9 @@ async function stopAndSaveStageRecording(discard = false): Promise<void> {
     updateRecPill(false);
     renderTopbarStatus();
     showNotice(`録画の保存に失敗しました: ${String(err)}`);
+  } finally {
+    // 映像トラック停止・録画確定後（または失敗時）に、保留していた自動没入解除を反映する（Issue #53）
+    syncAutoImmersiveState();
   }
 }
 
@@ -8211,7 +8225,7 @@ async function subscribeTauriEvents(): Promise<void> {
       state.currentThread.stopped = ev.payload;
       renderThreadDetail();
     }
-    if (stageRecorder.currentMode() === "live") {
+    if (stageRecorder.currentMode() === "live" || stageRecorder.currentMode() === "window") {
       void stopAndSaveStageRecording(false);
     }
   });
