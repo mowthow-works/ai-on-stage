@@ -361,6 +361,59 @@ describe("Issue #4 scene helpers (luminance, speech display, drawer, replay scen
     });
   });
 
+  it("holds auto-immersive exit while recording is active and exits once recording stops (Issue #53)", () => {
+    // 最終発話が終わっても録画中は没入を維持し、通常画面の映り込みを防ぐ
+    const heldWhileRecording = computeAutoImmersiveTransition({
+      immersiveMode: true,
+      immersiveAutoEntered: true,
+      dismissedForSession: false,
+      sessionStarted: false,
+      speechStillActive: false,
+      hasDraftOrFocus: false,
+      recordingActive: true,
+    });
+    expect(heldWhileRecording).toEqual({
+      nextImmersiveMode: true,
+      nextAutoEntered: true,
+      nextDismissedForSession: false,
+      changed: false,
+    });
+
+    // 録画停止完了後に syncAutoImmersiveState が走ると通常画面へ戻る
+    const exitedAfterStop = computeAutoImmersiveTransition({
+      immersiveMode: true,
+      immersiveAutoEntered: true,
+      dismissedForSession: false,
+      sessionStarted: false,
+      speechStillActive: false,
+      hasDraftOrFocus: false,
+      recordingActive: false,
+    });
+    expect(exitedAfterStop).toEqual({
+      nextImmersiveMode: false,
+      nextAutoEntered: false,
+      nextDismissedForSession: false,
+      changed: true,
+    });
+
+    // 通常画面で録画を続けている利用者はそのまま通常画面を維持する
+    const stayNormalWhileRecording = computeAutoImmersiveTransition({
+      immersiveMode: false,
+      immersiveAutoEntered: false,
+      dismissedForSession: true,
+      sessionStarted: false,
+      speechStillActive: false,
+      hasDraftOrFocus: false,
+      recordingActive: true,
+    });
+    expect(stayNormalWhileRecording).toEqual({
+      nextImmersiveMode: false,
+      nextAutoEntered: false,
+      nextDismissedForSession: false,
+      changed: false,
+    });
+  });
+
   it("resolves cast free placement with name fallback, clamps off-screen coords, snaps, aligns, and detects log dock zones", () => {
     const trio = [
       { participant_id: "p_mio", display_name: "ミオ" },
