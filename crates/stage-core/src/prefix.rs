@@ -112,9 +112,35 @@ pub struct BroadcastPostSnippet {
     pub body: String,
 }
 
-/// Issue #17（v0.2 Phase 2）司会制＋ブロードキャスト未読まとめ配信用プロンプト生成。
-/// - 司会（Moderator）には調停・指名・閉会ルールを明示説明し、残り 5 ターン以下になった終盤のみ進行目安を段階通知する。
-/// - 一般参加者にはブロードキャスト未読発言をまとめて渡し、指名なし時は自動で司会へ順番が戻ることを案内する。
+/// ユーザーがカスタマイズ可能なリレー会話スタイルルールの上限文字数。
+pub const MAX_CUSTOM_RELAY_STYLE_PROMPT_CHARS: usize = 1200;
+
+/// リレー会話開始時に各 AI へ渡される既定の話し方・スタイルルール（システム必須プロトコルとは分離）。
+pub const DEFAULT_RELAY_STYLE_PROMPT: &str = "\
+- 1発言は2〜4文（目安150文字以内）でテンポよく簡潔に話してください。箇条書き・見出し・番号リスト・「[選択肢]」や「次はどれにしますか？」「以下の候補から選んでください」等の提案メニュー・定型フッターは一切付けず、会話のセリフ本文のみを返してください。\n\
+- 感情タグ（[happy] / [gentle] / [serious] / [surprised] / [sad] / [neutral]）を文頭や気持ちが変わる文頭に自然に混ぜて使えます。";
+
+/// カスタム会話スタイルプロンプトを検証・正規化する。
+/// - 改行を `\n` に統一し前後空白を除去する。
+/// - 空欄の場合は `Ok(None)`（既定プロンプトへフォールバック）。
+/// - `MAX_CUSTOM_RELAY_STYLE_PROMPT_CHARS` 超過時はエラーを返す。
+pub fn normalize_custom_relay_style_prompt(raw: &str) -> Result<Option<String>, String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_CUSTOM_RELAY_STYLE_PROMPT_CHARS {
+        return Err(format!(
+            "会話プロンプトは最大 {} 文字以内で入力してください（現在 {} 文字）",
+            MAX_CUSTOM_RELAY_STYLE_PROMPT_CHARS, char_count
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Issue #17（v0.2 Phase 2）司会制＋ブロードキャスト未読まとめ配信用プロンプト生成（既定スタイル版）。
 #[allow(clippy::too_many_arguments)]
 pub fn build_moderated_relay_prompt(
     recipient_name: &str,
@@ -128,6 +154,39 @@ pub fn build_moderated_relay_prompt(
     max_rounds: u32,
     remaining_turns: u32,
     supports_structured_routing: bool,
+) -> String {
+    build_moderated_relay_prompt_with_style(
+        recipient_name,
+        is_moderator,
+        moderator_name,
+        available_targets,
+        topic,
+        unread_posts,
+        is_first_for_recipient,
+        round,
+        max_rounds,
+        remaining_turns,
+        supports_structured_routing,
+        None,
+    )
+}
+
+/// Issue #42：システム必須プロトコル制約（司会・指名・閉会・未読配信）を保護したうえで、
+/// ユーザー編集可能な会話スタイルルール（`custom_style_prompt`）を差し込んでプロンプトを生成する。
+#[allow(clippy::too_many_arguments)]
+pub fn build_moderated_relay_prompt_with_style(
+    recipient_name: &str,
+    is_moderator: bool,
+    moderator_name: &str,
+    available_targets: &[(String, String)],
+    topic: &str,
+    unread_posts: &[BroadcastPostSnippet],
+    is_first_for_recipient: bool,
+    round: u32,
+    max_rounds: u32,
+    remaining_turns: u32,
+    supports_structured_routing: bool,
+    custom_style_prompt: Option<&str>,
 ) -> String {
     let mut s = String::new();
 
@@ -184,12 +243,12 @@ pub fn build_moderated_relay_prompt(
             }
         }
 
-        s.push_str(
-            "- 1発言は2〜4文（目安150文字以内）でテンポよく簡潔に話してください。箇条書き・見出し・番号リスト・「[選択肢]」や「次はどれにしますか？」「以下の候補から選んでください」等の提案メニュー・定型フッターは一切付けず、会話のセリフ本文のみを返してください。\n\
-- 感情タグ（[happy] / [gentle] / [serious] / [surprised] / [sad] / [neutral]）を文頭や気持ちが変わる文頭に自然に混ぜて使えます。\n\
-\n\
-【お題】\n",
-        );
+        let effective_style = custom_style_prompt
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(DEFAULT_RELAY_STYLE_PROMPT);
+        s.push_str(effective_style);
+        s.push_str("\n\n【お題】\n");
         s.push_str(topic);
     }
 
@@ -500,5 +559,42 @@ mod tests {
         assert!(part.contains("自動的に司会（Alice）へ順番が戻ります"));
         assert!(part.contains("#1 Alice（p_alice）: Bobさん意見をどうぞ"));
         assert!(!part.contains("【進行目安】"));
+    }
+
+    #[test]
+    fn custom_relay_style_prompt_normalizes_protects_protocol_and_enforces_limit() {
+        // 1. 空欄・空白のみは None（既定へフォールバック）
+        assert_eq!(normalize_custom_relay_style_prompt("   \r\n\t  ").unwrap(), None);
+
+        // 2. 改行正規化＆前後空白除去
+        let norm = normalize_custom_relay_style_prompt("  関西弁で話して\r\n短めに！  ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(norm, "関西弁で話して\n短めに！");
+
+        // 3. 上限超過はエラー
+        let over = "あ".repeat(MAX_CUSTOM_RELAY_STYLE_PROMPT_CHARS + 1);
+        assert!(normalize_custom_relay_style_prompt(&over).is_err());
+
+        // 4. カスタム差し込み時も司会・指名・閉会プロトコル制約は保護される
+        let prompt = build_moderated_relay_prompt_with_style(
+            "Alice",
+            true,
+            "Alice",
+            &[("p_bob".to_string(), "Bob".to_string())],
+            "テストお題",
+            &[],
+            true,
+            1,
+            10,
+            20,
+            true,
+            Some(&norm),
+        );
+        assert!(prompt.contains("関西弁で話して\n短めに！"));
+        assert!(prompt.contains("action: \"continue\""));
+        assert!(prompt.contains("action: \"close\""));
+        assert!(prompt.contains("【お題】\nテストお題"));
+        assert!(!prompt.contains("1発言は2〜4文（目安150文字以内）"));
     }
 }

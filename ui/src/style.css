@@ -3508,12 +3508,30 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   background: #b91c1c;
 }
 
-/* 右下非破壊入室ポップアップ（権限プリセット＋詳細トグル） */
+.bulk-leave-area {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bulk-leave-area > .btn-kick {
+  align-self: flex-end;
+}
+
+.stop-banner .kick-confirm-bar {
+  width: 100%;
+  margin-top: 6px;
+}
+
+/* 右下非破壊入室ポップアップ（権限プリセット＋詳細トグル・設定モーダルより前面に表示） */
 .join-toast-stack {
   position: fixed;
   right: 18px;
   bottom: 18px;
-  z-index: 48;
+  z-index: 70;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -4083,4 +4101,279 @@ textarea.post-input {
 .nearby-muted-hint {
   font-size: 11px;
   color: var(--text-sub);
+}
+
+/* Issue #43: サイドバー整理（設定モーダル・エンプティステート・承認待ちバッジ・接続ステータス） */
+.btn-open-settings {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(100, 116, 139, 0.35);
+  font-weight: 600;
+}
+
+.btn-open-settings:hover {
+  background: rgba(37, 99, 235, 0.1);
+  border-color: rgba(37, 99, 235, 0.4);
+  color: #1d4ed8;
+}
+
+.btn-invite-mini {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.btn-invite-mini:hover {
+  background: #dbeafe;
+}
+
+.btn-pending-badge {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+  font-weight: 700;
+  animation: pendingBadgePulse 2s ease-in-out infinite;
+}
+
+.btn-pending-badge:hover {
+  background: #fde68a;
+}
+
+@keyframes pendingBadgePulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.35); }
+  50% { box-shadow: 0 0 0 4px rgba(245, 158, 11, 0); }
+}
+
+.participant-connection-status {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.invite-empty-state {
+  margin-top: 8px;
+  padding: 12px 10px;
+  border-radius: 10px;
+  border: 1.5px dashed #93c5fd;
+  background: linear-gradient(180deg, #f8fbff 0%, #eff6ff 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: center;
+}
+
+.invite-empty-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #1e3a8a;
+}
+
+.invite-empty-sub {
+  font-size: 11px;
+  color: #475569;
+  line-height: 1.45;
+}
+
+.settings-modal {
+  max-width: 680px;
+  max-height: 86vh;
+}
+
+.settings-tab-bar {
+  padding: 10px 18px 0;
+  display: flex;
+  align-items: center;
+}
+
+.settings-modal-body {
+  padding: 14px 18px 20px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-panel.hidden {
+  display: none;
+}
+
+/* Issue #42: 会話プロンプト設定タブ＆上限設定内ショートカット */
+.relay-prompt-shortcut-row {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.relay-prompt-textarea {
+  width: 100%;
+  min-height: 150px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.relay-prompt-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.relay-prompt-char-count {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.relay-prompt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Issue #51: 録画中 REC ピル・録画開始/停止ボタン */
+.rec-pill {
+  background: #fee2e2;
+  border-color: #ef4444;
+  color: #b91c1c;
+  font-weight: 700;
+  animation: recPulse 1.4s ease-in-out infinite;
+}
+
+.btn-rec-toggle.is-recording {
+  background: #dc2626 !important;
+  border-color: #b91c1c !important;
+  color: #ffffff !important;
+  font-weight: 700;
+}
+
+.btn-rec-toggle.is-recording:hover {
+  background: #b91c1c !important;
+}
+
+.recording-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.recording-dir-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--ink);
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.recording-dir-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.log-drawer-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.recording-replay-modal {
+  width: min(1100px, 94vw);
+  max-height: 92vh;
+}
+
+.recording-replay-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.recording-replay-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: #f8fafc;
+  font-size: 12px;
+}
+
+.recording-replay-meta {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.recording-replay-stage {
+  padding: 16px;
+  background: #0f172a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 360px;
+  flex: 1;
+  overflow: auto;
+}
+
+.recording-replay-video {
+  width: 100%;
+  max-height: 72vh;
+  border-radius: 10px;
+  background: #000;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.recording-replay-empty {
+  text-align: center;
+  color: #e2e8f0;
+  max-width: 520px;
+  padding: 36px 20px;
+}
+
+.recording-replay-empty-icon {
+  font-size: 40px;
+  margin-bottom: 10px;
+}
+
+.recording-replay-empty-title {
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.recording-replay-empty-desc {
+  font-size: 13px;
+  line-height: 1.65;
+  color: #94a3b8;
+}
+
+@keyframes recPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
 }

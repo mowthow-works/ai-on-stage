@@ -5,19 +5,21 @@
 //! - `can_relay == true` かつアダプタ接続済みの参加者配列から動的に Prefix テーブルを構築し、開始前に一意性を検証する。
 //! - 各ターン送信前および次宛先決定時に `can_relay`・`presence != Offline`・アダプタ生存を再検査し、変化があれば安全停止する。
 //! - 送信結果不明時は `possible_sent = true` とし絶対自動再送しない。
+//! - 先読みパイプライン（深さ 1）の保留返答はメモリ上に最大 1 件のみ保持し、前話者の読み上げ完了前に停止またはアプリ異常終了した場合は JSONL 未確定のまま破棄される（非再送原則を維持）。
 //! - 終了理由 8 分類を画面と JSONL へ確実に残す。
 
 use crate::adapter::{
     AdapterSendFailure, AdapterStore, ParticipantAdapter, MCP_REPLY_TOTAL_TIMEOUT_SECS,
 };
 use crate::turn_hub::{
-    PullTurnHub, PullTurnPrompt, PullTurnRecentPost, PullTurnTarget, TurnRoutingDirective,
+    PullTurnHub, PullTurnPrompt, PullTurnRecentPost, PullTurnTarget, TurnCommitOutcome,
+    TurnRoutingDirective,
 };
 use crate::{ClientKind, Participant, ParticipantRegistry, PresenceState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stage_core::prefix::{
-    build_moderated_relay_prompt, parse_relay_reply, validate_unique_prefix_targets,
+    build_moderated_relay_prompt_with_style, parse_relay_reply, validate_unique_prefix_targets,
     BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
 };
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
@@ -52,6 +54,8 @@ pub struct RelayRuntimeStatus {
     pub human_turn_is_moderator: bool,
     #[serde(default)]
     pub human_turn_targets: Vec<PullTurnTarget>,
+    #[serde(default)]
+    pub prefetch_speaker_name: Option<String>,
 }
 
 impl Default for RelayRuntimeStatus {
@@ -73,6 +77,7 @@ impl Default for RelayRuntimeStatus {
             human_turn_id: None,
             human_turn_is_moderator: false,
             human_turn_targets: Vec::new(),
+            prefetch_speaker_name: None,
         }
     }
 }
@@ -116,6 +121,8 @@ pub struct RelayCoordinator {
     pre_turn_guard: Arc<Mutex<Option<PreTurnLeaseGuard>>>,
     speech_waiter: Arc<Mutex<Option<SpeechIdleWaiter>>>,
     wait_for_speech: Arc<AtomicBool>,
+    prefetch_next_speaker: Arc<AtomicBool>,
+    custom_style_prompt: Arc<Mutex<Option<String>>>,
     moderator_grace_cfg: Arc<Mutex<(u64, u64)>>,
     sink: RelayEventSink,
 }
@@ -158,6 +165,8 @@ impl RelayCoordinator {
             pre_turn_guard: Arc::new(Mutex::new(None)),
             speech_waiter: Arc::new(Mutex::new(None)),
             wait_for_speech: Arc::new(AtomicBool::new(true)),
+            prefetch_next_speaker: Arc::new(AtomicBool::new(true)),
+            custom_style_prompt: Arc::new(Mutex::new(None)),
             moderator_grace_cfg: Arc::new(Mutex::new((30, 90))),
             sink,
         })
@@ -188,6 +197,16 @@ impl RelayCoordinator {
 
     pub fn set_wait_for_speech(&self, enabled: bool) {
         self.wait_for_speech.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_prefetch_next_speaker(&self, enabled: bool) {
+        self.prefetch_next_speaker.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_custom_style_prompt(&self, prompt: Option<String>) {
+        if let Ok(mut slot) = self.custom_style_prompt.lock() {
+            *slot = prompt;
+        }
     }
 
     pub fn status(&self) -> RelayRuntimeStatus {
@@ -294,6 +313,7 @@ impl RelayCoordinator {
             rt.cooldown_remaining_secs = None;
             rt.waiting_elapsed_secs = None;
             rt.last_stop_reason = None;
+            rt.prefetch_speaker_name = None;
             (self.sink)(RelayEvent::Status(rt.clone()));
         }
 
@@ -405,6 +425,529 @@ impl RelayCoordinator {
             .collect()
     }
 
+    /// 最終発言（司会閉会・ターン上限・合図なし終了）の読み上げ完了を待つ。
+    /// 待機中に停止ボタンが押されても、すでに確定した終了理由（例: `moderator_closed`）は呼び出し側で維持する。
+    async fn wait_final_speech_if_needed(
+        &self,
+        recipient: &Participant,
+        phase: &str,
+        stop_rx: &watch::Receiver<bool>,
+    ) {
+        if !self.wait_for_speech.load(Ordering::Relaxed) || !recipient.permissions.tts_enabled {
+            return;
+        }
+        let waiter_opt = self.speech_waiter.lock().ok().and_then(|g| g.clone());
+        let Some(waiter) = waiter_opt else {
+            return;
+        };
+        self.emit_status_update(|rt| {
+            rt.phase = phase.to_string();
+            rt.active_speaker = Some(recipient.participant_id.clone());
+            rt.active_speaker_name = Some(recipient.display_name.clone());
+            rt.prefetch_speaker_name = None;
+            rt.waiting_elapsed_secs = None;
+            rt.cooldown_remaining_secs = None;
+        });
+        let _ = waiter(stop_rx.clone()).await;
+    }
+
+    /// 1 ターン分の適格性検査・クールダウン・プロンプト生成・返答取得を実行する。
+    /// `is_prefetch == true` の場合は UI の `active_speaker` / `phase` を上書きせず、
+    /// `PullTurn` の返答は即 ACK（`TurnCommitOutcome::QueuedForSpeech`）してメモリ上に 1 件保留する。
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_turn_for_speaker(
+        self: &Arc<Self>,
+        thread_id: &str,
+        topic: &str,
+        moderator_id: &str,
+        moderator_name: &str,
+        speaker_id: &str,
+        turn_idx: u32,
+        round: u32,
+        max_rounds: u32,
+        max_turns: u32,
+        seen_res: u32,
+        is_first: bool,
+        is_prefetch: bool,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> Result<FetchedTurn, TurnFetchError> {
+        if *stop_rx.borrow() {
+            return Err(TurnFetchError::Stop {
+                reason: StopReason::HumanStop,
+                sub_reason: Some("user_stopped".to_string()),
+                possible_sent: false,
+                detail: "停止ボタンによりリレー会話を停止しました".to_string(),
+                send_failed_record: None,
+            });
+        }
+
+        // 先読み時は司会の生存も検査し、一時オフラインのみ通常ターン側の復帰猶予へ委譲する
+        if is_prefetch {
+            if let Err((reason, sub, _detail)) = self.check_participant_still_eligible(moderator_id) {
+                if sub == "participant_offline" {
+                    return Err(TurnFetchError::DeferToNormalTurn);
+                }
+                return Err(TurnFetchError::Stop {
+                    reason,
+                    sub_reason: Some("moderator_unavailable".to_string()),
+                    possible_sent: false,
+                    detail: format!(
+                        "司会「{}」が離脱（オフライン・退出または権限解除）したため安全停止しました。別の司会を選んで再開してください",
+                        moderator_name
+                    ),
+                    send_failed_record: None,
+                });
+            }
+        }
+
+        // 対象話者の権限・presence・アダプタ生存を再チェック
+        let (recipient, adapter) = match self.check_participant_still_eligible(speaker_id) {
+            Ok(v) => v,
+            Err((reason, sub, detail)) => {
+                return Err(TurnFetchError::Stop {
+                    reason,
+                    sub_reason: Some(sub.to_string()),
+                    possible_sent: false,
+                    detail,
+                    send_failed_record: None,
+                });
+            }
+        };
+
+        let is_human_turn = recipient.client_kind == ClientKind::Human;
+        // 人間の番は前話者の読み上げ完了後に入力欄を開く（先読みしない）
+        if is_prefetch && is_human_turn {
+            return Err(TurnFetchError::DeferToNormalTurn);
+        }
+
+        // 舞台参加リース対応マスコットは送信直前にも厳密生存確認
+        if adapter
+            .mascot_adapter()
+            .map(|m| m.config.supports_stage_participation)
+            .unwrap_or(false)
+        {
+            let guard_opt = self.pre_turn_guard.lock().ok().and_then(|g| g.clone());
+            if let Some(guard) = guard_opt {
+                if let Err(detail) = guard(recipient.participant_id.clone()).await {
+                    return Err(TurnFetchError::Stop {
+                        reason: StopReason::HumanStop,
+                        sub_reason: Some("mascot_manual_restore".to_string()),
+                        possible_sent: false,
+                        detail,
+                        send_failed_record: None,
+                    });
+                }
+            }
+        }
+
+        // ターン間レート制御クールダウン（人間ターンは待機なし、AI ターンは 1 秒刻み更新＆停止即応）
+        let initial_wait = if is_human_turn {
+            Duration::ZERO
+        } else {
+            self.pacer
+                .lock()
+                .map(|mut p| p.compute_wait(speaker_id, Instant::now(), self.pacer_config))
+                .unwrap_or(Duration::ZERO)
+        };
+        if !initial_wait.is_zero() {
+            let deadline = Instant::now() + initial_wait;
+            let mut stopped_in_cd = false;
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                if !is_prefetch {
+                    let rem_secs = (rem.as_millis() as u64).div_ceil(1000).max(1);
+                    self.emit_status_update(|rt| {
+                        rt.active_speaker = Some(recipient.participant_id.clone());
+                        rt.active_speaker_name = Some(recipient.display_name.clone());
+                        rt.prefetch_speaker_name = None;
+                        rt.phase = "cooldown".to_string();
+                        rt.current_round = round;
+                        rt.cooldown_remaining_secs = Some(rem_secs);
+                        rt.waiting_elapsed_secs = None;
+                    });
+                }
+                let step = rem.min(Duration::from_secs(1));
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop_flag(&mut stop_rx) => {
+                        stopped_in_cd = true;
+                        break;
+                    }
+                    _ = tokio::time::sleep(step) => {}
+                }
+            }
+            if stopped_in_cd {
+                return Err(TurnFetchError::Stop {
+                    reason: StopReason::HumanStop,
+                    sub_reason: Some("stopped_during_cooldown".to_string()),
+                    possible_sent: false,
+                    detail: "送信クールダウン待機中に停止ボタンで停止しました".to_string(),
+                    send_failed_record: None,
+                });
+            }
+        }
+
+        let targets_now = self.current_prefix_targets();
+        let prefix_targets: Vec<PrefixTarget> =
+            targets_now.iter().map(|(_, _, pt)| pt.clone()).collect();
+        let other_targets: Vec<(String, String)> = targets_now
+            .iter()
+            .filter(|(pid, _, _)| pid != &recipient.participant_id)
+            .map(|(pid, name, _)| (pid.clone(), name.clone()))
+            .collect();
+
+        if other_targets.is_empty() {
+            return Err(TurnFetchError::Stop {
+                reason: StopReason::HostError,
+                sub_reason: Some("no_relay_partner".to_string()),
+                possible_sent: false,
+                detail: "返信可能な相手参加者が不在になったため安全停止しました".to_string(),
+                send_failed_record: None,
+            });
+        }
+
+        let is_moderator = recipient.participant_id == moderator_id;
+        let supports_structured_routing = matches!(&adapter, ParticipantAdapter::PullTurn(_));
+        let remaining_turns = max_turns.saturating_sub(turn_idx);
+
+        // ブロードキャスト未読発言まとめ取得（前回この参加者が読んだ連番より後の全員の有効発言・最大直近20件）
+        let (all_recent_posts, unread_pull_posts, latest_res_no) = self
+            .store
+            .load_thread(thread_id)
+            .map(|d| {
+                let active: Vec<_> = d
+                    .posts
+                    .into_iter()
+                    .filter(|post| !post.retracted)
+                    .collect();
+                let latest = active.last().map(|p| p.res_no).unwrap_or(0);
+                let r_start = active.len().saturating_sub(10);
+                let recent: Vec<PullTurnRecentPost> = active[r_start..]
+                    .iter()
+                    .map(|post| PullTurnRecentPost {
+                        res_no: post.res_no,
+                        post_id: post.post_id.clone(),
+                        speaker: post.speaker.clone(),
+                        speaker_name: post.speaker_name.clone(),
+                        body: post.body.clone(),
+                        created_at: post.created_at.clone(),
+                    })
+                    .collect();
+                let unread_all: Vec<PullTurnRecentPost> = active
+                    .iter()
+                    .filter(|post| post.res_no > seen_res)
+                    .map(|post| PullTurnRecentPost {
+                        res_no: post.res_no,
+                        post_id: post.post_id.clone(),
+                        speaker: post.speaker.clone(),
+                        speaker_name: post.speaker_name.clone(),
+                        body: post.body.clone(),
+                        created_at: post.created_at.clone(),
+                    })
+                    .collect();
+                let u_start = unread_all.len().saturating_sub(20);
+                (recent, unread_all[u_start..].to_vec(), latest)
+            })
+            .unwrap_or_default();
+
+        let unread_snippets: Vec<BroadcastPostSnippet> = unread_pull_posts
+            .iter()
+            .map(|p| BroadcastPostSnippet {
+                res_no: p.res_no,
+                speaker: p.speaker.clone(),
+                speaker_name: p.speaker_name.clone(),
+                body: p.body.clone(),
+            })
+            .collect();
+
+        let custom_style = self
+            .custom_style_prompt
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let prompt = build_moderated_relay_prompt_with_style(
+            &recipient.display_name,
+            is_moderator,
+            moderator_name,
+            &other_targets,
+            topic,
+            &unread_snippets,
+            is_first,
+            round,
+            max_rounds,
+            remaining_turns,
+            supports_structured_routing,
+            custom_style.as_deref(),
+        );
+
+        // 送信前に保守的にレート履歴記録
+        if let Ok(mut p) = self.pacer.lock() {
+            p.record_send(&recipient.participant_id, Instant::now());
+        }
+
+        let available_pull_targets: Vec<PullTurnTarget> = other_targets
+            .iter()
+            .map(|(pid, name)| PullTurnTarget {
+                participant_id: pid.clone(),
+                display_name: name.clone(),
+                reply_prefix: format!("{}に返信して", name),
+            })
+            .collect();
+        let human_turn_id = if is_human_turn {
+            Some(PullTurnHub::new_turn_id())
+        } else {
+            None
+        };
+
+        let mut timer_cleanup: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
+        if !is_prefetch {
+            self.emit_status_update(|rt| {
+                rt.active_speaker = Some(recipient.participant_id.clone());
+                rt.active_speaker_name = Some(recipient.display_name.clone());
+                rt.prefetch_speaker_name = None;
+                rt.phase = if is_human_turn {
+                    "waiting_human".to_string()
+                } else {
+                    "waiting_reply".to_string()
+                };
+                rt.current_round = round;
+                rt.cooldown_remaining_secs = None;
+                rt.waiting_elapsed_secs = Some(0);
+                rt.human_turn_active = is_human_turn;
+                rt.human_turn_id = human_turn_id.clone();
+                rt.human_turn_is_moderator = is_human_turn && is_moderator;
+                rt.human_turn_targets = if is_human_turn {
+                    available_pull_targets.clone()
+                } else {
+                    Vec::new()
+                };
+            });
+
+            // 返信待ち経過秒数を 1 秒ごとに UI へ通知する裏タスク（人間ターン中は指名先候補も最新メンバーへ動的同期）
+            let (elapsed_done_tx, mut elapsed_done_rx) = watch::channel(false);
+            let coord_timer = Arc::clone(self);
+            let self_pid_timer = recipient.participant_id.clone();
+            let wait_started = Instant::now();
+            let timer_handle = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tokio::select! {
+                        _ = elapsed_done_rx.changed() => break,
+                        _ = tick.tick() => {
+                            let secs = wait_started.elapsed().as_secs();
+                            let refreshed_targets: Option<Vec<PullTurnTarget>> = if is_human_turn {
+                                Some(
+                                    coord_timer
+                                        .current_prefix_targets()
+                                        .into_iter()
+                                        .filter(|(pid, _, _)| pid != &self_pid_timer)
+                                        .map(|(pid, name, _)| PullTurnTarget {
+                                            participant_id: pid,
+                                            reply_prefix: format!("{}に返信して", name),
+                                            display_name: name,
+                                        })
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            };
+                            coord_timer.emit_status_update(|rt| {
+                                if rt.phase == "waiting_reply" || rt.phase == "waiting_human" {
+                                    rt.waiting_elapsed_secs = Some(secs);
+                                    if let Some(ref targets) = refreshed_targets {
+                                        rt.human_turn_targets = targets.clone();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            timer_cleanup = Some((elapsed_done_tx, timer_handle));
+        }
+
+        let mut pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<TurnCommitOutcome, String>>> =
+            None;
+        let mut pull_routing = TurnRoutingDirective::default();
+        let pull_turn_id = human_turn_id
+            .clone()
+            .unwrap_or_else(PullTurnHub::new_turn_id);
+
+        let reply_res = match &adapter {
+            ParticipantAdapter::MascotMcp(m) => {
+                let supports_wake = recipient
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "wake_session");
+                m.send_and_get_reply(&prompt, stop_rx.clone(), supports_wake)
+                    .await
+            }
+            ParticipantAdapter::PullTurn(p) => {
+                let turn_prompt = PullTurnPrompt {
+                    turn_id: pull_turn_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    topic: topic.to_string(),
+                    round,
+                    max_rounds,
+                    prompt: prompt.clone(),
+                    available_targets: available_pull_targets.clone(),
+                    recent_posts: all_recent_posts,
+                    is_moderator,
+                    moderator_id: moderator_id.to_string(),
+                    moderator_name: moderator_name.to_string(),
+                    remaining_turns,
+                    unread_posts: unread_pull_posts,
+                    latest_res_no,
+                };
+                let total_timeout = if is_human_turn {
+                    None
+                } else {
+                    Some(Duration::from_secs(MCP_REPLY_TOTAL_TIMEOUT_SECS))
+                };
+                match self
+                    .turn_hub
+                    .dispatch_and_await_reply_opt_timeout(
+                        &p.participant_id,
+                        &p.display_name,
+                        turn_prompt,
+                        total_timeout,
+                        stop_rx.clone(),
+                    )
+                    .await
+                {
+                    Ok((raw, routing, tx)) => {
+                        pull_routing = routing;
+                        if is_prefetch {
+                            // 先読み時は受理（保留）と確定を明確に分離し、board_post 呼び出し元へ即 ACK を返す
+                            let _ = tx.send(Ok(TurnCommitOutcome::QueuedForSpeech {
+                                turn_id: pull_turn_id.clone(),
+                            }));
+                        } else {
+                            pull_result_tx = Some(tx);
+                        }
+                        Ok(raw)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            ParticipantAdapter::LocalDemo(d) => {
+                // 3人以上でも全員に順番が回るようラウンドロビンで次の参加者を指名する
+                let next_partner = if turn_idx + 1 >= max_turns {
+                    None
+                } else {
+                    let my_pos = targets_now
+                        .iter()
+                        .position(|(pid, _, _)| pid == &recipient.participant_id)
+                        .unwrap_or(0);
+                    let next_pos = (my_pos + 1) % targets_now.len();
+                    targets_now
+                        .get(next_pos)
+                        .filter(|(pid, _, _)| pid != &recipient.participant_id)
+                        .map(|(_, name, _)| name.as_str())
+                        .or_else(|| other_targets.first().map(|(_, n)| n.as_str()))
+                };
+                d.generate_reply(next_partner, topic, round, max_rounds, stop_rx.clone())
+                    .await
+            }
+        };
+
+        if let Some((tx, handle)) = timer_cleanup {
+            let _ = tx.send(true);
+            handle.abort();
+        }
+
+        if is_human_turn && !is_prefetch {
+            self.emit_status_update(|rt| {
+                rt.human_turn_active = false;
+                rt.human_turn_id = None;
+                rt.human_turn_is_moderator = false;
+                rt.human_turn_targets.clear();
+            });
+        }
+
+        let reply_text = match reply_res {
+            Ok(t) => t,
+            Err(AdapterSendFailure::UserStopped) => {
+                return Err(TurnFetchError::Stop {
+                    reason: StopReason::HumanStop,
+                    sub_reason: Some("user_stopped".to_string()),
+                    possible_sent: false,
+                    detail: "停止ボタンによりリレー会話を停止しました".to_string(),
+                    send_failed_record: None,
+                });
+            }
+            Err(AdapterSendFailure::UserStoppedDuringSend { target_name }) => {
+                let sub = if is_prefetch {
+                    "prefetch_stopped_during_send"
+                } else {
+                    "stopped_during_send"
+                };
+                let detail = if is_prefetch {
+                    format!(
+                        "{} への先読み送信／返信待ち中に停止したため破棄しました（相手へ送信済みの可能性があります・自動再送しません）",
+                        target_name
+                    )
+                } else {
+                    format!(
+                        "{} への送信／返信待ち中に停止しました（相手へ送信済みの可能性があります・自動再送しません）",
+                        target_name
+                    )
+                };
+                return Err(TurnFetchError::Stop {
+                    reason: StopReason::HumanStop,
+                    sub_reason: Some(sub.to_string()),
+                    possible_sent: true,
+                    detail: detail.clone(),
+                    send_failed_record: Some((
+                        recipient.participant_id.clone(),
+                        StopReason::HumanStop,
+                        Some(sub),
+                        true,
+                        detail,
+                        round,
+                    )),
+                });
+            }
+            Err(AdapterSendFailure::Classified {
+                reason,
+                sub_reason,
+                possible_sent,
+                detail,
+            }) => {
+                return Err(TurnFetchError::Stop {
+                    reason,
+                    sub_reason: sub_reason.map(|s| s.to_string()),
+                    possible_sent,
+                    detail: detail.clone(),
+                    send_failed_record: Some((
+                        recipient.participant_id.clone(),
+                        reason,
+                        sub_reason,
+                        possible_sent,
+                        detail,
+                        round,
+                    )),
+                });
+            }
+        };
+
+        Ok(FetchedTurn {
+            recipient,
+            adapter,
+            is_human_turn,
+            is_moderator,
+            prefix_targets,
+            other_targets,
+            reply_text,
+            pull_routing,
+            pull_result_tx,
+        })
+    }
+
     async fn run_loop(
         self: Arc<Self>,
         thread_id: String,
@@ -445,6 +988,9 @@ impl RelayCoordinator {
             max_rounds, max_turns
         );
 
+        // 先読み深さ 1 の厳格保留スロット（最大 1 件のみ保持）
+        let mut prefetched_next: Option<(String, Result<FetchedTurn, TurnFetchError>)> = None;
+
         for turn_idx in 0..max_turns {
             if *stop_rx.borrow() {
                 final_reason = StopReason::HumanStop;
@@ -455,461 +1001,178 @@ impl RelayCoordinator {
             }
 
             let round = (turn_idx / turns_per_round) + 1;
-            let remaining_turns = max_turns.saturating_sub(turn_idx);
 
-            // Muse レビュー案A＋Issue #35：
-            // 司会が明示退出・権限解除・アダプタ切断された場合は即時安全停止する。
-            // 一時的な Offline のみ TTL 相当（最大 30 秒、累計上限 90 秒）だけ復帰猶予を設け、復帰すれば続行する。
-            if let Err((reason, sub, _detail)) = self.check_participant_still_eligible(&moderator_id)
-            {
-                let mut recovered = false;
-                if sub == "participant_offline"
-                    && moderator_grace_used_total_secs < moderator_offline_grace_total_secs
-                {
-                    let remaining_budget =
-                        moderator_offline_grace_total_secs - moderator_grace_used_total_secs;
-                    let grace_secs = moderator_offline_grace_secs.min(remaining_budget);
-                    for elapsed in 0..grace_secs {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                        self.emit_status_update(|rt| {
-                            rt.phase = "waiting_moderator_reconnect".to_string();
-                            rt.cooldown_remaining_secs = Some(grace_secs.saturating_sub(elapsed));
-                            rt.active_speaker = Some(moderator_id.clone());
-                            rt.active_speaker_name = Some(moderator_name.clone());
-                        });
-                        tokio::select! {
-                            _ = stop_rx.changed() => {
-                                if *stop_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        }
-                        moderator_grace_used_total_secs =
-                            moderator_grace_used_total_secs.saturating_add(1);
-                        match self.check_participant_still_eligible(&moderator_id) {
-                            Ok(_) => {
-                                recovered = true;
-                                self.emit_status_update(|rt| {
-                                    rt.phase = "sending".to_string();
-                                    rt.cooldown_remaining_secs = None;
-                                });
-                                break;
-                            }
-                            Err((_, "participant_offline", _)) => continue,
-                            Err(_) => break,
-                        }
-                    }
-                }
-                if !recovered {
-                    final_reason = if *stop_rx.borrow() {
-                        StopReason::HumanStop
-                    } else {
-                        reason
-                    };
-                    final_sub = Some(if *stop_rx.borrow() {
-                        "user_stopped".to_string()
-                    } else {
-                        "moderator_unavailable".to_string()
-                    });
-                    final_possible_sent = false;
-                    final_detail = if *stop_rx.borrow() {
-                        "停止ボタンによりリレー会話を停止しました".to_string()
-                    } else {
-                        format!(
-                            "司会「{}」が離脱（オフライン・退出または権限解除）したため安全停止しました。別の司会を選んで再開してください",
-                            moderator_name
-                        )
-                    };
-                    break;
-                }
-            }
-
-            // リレー中の現発言者の権限・presence・アダプタ生存を再チェック
-            let (recipient, adapter) = match self.check_participant_still_eligible(&current_speaker_id) {
-                Ok(v) => v,
-                Err((reason, sub, detail)) => {
-                    final_reason = reason;
-                    final_sub = Some(sub.to_string());
-                    final_possible_sent = false;
-                    final_detail = detail;
-                    break;
-                }
+            // 前話者の TTS 再生中に先読み完了していた保留スロットがあれば消費する
+            let fetched_res = match prefetched_next.take() {
+                Some((pid, res)) if pid == current_speaker_id => match res {
+                    Err(TurnFetchError::DeferToNormalTurn) => None,
+                    other => Some(other),
+                },
+                _ => None,
             };
 
-            // 舞台参加リース対応マスコットは送信直前にも厳密生存確認（リレー途中のトレイ手動復帰による二重発話を防止）
-            if adapter
-                .mascot_adapter()
-                .map(|m| m.config.supports_stage_participation)
-                .unwrap_or(false)
-            {
-                let guard_opt = self.pre_turn_guard.lock().ok().and_then(|g| g.clone());
-                if let Some(guard) = guard_opt {
-                    if let Err(detail) = guard(recipient.participant_id.clone()).await {
-                        final_reason = StopReason::HumanStop;
-                        final_sub = Some("mascot_manual_restore".to_string());
-                        final_possible_sent = false;
-                        final_detail = detail;
-                        break;
-                    }
+            let fetched = match fetched_res {
+                Some(Ok(f)) => {
+                    introduced.insert(f.recipient.participant_id.clone(), true);
+                    f
                 }
-            }
-
-            // ターン間レート制御クールダウン（人間ターンは待機なし、AI ターンは 1 秒刻み更新＆停止即応）
-            let is_human_turn = recipient.client_kind == ClientKind::Human;
-            let initial_wait = if is_human_turn {
-                Duration::ZERO
-            } else {
-                self.pacer
-                    .lock()
-                    .map(|mut p| p.compute_wait(&current_speaker_id, Instant::now(), self.pacer_config))
-                    .unwrap_or(Duration::ZERO)
-            };
-            if !initial_wait.is_zero() {
-                let deadline = Instant::now() + initial_wait;
-                let mut stopped_in_cd = false;
-                loop {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let rem_secs = (rem.as_millis() as u64).div_ceil(1000).max(1);
-                    self.emit_status_update(|rt| {
-                        rt.active_speaker = Some(recipient.participant_id.clone());
-                        rt.active_speaker_name = Some(recipient.display_name.clone());
-                        rt.phase = "cooldown".to_string();
-                        rt.current_round = round;
-                        rt.cooldown_remaining_secs = Some(rem_secs);
-                        rt.waiting_elapsed_secs = None;
-                    });
-                    let step = rem.min(Duration::from_secs(1));
-                    tokio::select! {
-                        biased;
-                        _ = wait_for_stop_flag(&mut stop_rx) => {
-                            stopped_in_cd = true;
-                            break;
-                        }
-                        _ = tokio::time::sleep(step) => {}
-                    }
-                }
-                if stopped_in_cd {
-                    final_reason = StopReason::HumanStop;
-                    final_sub = Some("stopped_during_cooldown".to_string());
-                    final_possible_sent = false;
-                    final_detail = "送信クールダウン待機中に停止ボタンで停止しました".to_string();
-                    break;
-                }
-            }
-
-            let targets_now = self.current_prefix_targets();
-            let mut prefix_targets: Vec<PrefixTarget> =
-                targets_now.iter().map(|(_, _, pt)| pt.clone()).collect();
-            let mut other_targets: Vec<(String, String)> = targets_now
-                .iter()
-                .filter(|(pid, _, _)| pid != &recipient.participant_id)
-                .map(|(pid, name, _)| (pid.clone(), name.clone()))
-                .collect();
-
-            if other_targets.is_empty() {
-                final_reason = StopReason::HostError;
-                final_sub = Some("no_relay_partner".to_string());
-                final_possible_sent = false;
-                final_detail = "返信可能な相手参加者が不在になったため安全停止しました".to_string();
-                break;
-            }
-
-            let is_moderator = recipient.participant_id == moderator_id;
-            let is_first = !introduced.get(&recipient.participant_id).copied().unwrap_or(false);
-            let supports_structured_routing = matches!(&adapter, ParticipantAdapter::PullTurn(_));
-
-            // ブロードキャスト未読発言まとめ取得（前回この参加者が読んだ連番より後の全員の有効発言・最大直近20件）
-            let seen_res = last_seen_res_no
-                .get(&recipient.participant_id)
-                .copied()
-                .unwrap_or(0);
-            let (all_recent_posts, unread_pull_posts, latest_res_no) = self
-                .store
-                .load_thread(&thread_id)
-                .map(|d| {
-                    let active: Vec<_> = d
-                        .posts
-                        .into_iter()
-                        .filter(|post| !post.retracted)
-                        .collect();
-                    let latest = active.last().map(|p| p.res_no).unwrap_or(0);
-                    let r_start = active.len().saturating_sub(10);
-                    let recent: Vec<PullTurnRecentPost> = active[r_start..]
-                        .iter()
-                        .map(|post| PullTurnRecentPost {
-                            res_no: post.res_no,
-                            post_id: post.post_id.clone(),
-                            speaker: post.speaker.clone(),
-                            speaker_name: post.speaker_name.clone(),
-                            body: post.body.clone(),
-                            created_at: post.created_at.clone(),
-                        })
-                        .collect();
-                    let unread_all: Vec<PullTurnRecentPost> = active
-                        .iter()
-                        .filter(|post| post.res_no > seen_res)
-                        .map(|post| PullTurnRecentPost {
-                            res_no: post.res_no,
-                            post_id: post.post_id.clone(),
-                            speaker: post.speaker.clone(),
-                            speaker_name: post.speaker_name.clone(),
-                            body: post.body.clone(),
-                            created_at: post.created_at.clone(),
-                        })
-                        .collect();
-                    let u_start = unread_all.len().saturating_sub(20);
-                    (recent, unread_all[u_start..].to_vec(), latest)
-                })
-                .unwrap_or_default();
-
-            let unread_snippets: Vec<BroadcastPostSnippet> = unread_pull_posts
-                .iter()
-                .map(|p| BroadcastPostSnippet {
-                    res_no: p.res_no,
-                    speaker: p.speaker.clone(),
-                    speaker_name: p.speaker_name.clone(),
-                    body: p.body.clone(),
-                })
-                .collect();
-
-            let prompt = build_moderated_relay_prompt(
-                &recipient.display_name,
-                is_moderator,
-                &moderator_name,
-                &other_targets,
-                &topic,
-                &unread_snippets,
-                is_first,
-                round,
-                max_rounds,
-                remaining_turns,
-                supports_structured_routing,
-            );
-            introduced.insert(recipient.participant_id.clone(), true);
-
-            // 送信前に保守的にレート履歴記録
-            if let Ok(mut p) = self.pacer.lock() {
-                p.record_send(&recipient.participant_id, Instant::now());
-            }
-
-            let available_pull_targets: Vec<PullTurnTarget> = other_targets
-                .iter()
-                .map(|(pid, name)| PullTurnTarget {
-                    participant_id: pid.clone(),
-                    display_name: name.clone(),
-                    reply_prefix: format!("{}に返信して", name),
-                })
-                .collect();
-            let human_turn_id = if is_human_turn {
-                Some(PullTurnHub::new_turn_id())
-            } else {
-                None
-            };
-
-            self.emit_status_update(|rt| {
-                rt.active_speaker = Some(recipient.participant_id.clone());
-                rt.active_speaker_name = Some(recipient.display_name.clone());
-                rt.phase = if is_human_turn {
-                    "waiting_human".to_string()
-                } else {
-                    "waiting_reply".to_string()
-                };
-                rt.current_round = round;
-                rt.cooldown_remaining_secs = None;
-                rt.waiting_elapsed_secs = Some(0);
-                rt.human_turn_active = is_human_turn;
-                rt.human_turn_id = human_turn_id.clone();
-                rt.human_turn_is_moderator = is_human_turn && is_moderator;
-                rt.human_turn_targets = if is_human_turn {
-                    available_pull_targets.clone()
-                } else {
-                    Vec::new()
-                };
-            });
-
-            // 返信待ち経過秒数を 1 秒ごとに UI へ通知する裏タスク（人間ターン中は指名先候補も最新メンバーへ動的同期）
-            let (elapsed_done_tx, mut elapsed_done_rx) = watch::channel(false);
-            let coord_timer = Arc::clone(&self);
-            let self_pid_timer = recipient.participant_id.clone();
-            let wait_started = Instant::now();
-            let timer_handle = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(1));
-                loop {
-                    tokio::select! {
-                        _ = elapsed_done_rx.changed() => break,
-                        _ = tick.tick() => {
-                            let secs = wait_started.elapsed().as_secs();
-                            let refreshed_targets: Option<Vec<PullTurnTarget>> = if is_human_turn {
-                                Some(
-                                    coord_timer
-                                        .current_prefix_targets()
-                                        .into_iter()
-                                        .filter(|(pid, _, _)| pid != &self_pid_timer)
-                                        .map(|(pid, name, _)| PullTurnTarget {
-                                            participant_id: pid,
-                                            reply_prefix: format!("{}に返信して", name),
-                                            display_name: name,
-                                        })
-                                        .collect(),
-                                )
-                            } else {
-                                None
-                            };
-                            coord_timer.emit_status_update(|rt| {
-                                if rt.phase == "waiting_reply" || rt.phase == "waiting_human" {
-                                    rt.waiting_elapsed_secs = Some(secs);
-                                    if let Some(ref targets) = refreshed_targets {
-                                        rt.human_turn_targets = targets.clone();
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-
-            let mut pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<PostRecord, String>>> =
-                None;
-            let mut pull_routing = TurnRoutingDirective::default();
-
-            let reply_res = match &adapter {
-                ParticipantAdapter::MascotMcp(m) => {
-                    let supports_wake = recipient.manifest.capabilities.iter().any(|cap| cap == "wake_session");
-                    m.send_and_get_reply(&prompt, stop_rx.clone(), supports_wake).await
-                }
-                ParticipantAdapter::PullTurn(p) => {
-                    let turn_prompt = PullTurnPrompt {
-                        turn_id: human_turn_id
-                            .clone()
-                            .unwrap_or_else(PullTurnHub::new_turn_id),
-                        thread_id: thread_id.clone(),
-                        topic: topic.clone(),
-                        round,
-                        max_rounds,
-                        prompt: prompt.clone(),
-                        available_targets: available_pull_targets.clone(),
-                        recent_posts: all_recent_posts,
-                        is_moderator,
-                        moderator_id: moderator_id.clone(),
-                        moderator_name: moderator_name.clone(),
-                        remaining_turns,
-                        unread_posts: unread_pull_posts,
-                        latest_res_no,
-                    };
-                    let total_timeout = if is_human_turn {
-                        None
-                    } else {
-                        Some(Duration::from_secs(MCP_REPLY_TOTAL_TIMEOUT_SECS))
-                    };
-                    match self
-                        .turn_hub
-                        .dispatch_and_await_reply_opt_timeout(
-                            &p.participant_id,
-                            &p.display_name,
-                            turn_prompt,
-                            total_timeout,
-                            stop_rx.clone(),
-                        )
-                        .await
-                    {
-                        Ok((raw, routing, tx)) => {
-                            pull_routing = routing;
-                            pull_result_tx = Some(tx);
-                            Ok(raw)
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                ParticipantAdapter::LocalDemo(d) => {
-                    // 3人以上でも全員に順番が回るようラウンドロビンで次の参加者を指名する
-                    let next_partner = if turn_idx + 1 >= max_turns {
-                        None
-                    } else {
-                        let my_pos = targets_now
-                            .iter()
-                            .position(|(pid, _, _)| pid == &recipient.participant_id)
-                            .unwrap_or(0);
-                        let next_pos = (my_pos + 1) % targets_now.len();
-                        targets_now
-                            .get(next_pos)
-                            .filter(|(pid, _, _)| pid != &recipient.participant_id)
-                            .map(|(_, name, _)| name.as_str())
-                            .or_else(|| other_targets.first().map(|(_, n)| n.as_str()))
-                    };
-                    d.generate_reply(next_partner, &topic, round, max_rounds, stop_rx.clone())
-                        .await
-                }
-            };
-
-            let _ = elapsed_done_tx.send(true);
-            timer_handle.abort();
-
-            if is_human_turn {
-                self.emit_status_update(|rt| {
-                    rt.human_turn_active = false;
-                    rt.human_turn_id = None;
-                    rt.human_turn_is_moderator = false;
-                    rt.human_turn_targets.clear();
-                });
-            }
-
-            let reply_text = match reply_res {
-                Ok(t) => t,
-                Err(AdapterSendFailure::UserStopped) => {
-                    final_reason = StopReason::HumanStop;
-                    final_sub = Some("user_stopped".to_string());
-                    final_possible_sent = false;
-                    final_detail = "停止ボタンによりリレー会話を停止しました".to_string();
-                    break;
-                }
-                Err(AdapterSendFailure::UserStoppedDuringSend { target_name }) => {
-                    let detail = format!(
-                        "{} への送信／返信待ち中に停止しました（相手へ送信済みの可能性があります・自動再送しません）",
-                        target_name
-                    );
-                    let _ = self.store.append_send_failed(
-                        &thread_id,
-                        &recipient.participant_id,
-                        StopReason::HumanStop,
-                        Some("stopped_during_send"),
-                        true,
-                        &detail,
-                        round,
-                    );
-                    final_reason = StopReason::HumanStop;
-                    final_sub = Some("stopped_during_send".to_string());
-                    final_possible_sent = true;
-                    final_detail = detail;
-                    break;
-                }
-                Err(AdapterSendFailure::Classified {
+                Some(Err(TurnFetchError::Stop {
                     reason,
                     sub_reason,
                     possible_sent,
                     detail,
-                }) => {
-                    let _ = self.store.append_send_failed(
-                        &thread_id,
-                        &recipient.participant_id,
-                        reason,
-                        sub_reason,
-                        possible_sent,
-                        &detail,
-                        round,
-                    );
+                    send_failed_record,
+                })) => {
+                    if let Some((pid, r, sub, ps, det, rnd)) = send_failed_record {
+                        let _ = self
+                            .store
+                            .append_send_failed(&thread_id, &pid, r, sub, ps, &det, rnd);
+                    }
                     final_reason = reason;
-                    final_sub = sub_reason.map(|s| s.to_string());
+                    final_sub = sub_reason;
                     final_possible_sent = possible_sent;
                     final_detail = detail;
                     break;
                 }
+                Some(Err(TurnFetchError::DeferToNormalTurn)) | None => {
+                    // Muse レビュー案A＋Issue #35：
+                    // 司会が明示退出・権限解除・アダプタ切断された場合は即時安全停止する。
+                    // 一時的な Offline のみ TTL 相当（最大 30 秒、累計上限 90 秒）だけ復帰猶予を設け、復帰すれば続行する。
+                    if let Err((reason, sub, _detail)) =
+                        self.check_participant_still_eligible(&moderator_id)
+                    {
+                        let mut recovered = false;
+                        if sub == "participant_offline"
+                            && moderator_grace_used_total_secs < moderator_offline_grace_total_secs
+                        {
+                            let remaining_budget =
+                                moderator_offline_grace_total_secs - moderator_grace_used_total_secs;
+                            let grace_secs = moderator_offline_grace_secs.min(remaining_budget);
+                            for elapsed in 0..grace_secs {
+                                if *stop_rx.borrow() {
+                                    break;
+                                }
+                                self.emit_status_update(|rt| {
+                                    rt.phase = "waiting_moderator_reconnect".to_string();
+                                    rt.cooldown_remaining_secs =
+                                        Some(grace_secs.saturating_sub(elapsed));
+                                    rt.active_speaker = Some(moderator_id.clone());
+                                    rt.active_speaker_name = Some(moderator_name.clone());
+                                    rt.prefetch_speaker_name = None;
+                                });
+                                tokio::select! {
+                                    _ = stop_rx.changed() => {
+                                        if *stop_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                }
+                                moderator_grace_used_total_secs =
+                                    moderator_grace_used_total_secs.saturating_add(1);
+                                match self.check_participant_still_eligible(&moderator_id) {
+                                    Ok(_) => {
+                                        recovered = true;
+                                        self.emit_status_update(|rt| {
+                                            rt.phase = "sending".to_string();
+                                            rt.cooldown_remaining_secs = None;
+                                        });
+                                        break;
+                                    }
+                                    Err((_, "participant_offline", _)) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        if !recovered {
+                            final_reason = if *stop_rx.borrow() {
+                                StopReason::HumanStop
+                            } else {
+                                reason
+                            };
+                            final_sub = Some(if *stop_rx.borrow() {
+                                "user_stopped".to_string()
+                            } else {
+                                "moderator_unavailable".to_string()
+                            });
+                            final_possible_sent = false;
+                            final_detail = if *stop_rx.borrow() {
+                                "停止ボタンによりリレー会話を停止しました".to_string()
+                            } else {
+                                format!(
+                                    "司会「{}」が離脱（オフライン・退出または権限解除）したため安全停止しました。別の司会を選んで再開してください",
+                                    moderator_name
+                                )
+                            };
+                            break;
+                        }
+                    }
+
+                    let seen_res = last_seen_res_no
+                        .get(&current_speaker_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let is_first = !introduced
+                        .get(&current_speaker_id)
+                        .copied()
+                        .unwrap_or(false);
+
+                    match self
+                        .fetch_turn_for_speaker(
+                            &thread_id,
+                            &topic,
+                            &moderator_id,
+                            &moderator_name,
+                            &current_speaker_id,
+                            turn_idx,
+                            round,
+                            max_rounds,
+                            max_turns,
+                            seen_res,
+                            is_first,
+                            false,
+                            stop_rx.clone(),
+                        )
+                        .await
+                    {
+                        Ok(f) => {
+                            introduced.insert(f.recipient.participant_id.clone(), true);
+                            f
+                        }
+                        Err(TurnFetchError::Stop {
+                            reason,
+                            sub_reason,
+                            possible_sent,
+                            detail,
+                            send_failed_record,
+                        }) => {
+                            if let Some((pid, r, sub, ps, det, rnd)) = send_failed_record {
+                                let _ = self
+                                    .store
+                                    .append_send_failed(&thread_id, &pid, r, sub, ps, &det, rnd);
+                            }
+                            final_reason = reason;
+                            final_sub = sub_reason;
+                            final_possible_sent = possible_sent;
+                            final_detail = detail;
+                            break;
+                        }
+                        Err(TurnFetchError::DeferToNormalTurn) => unreachable!(),
+                    }
+                }
             };
+
+            let FetchedTurn {
+                recipient,
+                adapter,
+                is_human_turn,
+                is_moderator,
+                mut prefix_targets,
+                mut other_targets,
+                reply_text,
+                pull_routing,
+                mut pull_result_tx,
+            } = fetched;
 
             // 人間ターンは無期限待機中に UI の指名先チップを動的同期しているため、受理時も最新メンバーで判定する。
             // AI ターンはプロンプトで提示済みのリストで判定し、権限変更時は次ターンの安全検査（relay_permission_revoked）へ正しく通す。
@@ -1009,7 +1272,10 @@ impl RelayCoordinator {
                 let (clean_body, first_line) = strip_optional_prefix(&reply_text);
                 TurnNextAction::ModeratorClose {
                     decision: "moderator_closed".to_string(),
-                    detail: format!("司会「{}」の閉会宣言により会話を終了しました", recipient.display_name),
+                    detail: format!(
+                        "司会「{}」の閉会宣言により会話を終了しました",
+                        recipient.display_name
+                    ),
                     detected_first_line: first_line,
                     body: clean_body,
                 }
@@ -1130,7 +1396,7 @@ impl RelayCoordinator {
                     };
 
                     if let Some(tx) = pull_result_tx.take() {
-                        let _ = tx.send(Ok(post.clone()));
+                        let _ = tx.send(Ok(TurnCommitOutcome::Committed(post.clone())));
                     }
 
                     if let Err(e) = self.store.append_relay_decision(
@@ -1169,7 +1435,10 @@ impl RelayCoordinator {
                         break;
                     }
 
+                    // ターン上限到達時：次の先読みは行わず、最後の発言の TTS 完了を待って綺麗に終了する
                     if turn_idx + 1 >= max_turns {
+                        self.wait_final_speech_if_needed(&recipient, "closing_speech", &stop_rx)
+                            .await;
                         final_reason = StopReason::MaxRounds;
                         final_sub = Some("max_rounds_reached".to_string());
                         final_possible_sent = false;
@@ -1180,30 +1449,207 @@ impl RelayCoordinator {
                         break;
                     }
 
-                    // 鑑賞モード（既定 ON）: 読み上げ完了を待ってから次ターンを配布する
-                    if self.wait_for_speech.load(Ordering::Relaxed) && recipient.permissions.tts_enabled {
+                    // 鑑賞モード（既定 ON）: 読み上げ完了を待つ。
+                    // 先読みパイプライン（既定 ON・深さ 1）が有効かつ次話者が AI の場合、
+                    // 話者 A の TTS 再生と並行して次の話者 B（1 名のみ）へ返答生成を開始し、
+                    // 話者 A の TTS 完了までメモリ上に最大 1 件だけ保留する。
+                    if self.wait_for_speech.load(Ordering::Relaxed)
+                        && recipient.permissions.tts_enabled
+                    {
                         let waiter_opt = self.speech_waiter.lock().ok().and_then(|g| g.clone());
                         if let Some(waiter) = waiter_opt {
-                            let status_snap = if let Ok(mut r) = self.runtime.lock() {
-                                r.phase = "waiting_speech".to_string();
-                                r.active_speaker = Some(recipient.participant_id.clone());
-                                r.active_speaker_name = Some(recipient.display_name.clone());
-                                r.waiting_elapsed_secs = None;
-                                r.cooldown_remaining_secs = None;
-                                Some(r.clone())
+                            let next_participant_info = self
+                                .registry
+                                .lock()
+                                .ok()
+                                .and_then(|reg| reg.get(&target_participant_id).cloned());
+                            let next_is_human = next_participant_info
+                                .as_ref()
+                                .map(|p| p.client_kind == ClientKind::Human)
+                                .unwrap_or(false);
+                            let next_speaker_name = next_participant_info
+                                .as_ref()
+                                .map(|p| p.display_name.clone())
+                                .unwrap_or_else(|| target_participant_id.clone());
+
+                            let do_prefetch = self.prefetch_next_speaker.load(Ordering::Relaxed)
+                                && !next_is_human;
+
+                            if !do_prefetch {
+                                self.emit_status_update(|r| {
+                                    r.phase = "waiting_speech".to_string();
+                                    r.active_speaker = Some(recipient.participant_id.clone());
+                                    r.active_speaker_name = Some(recipient.display_name.clone());
+                                    r.prefetch_speaker_name = None;
+                                    r.waiting_elapsed_secs = None;
+                                    r.cooldown_remaining_secs = None;
+                                });
+                                let _ = waiter(stop_rx.clone()).await;
+                                if *stop_rx.borrow() {
+                                    final_reason = StopReason::HumanStop;
+                                    final_sub = Some("user_stopped".to_string());
+                                    final_possible_sent = false;
+                                    final_detail =
+                                        "停止ボタンによりリレー会話を停止しました".to_string();
+                                    break;
+                                }
                             } else {
-                                None
-                            };
-                            if let Some(s) = status_snap {
-                                (self.sink)(RelayEvent::Status(s));
-                            }
-                            let _ = waiter(stop_rx.clone()).await;
-                            if *stop_rx.borrow() {
-                                final_reason = StopReason::HumanStop;
-                                final_sub = Some("user_stopped".to_string());
-                                final_possible_sent = false;
-                                final_detail = "停止ボタンによりリレー会話を停止しました".to_string();
-                                break;
+                                let next_turn_idx = turn_idx + 1;
+                                let next_round = (next_turn_idx / turns_per_round) + 1;
+                                let next_seen_res = last_seen_res_no
+                                    .get(&target_participant_id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let next_is_first = !introduced
+                                    .get(&target_participant_id)
+                                    .copied()
+                                    .unwrap_or(false);
+
+                                self.emit_status_update(|r| {
+                                    r.phase = "waiting_speech".to_string();
+                                    r.active_speaker = Some(recipient.participant_id.clone());
+                                    r.active_speaker_name = Some(recipient.display_name.clone());
+                                    r.prefetch_speaker_name = Some(next_speaker_name.clone());
+                                    r.waiting_elapsed_secs = None;
+                                    r.cooldown_remaining_secs = None;
+                                });
+
+                                let prefetch_started = Instant::now();
+                                let speech_fut = waiter(stop_rx.clone());
+                                tokio::pin!(speech_fut);
+
+                                let prefetch_fut = self.fetch_turn_for_speaker(
+                                    &thread_id,
+                                    &topic,
+                                    &moderator_id,
+                                    &moderator_name,
+                                    &target_participant_id,
+                                    next_turn_idx,
+                                    next_round,
+                                    max_rounds,
+                                    max_turns,
+                                    next_seen_res,
+                                    next_is_first,
+                                    true,
+                                    stop_rx.clone(),
+                                );
+                                tokio::pin!(prefetch_fut);
+
+                                let mut speech_done = false;
+                                let mut prefetch_result: Option<
+                                    Result<FetchedTurn, TurnFetchError>,
+                                > = None;
+
+                                loop {
+                                    if speech_done && prefetch_result.is_some() {
+                                        break;
+                                    }
+                                    if !speech_done && prefetch_result.is_none() {
+                                        tokio::select! {
+                                            _ = &mut speech_fut => {
+                                                speech_done = true;
+                                                if !*stop_rx.borrow() {
+                                                    self.emit_status_update(|rt| {
+                                                        rt.active_speaker = Some(target_participant_id.clone());
+                                                        rt.active_speaker_name = Some(next_speaker_name.clone());
+                                                        rt.prefetch_speaker_name = None;
+                                                        rt.phase = "waiting_reply".to_string();
+                                                        rt.current_round = next_round;
+                                                        rt.cooldown_remaining_secs = None;
+                                                        rt.waiting_elapsed_secs = Some(prefetch_started.elapsed().as_secs());
+                                                    });
+                                                }
+                                            }
+                                            res = &mut prefetch_fut => {
+                                                prefetch_result = Some(res);
+                                                // 不変条件：話者 B の返答（またはエラー）が先に届いても、
+                                                // 話者 A の TTS 完了まで絶対に話者 C へ進まずメモリ上に 1 件保留する。
+                                            }
+                                        }
+                                    } else if !speech_done {
+                                        let _ = (&mut speech_fut).await;
+                                        speech_done = true;
+                                    } else {
+                                        // 話者 A の TTS は完了したが話者 B がまだ思考中：1 秒刻みで経過秒を更新しつつ待機
+                                        let mut tick = tokio::time::interval(Duration::from_secs(1));
+                                        tick.tick().await;
+                                        loop {
+                                            tokio::select! {
+                                                res = &mut prefetch_fut => {
+                                                    prefetch_result = Some(res);
+                                                    break;
+                                                }
+                                                _ = tick.tick() => {
+                                                    if !*stop_rx.borrow() {
+                                                        let secs = prefetch_started.elapsed().as_secs();
+                                                        self.emit_status_update(|rt| {
+                                                            if rt.phase == "waiting_reply" {
+                                                                rt.waiting_elapsed_secs = Some(secs);
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let res = prefetch_result.unwrap();
+                                if *stop_rx.borrow() {
+                                    // 停止ボタン押下時：保留／先読み中の返答を JSONL 投稿・UI には一切残さず破棄し、
+                                    // 破棄理由を監査ログ（send_failed）として記録する（Muse レビュー要件）。
+                                    match res {
+                                        Ok(discarded) => {
+                                            let detail = format!(
+                                                "前話者の読み上げ中に停止されたため、{} の保留していた先読み返答を破棄しました（JSONL/UI未確定・自動再送しません）",
+                                                discarded.recipient.display_name
+                                            );
+                                            let _ = self.store.append_send_failed(
+                                                &thread_id,
+                                                &discarded.recipient.participant_id,
+                                                StopReason::HumanStop,
+                                                Some("prefetch_reply_discarded"),
+                                                true,
+                                                &detail,
+                                                next_round,
+                                            );
+                                            final_reason = StopReason::HumanStop;
+                                            final_sub = Some("prefetch_reply_discarded".to_string());
+                                            final_possible_sent = true;
+                                            final_detail = detail;
+                                        }
+                                        Err(TurnFetchError::Stop {
+                                            sub_reason,
+                                            possible_sent,
+                                            detail,
+                                            send_failed_record,
+                                            ..
+                                        }) => {
+                                            if let Some((pid, r, sub, ps, det, rnd)) =
+                                                send_failed_record
+                                            {
+                                                let _ = self.store.append_send_failed(
+                                                    &thread_id, &pid, r, sub, ps, &det, rnd,
+                                                );
+                                            }
+                                            final_reason = StopReason::HumanStop;
+                                            final_sub = sub_reason.or_else(|| Some("user_stopped".to_string()));
+                                            final_possible_sent = possible_sent;
+                                            final_detail = detail;
+                                        }
+                                        Err(TurnFetchError::DeferToNormalTurn) => {
+                                            final_reason = StopReason::HumanStop;
+                                            final_sub = Some("user_stopped".to_string());
+                                            final_possible_sent = false;
+                                            final_detail =
+                                                "停止ボタンによりリレー会話を停止しました".to_string();
+                                        }
+                                    }
+                                    break;
+                                }
+
+                                // 話者 A の TTS 完了！保留していた話者 B の結果を次ループ先頭で即座に確定コミットする
+                                prefetched_next = Some((target_participant_id.clone(), res));
                             }
                         }
                     }
@@ -1247,7 +1693,7 @@ impl RelayCoordinator {
                         }
                     };
                     if let Some(tx) = pull_result_tx.take() {
-                        let _ = tx.send(Ok(post.clone()));
+                        let _ = tx.send(Ok(TurnCommitOutcome::Committed(post.clone())));
                     }
                     let _ = self.store.append_relay_decision(
                         &thread_id,
@@ -1266,6 +1712,10 @@ impl RelayCoordinator {
                     if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
                     }
+                    // 司会の閉会発言の TTS が完全に終わってから stopped(moderator_closed) を確定する。
+                    // 閉会読み上げ中に停止ボタンが押されても、終了理由は moderator_closed のまま維持する（Muse 合意）。
+                    self.wait_final_speech_if_needed(&recipient, "closing_speech", &stop_rx)
+                        .await;
                     final_reason = StopReason::ModeratorClosed;
                     final_sub = Some(decision);
                     final_possible_sent = false;
@@ -1309,7 +1759,7 @@ impl RelayCoordinator {
                         }
                     };
                     if let Some(tx) = pull_result_tx.take() {
-                        let _ = tx.send(Ok(post.clone()));
+                        let _ = tx.send(Ok(TurnCommitOutcome::Committed(post.clone())));
                     }
                     let _ = self.store.append_relay_decision(
                         &thread_id,
@@ -1328,6 +1778,8 @@ impl RelayCoordinator {
                     if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
                     }
+                    self.wait_final_speech_if_needed(&recipient, "closing_speech", &stop_rx)
+                        .await;
                     final_reason = StopReason::NoPrefix;
                     final_sub = Some(decision.to_string());
                     final_possible_sent = false;
@@ -1358,6 +1810,7 @@ impl RelayCoordinator {
             rt.running = false;
             rt.active_speaker = None;
             rt.active_speaker_name = None;
+            rt.prefetch_speaker_name = None;
             rt.phase = "idle".to_string();
             rt.cooldown_remaining_secs = None;
             rt.waiting_elapsed_secs = None;
@@ -1368,6 +1821,29 @@ impl RelayCoordinator {
             rt.human_turn_targets.clear();
         });
     }
+}
+
+struct FetchedTurn {
+    recipient: Participant,
+    adapter: ParticipantAdapter,
+    is_human_turn: bool,
+    is_moderator: bool,
+    prefix_targets: Vec<PrefixTarget>,
+    other_targets: Vec<(String, String)>,
+    reply_text: String,
+    pull_routing: TurnRoutingDirective,
+    pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<TurnCommitOutcome, String>>>,
+}
+
+enum TurnFetchError {
+    DeferToNormalTurn,
+    Stop {
+        reason: StopReason,
+        sub_reason: Option<String>,
+        possible_sent: bool,
+        detail: String,
+        send_failed_record: Option<(String, StopReason, Option<&'static str>, bool, String, u32)>,
+    },
 }
 
 async fn wait_for_stop_flag(stop_rx: &mut watch::Receiver<bool>) {
@@ -1976,7 +2452,9 @@ mod tests {
                     "ミオに返信して\n[happy] 掲示板MCP一本だけで参加できたよ！".to_string(),
                 )
                 .unwrap();
-            let post = rx.await.unwrap().unwrap();
+            let TurnCommitOutcome::Committed(post) = rx.await.unwrap().unwrap() else {
+                panic!("expected Committed outcome");
+            };
             assert_eq!(post.res_no, 2);
             assert_eq!(post.source_kind, "mcp_pull");
             assert!(!post.is_demo);
@@ -2764,6 +3242,530 @@ mod tests {
         assert_eq!(d.posts[1].speaker, "p_lucky");
         assert_eq!(d.stopped.as_ref().unwrap().reason, "moderator_closed");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefetch_pipeline_depth_one_holds_reply_until_speech_done_and_never_advances_to_c() {
+        let dir = temp_dir("prefetch_depth1");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("先読み深さ1検証", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+
+        let mut reg = ParticipantRegistry::new();
+        let mut adp = AdapterStore::new();
+        for (pid, name) in [("p_a", "A"), ("p_b", "B"), ("p_c", "C")] {
+            reg.register_local_participant(pid, name, ParticipantManifest::default());
+            adp.insert(
+                pid.to_string(),
+                ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                    participant_id: pid.to_string(),
+                    display_name: name.to_string(),
+                    mascot_enhancement: None,
+                }),
+            );
+        }
+
+        let turn_hub = PullTurnHub::new();
+        let speech_gate_count = Arc::new(AtomicUsize::new(0));
+        let speech_gate_count_cb = Arc::clone(&speech_gate_count);
+        let speech_release = Arc::new(tokio::sync::Notify::new());
+        let speech_release_cb = Arc::clone(&speech_release);
+
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::new(Mutex::new(reg)),
+            Arc::new(Mutex::new(adp)),
+            turn_hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        coord.set_wait_for_speech(true);
+        coord.set_prefetch_next_speaker(true);
+        coord.set_speech_waiter(Arc::new(move |mut stop_rx| {
+            let cnt = Arc::clone(&speech_gate_count_cb);
+            let rel = Arc::clone(&speech_release_cb);
+            Box::pin(async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = rel.notified() => true,
+                    _ = wait_for_stop_flag(&mut stop_rx) => false,
+                }
+            })
+        }));
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "パイプライン検証".to_string(),
+                "p_a".to_string(),
+                2,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        // 1. 話者 A（司会）が発言して B を指名
+        let crate::turn_hub::WaitTurnOutcome::Turn(ta) =
+            turn_hub.wait_for_turn("p_a", 5).await.unwrap()
+        else {
+            panic!("expected turn for A");
+        };
+        let rxa = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_a",
+                &ta.turn_id,
+                "Aの発言です".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_b".to_string()),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            rxa.await.unwrap().unwrap(),
+            TurnCommitOutcome::Committed(_)
+        ));
+
+        // 2. A の TTS 再生中（ゲート未解放）に、B へ先読みターンが即座に届く
+        let crate::turn_hub::WaitTurnOutcome::Turn(tb) =
+            turn_hub.wait_for_turn("p_b", 5).await.unwrap()
+        else {
+            panic!("expected prefetched turn for B during A's speech");
+        };
+        let rxb = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_b",
+                &tb.turn_id,
+                "Bの先読み返答です".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_c".to_string()),
+                },
+            )
+            .unwrap();
+        // 先読み時は即 ACK（QueuedForSpeech）で返る
+        assert!(matches!(
+            rxb.await.unwrap().unwrap(),
+            TurnCommitOutcome::QueuedForSpeech { .. }
+        ));
+
+        // 少し待っても A の TTS 完了前なので：
+        // - JSONL 投稿は A の 1 件のみ（B は未確定保留）
+        // - C へは絶対にターンが配布されない（深さ 1 不変条件）
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(store.load_thread(&meta.thread_id).unwrap().posts.len(), 1);
+        assert!(!turn_hub.has_pending_turn("p_c"));
+
+        // 3. A の TTS を完了させると、保留していた B が即座に確定し、C の先読みが始まる
+        speech_release.notify_one();
+        let crate::turn_hub::WaitTurnOutcome::Turn(tc) =
+            turn_hub.wait_for_turn("p_c", 5).await.unwrap()
+        else {
+            panic!("expected prefetched turn for C after A's speech completed");
+        };
+        assert_eq!(store.load_thread(&meta.thread_id).unwrap().posts.len(), 2);
+        assert_eq!(store.load_thread(&meta.thread_id).unwrap().posts[1].speaker, "p_b");
+
+        // 後片付け：C を止めて終了
+        let _ = tc;
+        assert!(coord.request_stop());
+        for _ in 0..40 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!coord.is_running());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefetch_moderator_close_waits_prev_speech_then_closing_speech_and_keeps_reason_on_stop()
+    {
+        let dir = temp_dir("prefetch_mod_close");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("閉会ハンドリング検証", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+
+        let mut reg = ParticipantRegistry::new();
+        let mut adp = AdapterStore::new();
+        for (pid, name) in [("p_mod", "司会"), ("p_guest", "ゲスト")] {
+            reg.register_local_participant(pid, name, ParticipantManifest::default());
+            adp.insert(
+                pid.to_string(),
+                ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                    participant_id: pid.to_string(),
+                    display_name: name.to_string(),
+                    mascot_enhancement: None,
+                }),
+            );
+        }
+
+        let turn_hub = PullTurnHub::new();
+        let speech_release = Arc::new(tokio::sync::Notify::new());
+        let speech_release_cb = Arc::clone(&speech_release);
+        let saw_closing_speech = Arc::new(AtomicBool::new(false));
+        let saw_closing_speech_cb = Arc::clone(&saw_closing_speech);
+
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::new(Mutex::new(reg)),
+            Arc::new(Mutex::new(adp)),
+            turn_hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(move |ev| {
+                if let RelayEvent::Status(s) = ev {
+                    if s.phase == "closing_speech" {
+                        saw_closing_speech_cb.store(true, Ordering::SeqCst);
+                    }
+                }
+            }),
+        );
+        coord.set_wait_for_speech(true);
+        coord.set_prefetch_next_speaker(true);
+        coord.set_speech_waiter(Arc::new(move |mut stop_rx| {
+            let rel = Arc::clone(&speech_release_cb);
+            Box::pin(async move {
+                tokio::select! {
+                    _ = rel.notified() => true,
+                    _ = wait_for_stop_flag(&mut stop_rx) => false,
+                }
+            })
+        }));
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "閉会検証".to_string(),
+                "p_mod".to_string(),
+                3,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        // 1. 司会が開始発言 → ゲスト指名
+        let crate::turn_hub::WaitTurnOutcome::Turn(t1) =
+            turn_hub.wait_for_turn("p_mod", 5).await.unwrap()
+        else {
+            panic!("expected mod turn 1");
+        };
+        let rx1 = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_mod",
+                &t1.turn_id,
+                "開会します".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_guest".to_string()),
+                },
+            )
+            .unwrap();
+        let _ = rx1.await.unwrap().unwrap();
+
+        // 2. ゲストが先読み返答（司会へ返却）
+        let crate::turn_hub::WaitTurnOutcome::Turn(t2) =
+            turn_hub.wait_for_turn("p_guest", 5).await.unwrap()
+        else {
+            panic!("expected guest turn");
+        };
+        let rx2 = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_guest",
+                &t2.turn_id,
+                "ゲストの感想です".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_mod".to_string()),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            rx2.await.unwrap().unwrap(),
+            TurnCommitOutcome::QueuedForSpeech { .. }
+        ));
+
+        // 司会の 1 件目 TTS 完了 → ゲスト発言が確定し、司会の閉会発言を先読み開始
+        speech_release.notify_one();
+
+        let crate::turn_hub::WaitTurnOutcome::Turn(t3) =
+            turn_hub.wait_for_turn("p_mod", 5).await.unwrap()
+        else {
+            panic!("expected prefetched mod closing turn");
+        };
+        let rx3 = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_mod",
+                &t3.turn_id,
+                "以上で閉会します！".to_string(),
+                TurnRoutingDirective {
+                    action: Some("close".to_string()),
+                    next_speaker: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            rx3.await.unwrap().unwrap(),
+            TurnCommitOutcome::QueuedForSpeech { .. }
+        ));
+
+        // ゲストの TTS 完了前なので、まだ司会の閉会発言は確定せず、スレッドも閉じていない
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let d_mid = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d_mid.posts.len(), 2);
+        assert!(d_mid.stopped.is_none());
+
+        // ゲストの TTS 完了 → 司会の閉会発言が確定表示＆closing_speech に入るが、まだスレッドは閉じない
+        speech_release.notify_one();
+        for _ in 0..40 {
+            if saw_closing_speech.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(saw_closing_speech.load(Ordering::SeqCst));
+        let d_closing = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d_closing.posts.len(), 3);
+        assert!(d_closing.stopped.is_none());
+
+        // 閉会読み上げ中に停止ボタンを押しても、終了理由は moderator_closed のまま維持される（Muse 合意）
+        assert!(coord.request_stop());
+        for _ in 0..40 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!coord.is_running());
+        let d_final = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d_final.posts.len(), 3);
+        assert_eq!(d_final.stopped.as_ref().unwrap().reason, "moderator_closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefetch_human_stop_discards_buffered_reply_and_logs_discard_reason() {
+        let dir = temp_dir("prefetch_stop_discard");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("保留破棄ログ検証", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+
+        let mut reg = ParticipantRegistry::new();
+        let mut adp = AdapterStore::new();
+        for (pid, name) in [("p_a", "A"), ("p_b", "B")] {
+            reg.register_local_participant(pid, name, ParticipantManifest::default());
+            adp.insert(
+                pid.to_string(),
+                ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                    participant_id: pid.to_string(),
+                    display_name: name.to_string(),
+                    mascot_enhancement: None,
+                }),
+            );
+        }
+
+        let turn_hub = PullTurnHub::new();
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::new(Mutex::new(reg)),
+            Arc::new(Mutex::new(adp)),
+            turn_hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        coord.set_wait_for_speech(true);
+        coord.set_prefetch_next_speaker(true);
+        coord.set_speech_waiter(Arc::new(|mut stop_rx| {
+            Box::pin(async move {
+                wait_for_stop_flag(&mut stop_rx).await;
+                false
+            })
+        }));
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "停止破棄検証".to_string(),
+                "p_a".to_string(),
+                3,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        // A が発言
+        let crate::turn_hub::WaitTurnOutcome::Turn(ta) =
+            turn_hub.wait_for_turn("p_a", 5).await.unwrap()
+        else {
+            panic!("expected turn A");
+        };
+        let rxa = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_a",
+                &ta.turn_id,
+                "Aの読み上げ中発言".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_b".to_string()),
+                },
+            )
+            .unwrap();
+        let _ = rxa.await.unwrap().unwrap();
+
+        // B が先読み返答を完了（メモリ上に 1 件保留状態）
+        let crate::turn_hub::WaitTurnOutcome::Turn(tb) =
+            turn_hub.wait_for_turn("p_b", 5).await.unwrap()
+        else {
+            panic!("expected prefetched turn B");
+        };
+        let rxb = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_b",
+                &tb.turn_id,
+                "Bの保留返答（破棄されるべき）".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_a".to_string()),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            rxb.await.unwrap().unwrap(),
+            TurnCommitOutcome::QueuedForSpeech { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // A の読み上げ中に停止ボタン押下
+        assert!(coord.request_stop());
+        for _ in 0..40 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!coord.is_running());
+
+        // B の投稿は JSONL に一切残らず、破棄理由（prefetch_reply_discarded）が記録されている
+        let d = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d.posts.len(), 1);
+        let stopped = d.stopped.as_ref().unwrap();
+        assert_eq!(stopped.reason, "human_stop");
+        assert_eq!(stopped.sub_reason.as_deref(), Some("prefetch_reply_discarded"));
+        assert!(stopped.possible_sent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefetch_error_does_not_interrupt_current_speech_and_stops_after_speech_done() {
+        let dir = temp_dir("prefetch_err_hold");
+        let store = ConversationStore::new(dir.clone());
+        let meta = store
+            .create_thread("先読みエラー保留検証", "relay", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+
+        let mut reg = ParticipantRegistry::new();
+        let mut adp = AdapterStore::new();
+        for (pid, name) in [("p_a", "A"), ("p_b", "B")] {
+            reg.register_local_participant(pid, name, ParticipantManifest::default());
+            adp.insert(
+                pid.to_string(),
+                ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                    participant_id: pid.to_string(),
+                    display_name: name.to_string(),
+                    mascot_enhancement: None,
+                }),
+            );
+        }
+        let reg_arc = Arc::new(Mutex::new(reg));
+        let turn_hub = PullTurnHub::new();
+        let speech_release = Arc::new(tokio::sync::Notify::new());
+        let speech_release_cb = Arc::clone(&speech_release);
+
+        let coord = RelayCoordinator::new_with_turn_hub(
+            store.clone(),
+            Arc::clone(&reg_arc),
+            Arc::new(Mutex::new(adp)),
+            turn_hub.clone(),
+            RatePacerConfig::disabled_for_test(),
+            Arc::new(|_| {}),
+        );
+        coord.set_wait_for_speech(true);
+        coord.set_prefetch_next_speaker(true);
+        coord.set_speech_waiter(Arc::new(move |mut stop_rx| {
+            let rel = Arc::clone(&speech_release_cb);
+            Box::pin(async move {
+                tokio::select! {
+                    _ = rel.notified() => true,
+                    _ = wait_for_stop_flag(&mut stop_rx) => false,
+                }
+            })
+        }));
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "エラー保留検証".to_string(),
+                "p_a".to_string(),
+                3,
+                |fut| {
+                    tokio::spawn(fut);
+                },
+            )
+            .unwrap();
+
+        // A が発言する前に、B の権限を OFF にして先読みが即時エラーになる状況を作る
+        let crate::turn_hub::WaitTurnOutcome::Turn(ta) =
+            turn_hub.wait_for_turn("p_a", 5).await.unwrap()
+        else {
+            panic!("expected turn A");
+        };
+        {
+            let mut g = reg_arc.lock().unwrap();
+            let mut perms = g.get("p_b").unwrap().permissions.clone();
+            perms.can_relay = false;
+            let _ = g.update_permissions("p_b", perms);
+        }
+        let rxa = turn_hub
+            .submit_turn_reply_with_routing(
+                "p_a",
+                &ta.turn_id,
+                "Aの読み上げは壊さない".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_b".to_string()),
+                },
+            )
+            .unwrap();
+        let _ = rxa.await.unwrap().unwrap();
+
+        // B の先読みは即時エラーになるが、A の TTS が終わるまでは停止しない
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(coord.is_running());
+        assert!(store.load_thread(&meta.thread_id).unwrap().stopped.is_none());
+
+        // A の TTS を完了させると、保留していたエラーを評価して安全停止する
+        speech_release.notify_one();
+        for _ in 0..40 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!coord.is_running());
+        let d = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d.posts.len(), 1);
+        assert_eq!(
+            d.stopped.as_ref().unwrap().sub_reason.as_deref(),
+            Some("relay_permission_revoked")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

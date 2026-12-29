@@ -315,35 +315,45 @@ pub fn build_replay_timeline(
             "mio".to_string()
         };
 
-        let entry = participants_map
-            .entry(post.speaker.clone())
-            .or_insert_with(|| {
-                participant_order.push(post.speaker.clone());
-                let accent_color = sanitize_hex_color(
-                    vm.map(|v| v.accent_color.as_str()).unwrap_or(""),
-                    &post.speaker,
-                );
-                let avatar_label = vm
-                    .map(|v| v.avatar_label.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(2).collect())
-                    .unwrap_or_else(|| {
-                        post.speaker_name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "A".to_string())
-                    });
-                TimelineParticipant {
-                    participant_id: post.speaker.clone(),
-                    display_name: post.speaker_name.clone(),
-                    accent_color,
-                    avatar_label,
-                    voice_id: voice_id.clone(),
-                }
-            });
-
-        let accent_color = entry.accent_color.clone();
+        // 前提メモ（prefix_decision == "premise_note"）は舞台設定メモであり、
+        // 話者が meta.participants（実際の舞台参加者）に含まれていない場合はステージ登場人物へ追加しない（Issue #50）。
+        let accent_color = if post.prefix_decision == "premise_note"
+            && !participants_map.contains_key(&post.speaker)
+        {
+            sanitize_hex_color(
+                vm.map(|v| v.accent_color.as_str()).unwrap_or(""),
+                &post.speaker,
+            )
+        } else {
+            let entry = participants_map
+                .entry(post.speaker.clone())
+                .or_insert_with(|| {
+                    participant_order.push(post.speaker.clone());
+                    let accent_color = sanitize_hex_color(
+                        vm.map(|v| v.accent_color.as_str()).unwrap_or(""),
+                        &post.speaker,
+                    );
+                    let avatar_label = vm
+                        .map(|v| v.avatar_label.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(2).collect())
+                        .unwrap_or_else(|| {
+                            post.speaker_name
+                                .chars()
+                                .next()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "A".to_string())
+                        });
+                    TimelineParticipant {
+                        participant_id: post.speaker.clone(),
+                        display_name: post.speaker_name.clone(),
+                        accent_color,
+                        avatar_label,
+                        voice_id: voice_id.clone(),
+                    }
+                });
+            entry.accent_color.clone()
+        };
 
         let stripped = strip_emotion_tags_for_speech(&post.body);
         let subtitle_text = if stripped.trim().is_empty() {
@@ -742,6 +752,102 @@ mod tests {
         assert_eq!(tl.scene_events[1].state.layout_preset, "custom");
         assert_eq!(tl.scene_events[1].state.cast_placements.len(), 1);
         assert_eq!(tl.scene_events[1].state.log_layout.mode, "floating");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn premise_note_from_non_participant_does_not_add_phantom_stage_avatar_and_keeps_accent_color()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_tl_premise_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = ConversationStore::new(dir.clone());
+        let mut names = HashMap::new();
+        names.insert("p_lucky".to_string(), "ラッキー".to_string());
+        names.insert("p_agy".to_string(), "Antigravity".to_string());
+        // p_human（あなた）は舞台に不参加
+        let meta = store
+            .create_thread(
+                "前提メモ検証",
+                "stage_relay",
+                vec!["p_lucky".to_string(), "p_agy".to_string()],
+                names,
+                10,
+                json!({}),
+            )
+            .unwrap();
+
+        // 1レス目に前提メモ（p_human / premise_note）
+        store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_human".to_string(),
+                speaker_name: "あなた".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "issue #43 の前提メモです".to_string(),
+                raw_text: "issue #43 の前提メモです".to_string(),
+                voice_snapshot: json!({ "engine": "none", "voice_id": "" }),
+                speech_enabled: false,
+                prefix_decision: "premise_note".to_string(),
+                detected_first_line: String::new(),
+                round: 0,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "direct".to_string(),
+            })
+            .unwrap();
+
+        // 2レス目に実際の参加者の発言
+        store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_lucky".to_string(),
+                speaker_name: "ラッキー".to_string(),
+                target: Some("p_agy".to_string()),
+                reply_to_post_id: None,
+                mentions: vec!["p_agy".to_string()],
+                body: "議論しよう".to_string(),
+                raw_text: "議論しよう".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: true,
+                prefix_decision: "structured_next_speaker".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mascot_mcp".to_string(),
+            })
+            .unwrap();
+
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        let mut visual_meta = HashMap::new();
+        visual_meta.insert(
+            "p_human".to_string(),
+            ParticipantVisualMeta {
+                accent_color: "#0ea5e9".to_string(),
+                voice_id: String::new(),
+                avatar_label: "あ".to_string(),
+            },
+        );
+        let tl = build_replay_timeline(&detail, &visual_meta);
+
+        // 舞台登場人物（participants）には p_human が追加されない
+        assert_eq!(tl.participants.len(), 2);
+        assert!(tl.participants.iter().all(|p| p.participant_id != "p_human"));
+
+        // 1レス目のキュー自体は残り、accent_color も補完される
+        assert_eq!(tl.cues.len(), 2);
+        assert_eq!(tl.cues[0].speaker, "p_human");
+        assert_eq!(tl.cues[0].accent_color, "#0ea5e9");
+
+        // visual_meta が空でもフォールバック色が付く
+        let tl_no_meta = build_replay_timeline(&detail, &HashMap::new());
+        assert!(tl_no_meta.cues[0].accent_color.starts_with('#'));
+        assert!(tl_no_meta.participants.iter().all(|p| p.participant_id != "p_human"));
 
         let _ = fs::remove_dir_all(&dir);
     }

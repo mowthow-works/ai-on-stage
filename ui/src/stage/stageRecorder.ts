@@ -1,0 +1,720 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface StageRecordingSnapshot {
+  topic: string;
+  stagePaneEl: HTMLElement;
+  stageBgImgEl: HTMLImageElement;
+  stageBgVideoEl: HTMLVideoElement;
+  stageBgOverlayEl: HTMLElement;
+  stageGridEl: HTMLElement;
+  stageSubtitleEl: HTMLElement;
+  activeSpeech: {
+    speakerName: string;
+    accentColor: string;
+    text: string;
+    mode: "bubble" | "subtitle";
+  } | null;
+}
+
+export interface StageRecordingResult {
+  saved: boolean;
+  file_path: string | null;
+  file_name: string | null;
+  bytes_written: number;
+  extension: string;
+  durationMs: number;
+}
+
+export type StageRecordingMode = "window" | "live" | "replay";
+export type RecordingQualityPreset = "standard" | "high" | "ultra";
+
+export class RecordingCancelledError extends Error {
+  constructor(message = "録画がキャンセルされました") {
+    super(message);
+    this.name = "RecordingCancelledError";
+  }
+}
+
+export interface StageRecorderCallbacks {
+  getSnapshot: () => StageRecordingSnapshot;
+  getQualityPreset?: () => RecordingQualityPreset;
+  acquireAudioStream: () => MediaStream;
+  releaseAudioStream: () => void;
+  onTick?: (elapsedSecs: number) => void;
+  onExternalStop?: () => void;
+  onError?: (detail: string) => void;
+}
+
+interface MimeCandidate {
+  mimeType: string;
+  extension: "mp4" | "webm";
+}
+
+const MIME_CANDIDATES: MimeCandidate[] = [
+  // H.264 High / Main Profile を優先して文字・立ち絵の輪郭を鮮明に保つ
+  { mimeType: "video/mp4;codecs=avc1.640028,mp4a.40.2", extension: "mp4" },
+  { mimeType: "video/mp4;codecs=avc1.4d4028,mp4a.40.2", extension: "mp4" },
+  { mimeType: "video/mp4;codecs=avc1.42E01E,mp4a.40.2", extension: "mp4" },
+  { mimeType: "video/mp4;codecs=avc1,mp4a.40.2", extension: "mp4" },
+  { mimeType: "video/mp4", extension: "mp4" },
+  { mimeType: "video/webm;codecs=vp9,opus", extension: "webm" },
+  { mimeType: "video/webm;codecs=vp8,opus", extension: "webm" },
+  { mimeType: "video/webm", extension: "webm" },
+];
+
+function resolveBitrates(
+  mode: StageRecordingMode,
+  preset: RecordingQualityPreset,
+): { videoBitsPerSecond: number; audioBitsPerSecond: number } {
+  const isWindow = mode === "window";
+  switch (preset) {
+    case "ultra":
+      return {
+        videoBitsPerSecond: isWindow ? 12_000_000 : 8_000_000,
+        audioBitsPerSecond: 192_000,
+      };
+    case "high":
+      return {
+        videoBitsPerSecond: isWindow ? 8_000_000 : 5_500_000,
+        audioBitsPerSecond: 160_000,
+      };
+    case "standard":
+    default:
+      return {
+        videoBitsPerSecond: isWindow ? 4_500_000 : 3_500_000,
+        audioBitsPerSecond: 128_000,
+      };
+  }
+}
+
+export function pickSupportedRecordingMime(): MimeCandidate | null {
+  if (typeof MediaRecorder === "undefined") {
+    return null;
+  }
+  for (const cand of MIME_CANDIDATES) {
+    try {
+      if (MediaRecorder.isTypeSupported(cand.mimeType)) {
+        return cand;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { mimeType: "", extension: "webm" };
+}
+
+const CANVAS_W = 1280;
+const CANVAS_H = 720;
+const TARGET_FPS = 30;
+const CHUNK_TIMESLICE_MS = 2000;
+
+/**
+ * オフスクリーン Canvas 合成（背景動画/画像＋立ち絵＋口パク＋字幕）＋ AudioContext 音声分岐による
+ * ステージ専用 MP4/WebM ストリーミングレコーダー（Issue #51）。
+ */
+export class StageRecorder {
+  private canvas: HTMLCanvasElement | null = null;
+  private ctx: CanvasRenderingContext2D | null = null;
+  private recorder: MediaRecorder | null = null;
+  private combinedStream: MediaStream | null = null;
+  private videoStream: MediaStream | null = null;
+  private drawTimer: number | null = null;
+  private tickTimer: number | null = null;
+  private recordingId: string | null = null;
+  private extension: "mp4" | "webm" = "mp4";
+  private mode: StageRecordingMode = "live";
+  private startedAtMs = 0;
+  private writeChain: Promise<void> = Promise.resolve();
+  private stopping = false;
+  private writeFailed = false;
+
+  constructor(private readonly callbacks: StageRecorderCallbacks) {}
+
+  public isRecording(): boolean {
+    return this.recorder !== null && !this.stopping;
+  }
+
+  public currentMode(): StageRecordingMode | null {
+    return this.isRecording() ? this.mode : null;
+  }
+
+  public async start(threadId: string | null, mode: StageRecordingMode): Promise<void> {
+    if (this.recorder) {
+      throw new Error("すでに録画が進行中です");
+    }
+    const picked = pickSupportedRecordingMime();
+    if (!picked) {
+      throw new Error("この環境では MediaRecorder による録画に対応していません");
+    }
+
+    let videoStream: MediaStream;
+    let canvas: HTMLCanvasElement | null = null;
+    let ctx: CanvasRenderingContext2D | null = null;
+
+    if (mode === "window") {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== "function") {
+        throw new Error("この環境ではウィンドウ全体録画（getDisplayMedia）に対応していません");
+      }
+      try {
+        // WebView2 / Chromium で現在のウィンドウを既定候補としてそのまま録画する
+        const constraints: DisplayMediaStreamOptions & {
+          preferCurrentTab?: boolean;
+          selfBrowserSurface?: string;
+        } = {
+          video: {
+            frameRate: { ideal: TARGET_FPS, max: TARGET_FPS },
+          },
+          audio: false,
+          preferCurrentTab: true,
+          selfBrowserSurface: "include",
+        };
+        videoStream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      } catch (err) {
+        const name = err instanceof DOMException ? err.name : "";
+        if (name === "AbortError" || name === "NotAllowedError") {
+          throw new RecordingCancelledError();
+        }
+        throw new Error(`画面キャプチャを開始できませんでした: ${String(err)}`);
+      }
+      if (videoStream.getVideoTracks().length === 0) {
+        throw new RecordingCancelledError("映像トラックが選択されませんでした");
+      }
+    } else {
+      canvas = document.createElement("canvas");
+      canvas.width = CANVAS_W;
+      canvas.height = CANVAS_H;
+      ctx = canvas.getContext("2d");
+      if (!ctx) {
+        throw new Error("録画用 Canvas 2D コンテキストを初期化できませんでした");
+      }
+      this.canvas = canvas;
+      this.ctx = ctx;
+      // 初回フレームを即座に描画してからストリーム生成
+      this.drawFrame();
+      videoStream = canvas.captureStream(TARGET_FPS);
+    }
+
+    let startRes: { recording_id: string; file_name: string; extension: string };
+    try {
+      startRes = await invoke<{
+        recording_id: string;
+        file_name: string;
+        extension: string;
+      }>("start_stage_recording", {
+        threadId: threadId ?? null,
+        mode,
+        extension: picked.extension,
+      });
+    } catch (err) {
+      for (const t of videoStream.getTracks()) {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      }
+      this.canvas = null;
+      this.ctx = null;
+      throw err;
+    }
+
+    this.canvas = canvas;
+    this.ctx = ctx;
+    this.recordingId = startRes.recording_id;
+    this.extension = picked.extension;
+    this.mode = mode;
+    this.stopping = false;
+    this.writeFailed = false;
+    this.writeChain = Promise.resolve();
+    this.startedAtMs = Date.now();
+
+    const audioStream = this.callbacks.acquireAudioStream();
+    const tracks: MediaStreamTrack[] = [
+      ...videoStream.getVideoTracks(),
+      ...audioStream.getAudioTracks(),
+    ];
+    const combinedStream = new MediaStream(tracks);
+
+    this.videoStream = videoStream;
+    this.combinedStream = combinedStream;
+
+    if (mode === "window") {
+      const primaryTrack = videoStream.getVideoTracks()[0];
+      if (primaryTrack) {
+        primaryTrack.addEventListener("ended", () => {
+          if (this.isRecording()) {
+            this.callbacks.onExternalStop?.();
+          }
+        });
+      }
+    }
+
+    const preset = this.callbacks.getQualityPreset?.() ?? "standard";
+    const bitrates = resolveBitrates(mode, preset);
+    const options: MediaRecorderOptions = {
+      videoBitsPerSecond: bitrates.videoBitsPerSecond,
+      audioBitsPerSecond: bitrates.audioBitsPerSecond,
+    };
+    if (picked.mimeType) {
+      options.mimeType = picked.mimeType;
+    }
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(combinedStream, options);
+    } catch (err) {
+      this.cleanupResources();
+      await invoke("finish_stage_recording", {
+        recordingId: startRes.recording_id,
+        discard: true,
+      }).catch(() => {});
+      throw new Error(`MediaRecorder の起動に失敗しました: ${String(err)}`);
+    }
+
+    const recId = startRes.recording_id;
+    recorder.ondataavailable = (ev: BlobEvent) => {
+      if (!ev.data || ev.data.size === 0 || this.writeFailed) return;
+      const blob = ev.data;
+      this.writeChain = this.writeChain
+        .then(async () => {
+          if (this.writeFailed) return;
+          const buf = await blob.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          await invoke("append_stage_recording_chunk", {
+            recordingId: recId,
+            chunk: Array.from(bytes),
+          });
+        })
+        .catch((err) => {
+          this.writeFailed = true;
+          this.callbacks.onError?.(`録画データの書き込みエラー: ${String(err)}`);
+        });
+    };
+
+    recorder.onerror = () => {
+      this.writeFailed = true;
+      this.callbacks.onError?.("録画エンコーダでエラーが発生しました");
+    };
+
+    this.recorder = recorder;
+    recorder.start(CHUNK_TIMESLICE_MS);
+
+    if (mode !== "window") {
+      // バックグラウンド／最小化時でもフレームが止まらないよう setInterval で描画
+      this.drawTimer = window.setInterval(() => {
+        this.drawFrame();
+      }, Math.round(1000 / TARGET_FPS));
+    }
+
+    this.callbacks.onTick?.(0);
+    this.tickTimer = window.setInterval(() => {
+      const secs = Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000));
+      this.callbacks.onTick?.(secs);
+    }, 500);
+  }
+
+  public async stopAndSave(discard = false): Promise<StageRecordingResult | null> {
+    if (!this.recorder || !this.recordingId || this.stopping) {
+      return null;
+    }
+    this.stopping = true;
+    const rec = this.recorder;
+    const recId = this.recordingId;
+    const ext = this.extension;
+    const durationMs = Math.max(0, Date.now() - this.startedAtMs);
+
+    try {
+      if (rec.state !== "inactive") {
+        await new Promise<void>((resolve) => {
+          const onStop = () => {
+            rec.removeEventListener("stop", onStop);
+            resolve();
+          };
+          rec.addEventListener("stop", onStop);
+          try {
+            rec.stop();
+          } catch {
+            resolve();
+          }
+          // 安全弁（最大 5 秒）
+          window.setTimeout(resolve, 5000);
+        });
+      }
+      // 最終チャンクの Tauri 書込完了まで確実に待機
+      await this.writeChain;
+
+      const res = await invoke<{
+        saved: boolean;
+        file_path: string | null;
+        file_name: string | null;
+        bytes_written: number;
+      }>("finish_stage_recording", {
+        recordingId: recId,
+        discard: discard || this.writeFailed,
+        durationMs,
+      });
+
+      return {
+        saved: res.saved,
+        file_path: res.file_path,
+        file_name: res.file_name,
+        bytes_written: res.bytes_written,
+        extension: ext,
+        durationMs,
+      };
+    } finally {
+      this.cleanupResources();
+      this.stopping = false;
+    }
+  }
+
+  private cleanupResources(): void {
+    if (this.drawTimer !== null) {
+      window.clearInterval(this.drawTimer);
+      this.drawTimer = null;
+    }
+    if (this.tickTimer !== null) {
+      window.clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    if (this.videoStream) {
+      for (const t of this.videoStream.getTracks()) {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      }
+      this.videoStream = null;
+    }
+    this.combinedStream = null;
+    this.recorder = null;
+    this.recordingId = null;
+    this.canvas = null;
+    this.ctx = null;
+    this.callbacks.releaseAudioStream();
+  }
+
+  private drawFrame(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const snap = this.callbacks.getSnapshot();
+
+    // 1. 背景（動画優先 → 静止画 → ダークグラデーション）
+    const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
+    grad.addColorStop(0, "#0f172a");
+    grad.addColorStop(1, "#1e293b");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+    const videoEl = snap.stageBgVideoEl;
+    const imgEl = snap.stageBgImgEl;
+    ctx.save();
+    if (
+      videoEl &&
+      !videoEl.classList.contains("hidden") &&
+      videoEl.readyState >= 2 &&
+      videoEl.videoWidth > 0 &&
+      videoEl.videoHeight > 0
+    ) {
+      const f = window.getComputedStyle(videoEl).filter;
+      if (f && f !== "none") ctx.filter = f;
+      drawCoverImage(ctx, videoEl, videoEl.videoWidth, videoEl.videoHeight, CANVAS_W, CANVAS_H);
+    } else if (
+      imgEl &&
+      !imgEl.classList.contains("hidden") &&
+      imgEl.complete &&
+      imgEl.naturalWidth > 0 &&
+      imgEl.naturalHeight > 0
+    ) {
+      const f = window.getComputedStyle(imgEl).filter;
+      if (f && f !== "none") ctx.filter = f;
+      drawCoverImage(ctx, imgEl, imgEl.naturalWidth, imgEl.naturalHeight, CANVAS_W, CANVAS_H);
+    }
+    ctx.restore();
+
+    // 実際の #stage-bg-overlay の暗さ設定をそのまま反映
+    const overlayBg = snap.stageBgOverlayEl
+      ? window.getComputedStyle(snap.stageBgOverlayEl).backgroundColor
+      : "";
+    if (overlayBg && overlayBg !== "rgba(0, 0, 0, 0)" && overlayBg !== "transparent") {
+      ctx.fillStyle = overlayBg;
+      ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+    }
+
+    // 2. 各参加者の立ち絵・感情バッジ・名前・発話ハイライト（DOM の実配置を 1280×720 へ忠実に投影）
+    const paneRect = snap.stagePaneEl.getBoundingClientRect();
+    let drewCharBubble = false;
+    if (paneRect.width > 10 && paneRect.height > 10) {
+      const scaleX = CANVAS_W / paneRect.width;
+      const scaleY = CANVAS_H / paneRect.height;
+      const cards = snap.stageGridEl.querySelectorAll<HTMLElement>(".stage-card");
+
+      for (const card of cards) {
+        const cardRect = card.getBoundingClientRect();
+        if (cardRect.width <= 0 || cardRect.height <= 0) continue;
+
+        const isSpeaking = card.classList.contains("is-speaking");
+        const img = card.querySelector<HTMLImageElement>("img");
+        const nameWrap = card.querySelector<HTMLElement>(".stage-card-name, .stage-name");
+        const nameSpan = nameWrap?.querySelector<HTMLElement>(
+          "span:not(.stage-card-dot):not(.stage-moderator-badge)",
+        );
+        const modBadge = nameWrap?.querySelector<HTMLElement>(".stage-moderator-badge");
+        const isModerator = Boolean(modBadge && !modBadge.classList.contains("hidden"));
+        const baseName = (nameSpan?.textContent ?? nameWrap?.innerText ?? "").trim();
+        const displayName = baseName ? (isModerator ? `${baseName} 🎙司会` : baseName) : "";
+
+        const cx = (cardRect.left - paneRect.left + cardRect.width / 2) * scaleX;
+        let labelBaseY = (cardRect.bottom - paneRect.top) * scaleY - 36;
+
+        if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          const imgRect = img.getBoundingClientRect();
+          const dx = (imgRect.left - paneRect.left) * scaleX;
+          const dy = (imgRect.top - paneRect.top) * scaleY;
+          const dw = imgRect.width * scaleX;
+          const dh = imgRect.height * scaleY;
+          labelBaseY = dy + dh + 8;
+
+          ctx.save();
+          if (isSpeaking) {
+            ctx.shadowColor = "rgba(56, 189, 248, 0.85)";
+            ctx.shadowBlur = 24;
+          } else {
+            ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+            ctx.shadowBlur = 12;
+          }
+          drawContainImage(ctx, img, img.naturalWidth, img.naturalHeight, dx, dy, dw, dh);
+          ctx.restore();
+        }
+
+        // 感情バッジ（表示中なら実座標へそのまま描画）
+        const emoEl = card.querySelector<HTMLElement>(".stage-emotion-badge");
+        const emoText = (emoEl?.textContent ?? "").trim();
+        if (emoEl && emoText && !emoEl.classList.contains("hidden")) {
+          const emoRect = emoEl.getBoundingClientRect();
+          if (emoRect.width > 0 && emoRect.height > 0) {
+            const ex = (emoRect.left - paneRect.left + emoRect.width / 2) * scaleX;
+            const ey = (emoRect.top - paneRect.top + emoRect.height / 2) * scaleY;
+            ctx.save();
+            ctx.font = "700 28px 'Segoe UI Emoji', 'Yu Gothic UI', sans-serif";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(emoText, ex, ey);
+            ctx.restore();
+          }
+        }
+
+        if (displayName) {
+          ctx.save();
+          ctx.font = "700 18px 'Yu Gothic UI', 'Meiryo', sans-serif";
+          const tw = ctx.measureText(displayName).width;
+          const pillW = Math.min(280, tw + 28);
+          const pillH = 30;
+          const px = Math.max(12, Math.min(CANVAS_W - pillW - 12, cx - pillW / 2));
+          const py = Math.max(54, Math.min(CANVAS_H - 40, labelBaseY));
+
+          drawRoundedRect(ctx, px, py, pillW, pillH, 15);
+          ctx.fillStyle = isSpeaking ? "rgba(14, 165, 233, 0.92)" : "rgba(15, 23, 42, 0.78)";
+          ctx.fill();
+          ctx.strokeStyle = isSpeaking ? "#7dd3fc" : "rgba(255, 255, 255, 0.22)";
+          ctx.lineWidth = isSpeaking ? 2 : 1;
+          ctx.stroke();
+
+          ctx.fillStyle = "#f8fafc";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(displayName, px + pillW / 2, py + pillH / 2 + 1, pillW - 16);
+          ctx.restore();
+        }
+      }
+
+      // 3. 表示中のキャラ頭上吹き出し（.char-bubble）を実 DOM 位置そのまま描画
+      const bubbles = snap.stageGridEl.querySelectorAll<HTMLElement>(".char-bubble:not(.hidden)");
+      for (const bubble of bubbles) {
+        const bText = (
+          bubble.querySelector<HTMLElement>(".char-bubble-text")?.textContent ??
+          bubble.textContent ??
+          ""
+        ).trim();
+        if (!bText) continue;
+        const bRect = bubble.getBoundingClientRect();
+        if (bRect.width <= 0 || bRect.height <= 0) continue;
+
+        ctx.save();
+        const bx = Math.max(16, (bRect.left - paneRect.left) * scaleX);
+        const bw = Math.min(CANVAS_W - 32, Math.max(220, bRect.width * scaleX));
+        const clampedBx = Math.min(bx, CANVAS_W - bw - 16);
+        ctx.font = "600 19px 'Yu Gothic UI', 'Meiryo', sans-serif";
+        const lines = wrapText(ctx, bText, bw - 32, 5);
+        const lineH = 26;
+        const bh = Math.max(bRect.height * scaleY, lines.length * lineH + 26);
+        const by = Math.max(16, Math.min(CANVAS_H - bh - 24, (bRect.top - paneRect.top) * scaleY));
+
+        ctx.shadowColor = "rgba(15, 23, 42, 0.35)";
+        ctx.shadowBlur = 16;
+        drawRoundedRect(ctx, clampedBx, by, bw, bh, 16);
+        ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = snap.activeSpeech?.accentColor || "#38bdf8";
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        // 下向きしっぽ
+        const tailX = clampedBx + bw / 2;
+        ctx.beginPath();
+        ctx.moveTo(tailX - 9, by + bh - 1);
+        ctx.lineTo(tailX, by + bh + 10);
+        ctx.lineTo(tailX + 9, by + bh - 1);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+        ctx.fill();
+
+        ctx.fillStyle = "#0f172a";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        for (let i = 0; i < lines.length; i++) {
+          ctx.fillText(lines[i], clampedBx + 16, by + 13 + i * lineH);
+        }
+        ctx.restore();
+        drewCharBubble = true;
+      }
+    }
+
+    // 4. 字幕モード（または吹き出し未表示で下部字幕が表示中のとき）のみ下部字幕を描画
+    const subtitleVisible =
+      !drewCharBubble &&
+      snap.stageSubtitleEl &&
+      !snap.stageSubtitleEl.classList.contains("hidden") &&
+      snap.activeSpeech &&
+      snap.activeSpeech.text.trim().length > 0;
+    if (subtitleVisible && snap.activeSpeech) {
+      const { speakerName, accentColor, text } = snap.activeSpeech;
+      ctx.save();
+      const boxX = 48;
+      const boxW = CANVAS_W - 96;
+      ctx.font = "600 22px 'Yu Gothic UI', 'Meiryo', sans-serif";
+      const lines = wrapText(ctx, text.trim(), boxW - 48, 3);
+      const lineH = 31;
+      const boxH = 44 + lines.length * lineH + 14;
+      const boxY = CANVAS_H - boxH - 22;
+
+      drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 16);
+      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+      ctx.fill();
+      ctx.strokeStyle = accentColor || "#38bdf8";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(boxX + 24, boxY + 24, 6, 0, Math.PI * 2);
+      ctx.fillStyle = accentColor || "#38bdf8";
+      ctx.fill();
+
+      ctx.font = "700 17px 'Yu Gothic UI', 'Meiryo', sans-serif";
+      ctx.fillStyle = "#cbd5e1";
+      ctx.textBaseline = "middle";
+      ctx.fillText(speakerName, boxX + 38, boxY + 24);
+
+      ctx.font = "600 22px 'Yu Gothic UI', 'Meiryo', sans-serif";
+      ctx.fillStyle = "#f8fafc";
+      ctx.textBaseline = "top";
+      for (let i = 0; i < lines.length; i++) {
+        ctx.fillText(lines[i], boxX + 24, boxY + 42 + i * lineH);
+      }
+      ctx.restore();
+    }
+  }
+}
+
+function drawCoverImage(
+  ctx: CanvasRenderingContext2D,
+  source: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): void {
+  const srcRatio = srcW / srcH;
+  const dstRatio = dstW / dstH;
+  let sx = 0;
+  let sy = 0;
+  let sw = srcW;
+  let sh = srcH;
+  if (srcRatio > dstRatio) {
+    sw = srcH * dstRatio;
+    sx = (srcW - sw) / 2;
+  } else {
+    sh = srcW / dstRatio;
+    sy = (srcH - sh) / 2;
+  }
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, dstW, dstH);
+}
+
+function drawContainImage(
+  ctx: CanvasRenderingContext2D,
+  source: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+): void {
+  const scale = Math.min(dw / srcW, dh / srcH);
+  const rw = srcW * scale;
+  const rh = srcH * scale;
+  const rx = dx + (dw - rw) / 2;
+  const ry = dy + (dh - rh) / 2;
+  ctx.drawImage(source, 0, 0, srcW, srcH, rx, ry, rw, rh);
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function wrapText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+): string[] {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\n+/g, " ");
+  const chars = Array.from(normalized);
+  const lines: string[] = [];
+  let current = "";
+  for (let i = 0; i < chars.length; i++) {
+    const next = current + chars[i];
+    if (ctx.measureText(next).width > maxWidth && current.length > 0) {
+      lines.push(current);
+      if (lines.length >= maxLines) {
+        const last = lines[maxLines - 1];
+        lines[maxLines - 1] = last.length > 1 ? `${last.slice(0, -1)}…` : "…";
+        return lines;
+      }
+      current = chars[i];
+    } else {
+      current = next;
+    }
+  }
+  if (current) {
+    lines.push(current);
+  }
+  return lines;
+}

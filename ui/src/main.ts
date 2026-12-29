@@ -35,6 +35,12 @@ import {
   resolveThreadMetaDisplay,
 } from "./stage/releaseMode";
 import {
+  RecordingCancelledError,
+  StageRecorder,
+  type RecordingQualityPreset,
+  type StageRecordingResult,
+} from "./stage/stageRecorder";
+import {
   buildBridgeJoinPrompt,
   buildClaudeRegisterCommand,
   buildCodexLaunchCommand,
@@ -217,6 +223,30 @@ interface UiState {
     collapseTimer: number | null;
   }>;
   pendingKickParticipantId: string | null;
+  bulkLeaveConfirmSource: "sidebar" | "banner" | null;
+  bulkLeaveBusy: boolean;
+  settingsModalOpen: boolean;
+  settingsTab: "invite" | "voice" | "advanced" | "prompt" | "recording";
+  recordingQuality: RecordingQualityPreset;
+  recordingEffectiveDir: string;
+  recordingDefaultDir: string;
+  threadRecordings: Array<{
+    recording_id: string;
+    thread_id: string | null;
+    mode: string;
+    file_path: string;
+    file_name: string;
+    extension: string;
+    duration_ms: number;
+    bytes_written: number;
+    created_at: string;
+    stream_url: string;
+  }>;
+  recordingReplayModalOpen: boolean;
+  activeReplayRecordingId: string | null;
+  relayPromptDefault: string;
+  relayPromptMaxChars: number;
+  relayPromptIsCustom: boolean;
   humanSelectedTargetId: string | null;
   participantVisualPrev: Record<string, AvatarVisualState>;
   enteringUntil: Record<string, number>;
@@ -371,6 +401,19 @@ const state: UiState = {
   dismissedApprovals: new Map(),
   joinToasts: [],
   pendingKickParticipantId: null,
+  bulkLeaveConfirmSource: null,
+  bulkLeaveBusy: false,
+  settingsModalOpen: false,
+  settingsTab: "invite",
+  recordingQuality: "standard",
+  recordingEffectiveDir: "",
+  recordingDefaultDir: "",
+  threadRecordings: [],
+  recordingReplayModalOpen: false,
+  activeReplayRecordingId: null,
+  relayPromptDefault: "",
+  relayPromptMaxChars: 1200,
+  relayPromptIsCustom: false,
   humanSelectedTargetId: null,
   participantVisualPrev: {},
   enteringUntil: {},
@@ -619,6 +662,9 @@ const els = {
   relayAdvancedDetails: document.getElementById("relay-advanced-details") as HTMLDetailsElement,
   relayAdvancedSummary: document.getElementById("relay-advanced-summary") as HTMLElement,
   relayWaitSpeechCheckbox: document.getElementById("relay-wait-speech-checkbox") as HTMLInputElement,
+  relayPrefetchCheckbox: document.getElementById("relay-prefetch-checkbox") as HTMLInputElement,
+  relayPrefetchLabel: document.getElementById("relay-prefetch-label") as HTMLElement,
+  relayAutoRecordCheckbox: document.getElementById("relay-auto-record-checkbox") as HTMLInputElement,
   relayMaxRounds: document.getElementById("relay-max-rounds") as HTMLInputElement,
   btnCreateAndRelay: document.getElementById("btn-create-and-relay") as HTMLButtonElement,
   btnCreateThreadOnly: document.getElementById("btn-create-thread-only") as HTMLButtonElement,
@@ -634,14 +680,27 @@ const els = {
   relayRoundPill: document.getElementById("relay-round-pill") as HTMLElement,
   ttsEnginePill: document.getElementById("tts-engine-pill") as HTMLElement,
   queuePill: document.getElementById("queue-pill") as HTMLElement,
+  recStatusPill: document.getElementById("rec-status-pill") as HTMLElement,
   btnStartRelay: document.getElementById("btn-start-relay") as HTMLButtonElement,
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
   btnReplayToggle: document.getElementById("btn-replay-toggle") as HTMLButtonElement,
   btnExportHtml: document.getElementById("btn-export-html") as HTMLButtonElement,
+  recordingReplayModal: document.getElementById("recording-replay-modal") as HTMLElement,
+  recordingReplayTitle: document.getElementById("recording-replay-title") as HTMLElement,
+  recordingReplaySub: document.getElementById("recording-replay-sub") as HTMLElement,
+  btnOpenRecordingExternal: document.getElementById("btn-open-recording-external") as HTMLButtonElement,
+  btnRevealRecordingModal: document.getElementById("btn-reveal-recording-modal") as HTMLButtonElement,
+  btnCloseRecordingReplay: document.getElementById("btn-close-recording-replay") as HTMLButtonElement,
+  recordingReplayPicker: document.getElementById("recording-replay-picker") as HTMLElement,
+  recordingReplaySelect: document.getElementById("recording-replay-select") as HTMLSelectElement,
+  recordingReplayMeta: document.getElementById("recording-replay-meta") as HTMLElement,
+  recordingReplayVideo: document.getElementById("recording-replay-video") as HTMLVideoElement,
+  recordingReplayEmpty: document.getElementById("recording-replay-empty") as HTMLElement,
   btnOpenDiary: document.getElementById("btn-open-diary") as HTMLButtonElement,
   btnToggleEdit: document.getElementById("btn-toggle-edit") as HTMLButtonElement,
   btnToggleLog: document.getElementById("btn-toggle-log") as HTMLButtonElement,
   btnToggleImmersive: document.getElementById("btn-toggle-immersive") as HTMLButtonElement,
+  btnLiveRecordToggle: document.getElementById("btn-live-record-toggle") as HTMLButtonElement,
   btnStop: document.getElementById("btn-stop") as HTMLButtonElement,
   sceneEditBar: document.getElementById("scene-edit-bar") as HTMLElement,
   sceneBgList: document.getElementById("scene-bg-list") as HTMLElement,
@@ -679,6 +738,8 @@ const els = {
   stageGridOverlay: document.getElementById("stage-grid-overlay") as HTMLElement,
   immersiveFab: document.getElementById("immersive-fab") as HTMLElement,
   immersiveEscHint: document.getElementById("immersive-esc-hint") as HTMLElement,
+  immersiveRecPill: document.getElementById("immersive-rec-pill") as HTMLElement,
+  btnImmersiveRecord: document.getElementById("btn-immersive-record") as HTMLButtonElement,
   btnImmersiveStop: document.getElementById("btn-immersive-stop") as HTMLButtonElement,
   btnImmersiveLog: document.getElementById("btn-immersive-log") as HTMLButtonElement,
   btnImmersiveEdit: document.getElementById("btn-immersive-edit") as HTMLButtonElement,
@@ -713,6 +774,53 @@ const els = {
   stopBannerText: document.getElementById("stop-banner-text") as HTMLElement,
   stopBannerCode: document.getElementById("stop-banner-code") as HTMLElement,
   btnCloseStoppedThread: document.getElementById("btn-close-stopped-thread") as HTMLButtonElement,
+  bulkLeaveSidebarArea: document.getElementById("bulk-leave-sidebar-area") as HTMLElement,
+  btnBulkLeaveSidebar: document.getElementById("btn-bulk-leave-sidebar") as HTMLButtonElement,
+  bulkLeaveConfirmSidebar: document.getElementById("bulk-leave-confirm-sidebar") as HTMLElement,
+  bulkLeaveConfirmSidebarText: document.getElementById("bulk-leave-confirm-sidebar-text") as HTMLElement,
+  btnBulkLeaveConfirmSidebar: document.getElementById("btn-bulk-leave-confirm-sidebar") as HTMLButtonElement,
+  btnBulkLeaveCancelSidebar: document.getElementById("btn-bulk-leave-cancel-sidebar") as HTMLButtonElement,
+  btnBulkLeaveBanner: document.getElementById("btn-bulk-leave-banner") as HTMLButtonElement,
+  bulkLeaveConfirmBanner: document.getElementById("bulk-leave-confirm-banner") as HTMLElement,
+  bulkLeaveConfirmBannerText: document.getElementById("bulk-leave-confirm-banner-text") as HTMLElement,
+  btnBulkLeaveConfirmBanner: document.getElementById("btn-bulk-leave-confirm-banner") as HTMLButtonElement,
+  btnBulkLeaveCancelBanner: document.getElementById("btn-bulk-leave-cancel-banner") as HTMLButtonElement,
+  btnOpenSettings: document.getElementById("btn-open-settings") as HTMLButtonElement,
+  settingsModal: document.getElementById("settings-modal") as HTMLElement,
+  btnCloseSettings: document.getElementById("btn-close-settings") as HTMLButtonElement,
+  settingsTabInvite: document.getElementById("settings-tab-invite") as HTMLButtonElement,
+  settingsTabVoice: document.getElementById("settings-tab-voice") as HTMLButtonElement,
+  settingsTabAdvanced: document.getElementById("settings-tab-advanced") as HTMLButtonElement,
+  settingsTabPrompt: document.getElementById("settings-tab-prompt") as HTMLButtonElement,
+  settingsTabRecording: document.getElementById("settings-tab-recording") as HTMLButtonElement,
+  settingsPanelInvite: document.getElementById("settings-panel-invite") as HTMLElement,
+  settingsPanelVoice: document.getElementById("settings-panel-voice") as HTMLElement,
+  settingsPanelAdvanced: document.getElementById("settings-panel-advanced") as HTMLElement,
+  settingsPanelPrompt: document.getElementById("settings-panel-prompt") as HTMLElement,
+  settingsPanelRecording: document.getElementById("settings-panel-recording") as HTMLElement,
+  recordingQualityBadge: document.getElementById("recording-quality-badge") as HTMLElement,
+  recordingQualityGroup: document.getElementById("recording-quality-group") as HTMLElement,
+  recordingQualityDesc: document.getElementById("recording-quality-desc") as HTMLElement,
+  recordingSaveDirInput: document.getElementById("recording-save-dir-input") as HTMLInputElement,
+  btnPickRecordingDir: document.getElementById("btn-pick-recording-dir") as HTMLButtonElement,
+  btnOpenRecordingDir: document.getElementById("btn-open-recording-dir") as HTMLButtonElement,
+  recordingDefaultDirHint: document.getElementById("recording-default-dir-hint") as HTMLElement,
+  btnResetRecordingDir: document.getElementById("btn-reset-recording-dir") as HTMLButtonElement,
+  btnSaveRecordingPrefs: document.getElementById("btn-save-recording-prefs") as HTMLButtonElement,
+  recordingPrefsStatusBox: document.getElementById("recording-prefs-status-box") as HTMLElement,
+  relayPromptShortcutState: document.getElementById("relay-prompt-shortcut-state") as HTMLElement,
+  btnEditRelayPrompt: document.getElementById("btn-edit-relay-prompt") as HTMLButtonElement,
+  relayPromptModeBadge: document.getElementById("relay-prompt-mode-badge") as HTMLElement,
+  relayPromptTextarea: document.getElementById("relay-prompt-textarea") as HTMLTextAreaElement,
+  relayPromptCharCount: document.getElementById("relay-prompt-char-count") as HTMLElement,
+  btnResetRelayPrompt: document.getElementById("btn-reset-relay-prompt") as HTMLButtonElement,
+  btnSaveRelayPrompt: document.getElementById("btn-save-relay-prompt") as HTMLButtonElement,
+  relayPromptStatusBox: document.getElementById("relay-prompt-status-box") as HTMLElement,
+  btnPendingApprovalsBadge: document.getElementById("btn-pending-approvals-badge") as HTMLButtonElement,
+  btnOpenInviteMini: document.getElementById("btn-open-invite-mini") as HTMLButtonElement,
+  participantConnectionStatus: document.getElementById("participant-connection-status") as HTMLElement,
+  inviteEmptyState: document.getElementById("invite-empty-state") as HTMLElement,
+  btnEmptyInviteAi: document.getElementById("btn-empty-invite-ai") as HTMLButtonElement,
   dropJoinBanner: document.getElementById("drop-join-banner") as HTMLElement,
   dropJoinBannerText: document.getElementById("drop-join-banner-text") as HTMLElement,
   btnAcceptDropJoin: document.getElementById("btn-accept-drop-join") as HTMLButtonElement,
@@ -1722,6 +1830,7 @@ function syncAutoImmersiveState(): void {
     sessionStarted,
     speechStillActive,
     hasDraftOrFocus: hasActiveDraftOrFocus(),
+    recordingActive: stageRecorder.isRecording(),
   });
   state.immersiveDismissedForSession = decision.nextDismissedForSession;
   if (decision.changed) {
@@ -1795,6 +1904,9 @@ function setLiveSpeechDisplay(
 }
 
 async function stopStageAction(): Promise<void> {
+  if (stageRecorder.isRecording()) {
+    await stopAndSaveStageRecording(false);
+  }
   if (state.replay.active) {
     exitReplayMode();
   }
@@ -1862,9 +1974,264 @@ function renderMcpCard(): void {
     parts.push("接続待機中（初回は参照のみ）");
   }
   els.joinStep3Status.textContent = parts.join(" / ");
+  renderParticipantHeaderGuides();
+}
+
+function setSettingsTab(tab: "invite" | "voice" | "advanced" | "prompt" | "recording"): void {
+  state.settingsTab = tab;
+  const pairs: Array<[typeof tab, HTMLButtonElement, HTMLElement]> = [
+    ["invite", els.settingsTabInvite, els.settingsPanelInvite],
+    ["advanced", els.settingsTabAdvanced, els.settingsPanelAdvanced],
+    ["voice", els.settingsTabVoice, els.settingsPanelVoice],
+    ["prompt", els.settingsTabPrompt, els.settingsPanelPrompt],
+    ["recording", els.settingsTabRecording, els.settingsPanelRecording],
+  ];
+  for (const [key, btn, panel] of pairs) {
+    const active = key === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    panel.classList.toggle("hidden", !active);
+  }
+}
+
+function openSettingsModal(tab?: "invite" | "voice" | "advanced" | "prompt" | "recording"): void {
+  if (tab) {
+    setSettingsTab(tab);
+  } else {
+    setSettingsTab(state.settingsTab);
+  }
+  state.settingsModalOpen = true;
+  els.settingsModal.classList.remove("hidden");
+  renderMcpCard();
+}
+
+const RECORDING_QUALITY_META: Record<
+  RecordingQualityPreset,
+  { badge: string; desc: string }
+> = {
+  standard: {
+    badge: "標準",
+    desc: "標準（軽量・既定）：4.5 Mbps（ウィンドウ録画）・目安 約 34 MB/分。長めの会議でも容量を抑えて保存できます。",
+  },
+  high: {
+    badge: "高画質",
+    desc: "高画質：8 Mbps（ウィンドウ録画）・目安 約 60 MB/分。文字や立ち絵の輪郭をくっきり残せます。",
+  },
+  ultra: {
+    badge: "超高画質",
+    desc: "超高画質：12 Mbps（ウィンドウ録画）・目安 約 90 MB/分。高解像度画面を鮮明に残したいとき向けです。",
+  },
+};
+
+function renderRecordingQualitySelection(preset: RecordingQualityPreset): void {
+  const meta = RECORDING_QUALITY_META[preset] ?? RECORDING_QUALITY_META.standard;
+  els.recordingQualityBadge.textContent = meta.badge;
+  els.recordingQualityDesc.textContent = meta.desc;
+  const btns = els.recordingQualityGroup.querySelectorAll<HTMLButtonElement>(
+    "[data-recording-quality]",
+  );
+  for (const btn of btns) {
+    const active = btn.dataset.recordingQuality === preset;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  }
+}
+
+function showRecordingPrefsStatus(msg: string | null, isError = false): void {
+  if (!msg) {
+    els.recordingPrefsStatusBox.textContent = "";
+    els.recordingPrefsStatusBox.classList.add("hidden");
+    els.recordingPrefsStatusBox.classList.remove("is-error");
+    return;
+  }
+  els.recordingPrefsStatusBox.textContent = msg;
+  els.recordingPrefsStatusBox.classList.remove("hidden");
+  els.recordingPrefsStatusBox.classList.toggle("is-error", isError);
+}
+
+function applyRecordingPrefsResponse(res: {
+  quality: string;
+  custom_save_dir: string | null;
+  effective_save_dir: string;
+  default_save_dir: string;
+  previous_save_dir?: string | null;
+}): void {
+  const q: RecordingQualityPreset =
+    res.quality === "high" || res.quality === "ultra" ? res.quality : "standard";
+  state.recordingQuality = q;
+  state.recordingEffectiveDir = res.effective_save_dir;
+  state.recordingDefaultDir = res.default_save_dir;
+  renderRecordingQualitySelection(q);
+  els.recordingSaveDirInput.value = res.custom_save_dir ?? res.effective_save_dir;
+  els.recordingDefaultDirHint.textContent = `既定: ${formatPrivacySafeExportPath(res.default_save_dir)}`;
+}
+
+async function loadRecordingPrefs(): Promise<void> {
+  try {
+    const res = await invoke<{
+      quality: string;
+      custom_save_dir: string | null;
+      effective_save_dir: string;
+      default_save_dir: string;
+      previous_save_dir?: string | null;
+    }>("get_recording_prefs");
+    applyRecordingPrefsResponse(res);
+  } catch (err) {
+    showRecordingPrefsStatus(`録画設定の読み込みに失敗しました: ${String(err)}`, true);
+  }
+}
+
+async function saveRecordingPrefs(resetDir = false): Promise<void> {
+  showRecordingPrefsStatus(null);
+  const selectedBtn = els.recordingQualityGroup.querySelector<HTMLButtonElement>(
+    "[data-recording-quality].active",
+  );
+  const quality = (selectedBtn?.dataset.recordingQuality ?? state.recordingQuality) as RecordingQualityPreset;
+  const customSaveDir = resetDir ? "" : els.recordingSaveDirInput.value.trim();
+
+  els.btnSaveRecordingPrefs.disabled = true;
+  els.btnResetRecordingDir.disabled = true;
+  try {
+    const res = await invoke<{
+      quality: string;
+      custom_save_dir: string | null;
+      effective_save_dir: string;
+      default_save_dir: string;
+      previous_save_dir?: string | null;
+    }>("update_recording_prefs", {
+      quality,
+      customSaveDir,
+    });
+    applyRecordingPrefsResponse(res);
+    const prevNote = res.previous_save_dir
+      ? `（以前の録画ファイルは ${formatPrivacySafeExportPath(res.previous_save_dir)} に残っています）`
+      : "";
+    showRecordingPrefsStatus(
+      resetDir
+        ? `保存先を既定フォルダへ戻しました。${prevNote}`
+        : `録画設定を保存しました（次回の録画開始から反映されます）。${prevNote}`,
+    );
+  } catch (err) {
+    showRecordingPrefsStatus(`保存に失敗しました: ${String(err)}`, true);
+  } finally {
+    els.btnSaveRecordingPrefs.disabled = false;
+    els.btnResetRecordingDir.disabled = false;
+  }
+}
+
+function syncRelayPromptCharCount(): void {
+  const len = Array.from(els.relayPromptTextarea.value).length;
+  els.relayPromptCharCount.textContent = `${len} / ${state.relayPromptMaxChars} 文字`;
+}
+
+function showRelayPromptStatus(msg: string | null, isErr = false): void {
+  if (!msg) {
+    els.relayPromptStatusBox.classList.add("hidden");
+    els.relayPromptStatusBox.classList.remove("ok", "err");
+    els.relayPromptStatusBox.textContent = "";
+    return;
+  }
+  els.relayPromptStatusBox.classList.remove("hidden", "ok", "err");
+  els.relayPromptStatusBox.classList.add(isErr ? "err" : "ok");
+  els.relayPromptStatusBox.textContent = msg;
+}
+
+function applyRelayPromptPrefsUi(res: {
+  custom_style_prompt: string | null;
+  default_style_prompt: string;
+  effective_style_prompt: string;
+  is_custom: boolean;
+  max_chars: number;
+}): void {
+  state.relayPromptDefault = res.default_style_prompt;
+  state.relayPromptMaxChars = res.max_chars || 1200;
+  state.relayPromptIsCustom = res.is_custom;
+  els.relayPromptTextarea.maxLength = state.relayPromptMaxChars;
+  els.relayPromptTextarea.value = res.effective_style_prompt;
+  els.relayPromptModeBadge.textContent = res.is_custom ? "カスタム適用中" : "既定";
+  els.relayPromptShortcutState.textContent = res.is_custom ? "カスタム適用中" : "既定";
+  syncRelayPromptCharCount();
+}
+
+async function loadRelayPromptPrefs(): Promise<void> {
+  try {
+    const res = await invoke<{
+      custom_style_prompt: string | null;
+      default_style_prompt: string;
+      effective_style_prompt: string;
+      is_custom: boolean;
+      max_chars: number;
+    }>("get_relay_prompt_prefs");
+    applyRelayPromptPrefsUi(res);
+  } catch (err) {
+    console.warn("get_relay_prompt_prefs failed:", err);
+  }
+}
+
+async function saveRelayPromptPrefs(resetToDefault: boolean): Promise<void> {
+  els.btnSaveRelayPrompt.disabled = true;
+  els.btnResetRelayPrompt.disabled = true;
+  showRelayPromptStatus(null);
+  try {
+    const raw = resetToDefault ? null : els.relayPromptTextarea.value;
+    const isSameAsDefault =
+      !resetToDefault &&
+      raw !== null &&
+      raw.replace(/\r\n/g, "\n").trim() === state.relayPromptDefault.replace(/\r\n/g, "\n").trim();
+    const res = await invoke<{
+      custom_style_prompt: string | null;
+      default_style_prompt: string;
+      effective_style_prompt: string;
+      is_custom: boolean;
+      max_chars: number;
+    }>("update_relay_prompt_prefs", {
+      customStylePrompt: resetToDefault || isSameAsDefault ? null : raw,
+    });
+    applyRelayPromptPrefsUi(res);
+    showRelayPromptStatus(
+      res.is_custom
+        ? "カスタム会話プロンプトを保存しました（次回の会話開始から適用されます）"
+        : "既定の会話プロンプトへ戻しました",
+      false,
+    );
+  } catch (err) {
+    showRelayPromptStatus(`保存エラー: ${String(err)}`, true);
+  } finally {
+    els.btnSaveRelayPrompt.disabled = false;
+    els.btnResetRelayPrompt.disabled = false;
+  }
+}
+
+function closeSettingsModal(): void {
+  state.settingsModalOpen = false;
+  els.settingsModal.classList.add("hidden");
+}
+
+function renderParticipantHeaderGuides(): void {
+  const hasAnyParticipant = state.participants.length > 0;
+  els.inviteEmptyState.classList.toggle("hidden", hasAnyParticipant);
+  els.btnOpenInviteMini.classList.toggle("hidden", !hasAnyParticipant);
+
+  const summary = computeExternalJoinSummary(state.participants);
+  const pendingPost = Math.max(summary.pendingPostCount, state.pendingApproval ? 1 : 0);
+  const pendingCap = Math.max(summary.pendingCapCount, state.pendingCapApproval ? 1 : 0);
+  const pendingTotal = pendingPost + pendingCap;
+
+  els.btnPendingApprovalsBadge.classList.toggle("hidden", pendingTotal === 0);
+  if (pendingTotal > 0) {
+    els.btnPendingApprovalsBadge.textContent = `🔔 承認待ち ${pendingTotal}`;
+    const details: string[] = [];
+    if (pendingPost > 0) details.push(`投稿承認待ち ${pendingPost}名`);
+    if (pendingCap > 0) details.push(`能力承認待ち ${pendingCap}名`);
+    els.participantConnectionStatus.textContent = `🔌 外部接続あり（${summary.connectedCount}名）: ${details.join(" / ")} — 下の参加者カードまたはバナーで許可できます`;
+    els.participantConnectionStatus.classList.remove("hidden");
+  } else {
+    els.participantConnectionStatus.classList.add("hidden");
+  }
 }
 
 function openMascotFirstApprovalForm(item: NearbyMascotInfo, reasonMsg?: string): void {
+  openSettingsModal("advanced");
   els.mascotConnectDetails.open = true;
   els.mascotNameInput.value = item.display_name;
   els.mascotUrlInput.value = item.endpoint_url;
@@ -2207,13 +2574,6 @@ function renderParticipantsSidebar(): void {
   }
   els.participantList.innerHTML = "";
 
-  if (state.participants.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "participant-empty-note";
-    empty.textContent = "まだ参加者がいません。下の案内から AI やマスコットを招待してください。";
-    els.participantList.appendChild(empty);
-  }
-
   for (const p of state.participants) {
     const row = document.createElement("div");
     row.className = "participant-row";
@@ -2397,6 +2757,113 @@ function renderParticipantsSidebar(): void {
     els.relayFirstSelect.value = prevFirst;
   }
   updateStageStatusOnly();
+  renderBulkLeaveControls();
+  renderParticipantHeaderGuides();
+}
+
+function getBulkLeaveTargetParticipants(): Participant[] {
+  return state.participants.filter(
+    (p) => p.client_kind === "agent" || p.client_kind === "mascot",
+  );
+}
+
+function isBulkLeaveBlocked(): boolean {
+  return Boolean(
+    state.relayStatus.running ||
+      state.demoRunning ||
+      state.speechStatus.speaking_speech_id ||
+      (state.speechStatus.queue_len || 0) > 0,
+  );
+}
+
+function renderBulkLeaveControls(): void {
+  const targets = getBulkLeaveTargetParticipants();
+  const blocked = isBulkLeaveBlocked();
+  const canBulkLeave = targets.length > 0 && !blocked;
+
+  if (!canBulkLeave) {
+    state.bulkLeaveConfirmSource = null;
+  }
+
+  // 1. 左サイドバーの全員退出ボタン＆2段階確認バー
+  els.bulkLeaveSidebarArea.classList.toggle("hidden", !canBulkLeave);
+  els.btnBulkLeaveSidebar.disabled = !canBulkLeave || state.bulkLeaveBusy;
+  els.btnBulkLeaveSidebar.textContent = state.bulkLeaveBusy
+    ? "⏳ 退出処理中…"
+    : `🚪 全員退出 (${targets.length}名)`;
+
+  const showSidebarConfirm = canBulkLeave && state.bulkLeaveConfirmSource === "sidebar";
+  els.bulkLeaveConfirmSidebar.classList.toggle("hidden", !showSidebarConfirm);
+  if (showSidebarConfirm) {
+    els.bulkLeaveConfirmSidebarText.textContent = `参加中の AI／マスコット ${targets.length} 名を全員退出（マスコットは単体へ安全復帰）させますか？`;
+    els.btnBulkLeaveConfirmSidebar.disabled = state.bulkLeaveBusy;
+    els.btnBulkLeaveCancelSidebar.disabled = state.bulkLeaveBusy;
+  }
+
+  // 2. 閉会／停止バナー内の全員退出ボタン＆2段階確認バー
+  const hasStoppedBanner = Boolean(state.currentThread?.stopped);
+  const showBannerBtn = canBulkLeave && hasStoppedBanner;
+  els.btnBulkLeaveBanner.classList.toggle("hidden", !showBannerBtn);
+  els.btnBulkLeaveBanner.disabled = !showBannerBtn || state.bulkLeaveBusy;
+  els.btnBulkLeaveBanner.textContent = state.bulkLeaveBusy
+    ? "⏳ 退出処理中…"
+    : `🚪 参加者を全員退出 (${targets.length}名)`;
+
+  const showBannerConfirm = showBannerBtn && state.bulkLeaveConfirmSource === "banner";
+  els.bulkLeaveConfirmBanner.classList.toggle("hidden", !showBannerConfirm);
+  if (showBannerConfirm) {
+    els.bulkLeaveConfirmBannerText.textContent = `参加中の AI／マスコット ${targets.length} 名を全員退出（マスコットは単体へ安全復帰）させますか？`;
+    els.btnBulkLeaveConfirmBanner.disabled = state.bulkLeaveBusy;
+    els.btnBulkLeaveCancelBanner.disabled = state.bulkLeaveBusy;
+  }
+}
+
+async function executeBulkLeaveParticipants(): Promise<void> {
+  if (state.bulkLeaveBusy) return;
+  if (isBulkLeaveBlocked()) {
+    showNotice("会話進行中または読み上げ中のため一括退出できません。完了または停止後に実行してください。");
+    state.bulkLeaveConfirmSource = null;
+    renderBulkLeaveControls();
+    return;
+  }
+  state.bulkLeaveBusy = true;
+  renderBulkLeaveControls();
+  try {
+    const res = await invoke<{
+      departed_count: number;
+      departed_ids: string[];
+      departed_names: string[];
+      failed: Array<{ participant_id: string; display_name: string; reason: string }>;
+    }>("leave_all_participants", {
+      threadId: state.currentThread?.meta.thread_id ?? null,
+    });
+    state.bulkLeaveConfirmSource = null;
+    for (const pid of res.departed_ids) {
+      avatarCutoutManager.clearParticipant(pid);
+      state.avatarSprites.delete(pid);
+      state.customAvatars.delete(pid);
+    }
+    renderParticipantsSidebar();
+    renderStage();
+    await refreshNearbyMascots();
+    if (res.failed.length > 0) {
+      const failText = res.failed.map((f) => `${f.display_name}（${f.reason}）`).join(" / ");
+      showNotice(
+        `⚠ ${res.departed_count} 名を退出しましたが、${res.failed.length} 名は単体復帰に失敗したためリストに残しました（再試行できます）: ${failText}`,
+      );
+    } else if (res.departed_count > 0) {
+      showNotice(
+        `🚪 ${res.departed_count} 名を舞台から一括退出させました（${res.departed_names.join("・")}）`,
+      );
+    } else {
+      showNotice("退出対象の AI／マスコットはいませんでした。");
+    }
+  } catch (err) {
+    showNotice(`一括退出エラー: ${String(err)}`);
+  } finally {
+    state.bulkLeaveBusy = false;
+    renderBulkLeaveControls();
+  }
 }
 
 function getStageStatusText(p: Participant): {
@@ -3077,11 +3544,11 @@ function renderStage(): void {
           <div class="stage-empty-step primary">
             <span class="stage-empty-badge">おすすめ</span>
             <div>
-              <strong>左の「🔌 AIを舞台へ招待（MCP一本化）」から「📋 参加指示文をコピー」</strong>して、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
+              <strong>左の「＋ AI を舞台へ招待する」</strong>（または上部の<strong>「⚙ 設定」→「🔌 AIを招待」</strong>）から参加指示文をコピーして、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
             </div>
           </div>
           <div class="stage-empty-step secondary">
-            補足：すでに起動している Desktop Mascot を直接つなぐ場合は、左の<strong>「⚙ 上級者向け（手動接続・マスコットMCP設定）」</strong>から接続してください。
+            補足：すでに起動している Desktop Mascot を画面へドラッグ＆ドロップするか、上部の<strong>「⚙ 設定」→「🎭 マスコット・MCP」</strong>から接続してください。
           </div>
         </div>
       `;
@@ -3398,7 +3865,7 @@ function renderThreadDetail(): void {
   els.btnSubmitPost.disabled = !hasThread || state.replay.active;
   els.btnDemoDialogue.disabled = !hasThread || busy;
   els.btnStartRelay.disabled = !hasThread || busy;
-  els.btnReplayToggle.disabled = !hasPosts || state.demoRunning || state.relayStatus.running;
+  els.btnReplayToggle.disabled = !hasThread || state.demoRunning || state.relayStatus.running;
   els.btnExportHtml.disabled = !hasThread;
 
   if (!detail) {
@@ -3483,6 +3950,25 @@ function renderThreadDetail(): void {
 function renderStopBanner(): void {
   const stopped = state.currentThread?.stopped ?? null;
   if (!stopped) {
+    const isClosingSpeech =
+      state.relayStatus.running &&
+      state.relayStatus.phase === "closing_speech" &&
+      (!state.relayStatus.thread_id ||
+        state.relayStatus.thread_id === state.currentThread?.meta.thread_id);
+    if (isClosingSpeech) {
+      els.stopBanner.classList.remove("hidden");
+      els.stopBanner.classList.add("moderator-closed");
+      els.btnCloseStoppedThread.classList.add("hidden");
+      const remaining =
+        (state.speechStatus.speaking_speech_id ? 1 : 0) +
+        Math.max(0, state.speechStatus.queue_len || 0);
+      els.stopBannerText.textContent =
+        remaining > 0
+          ? `⏳ 閉会中（読み上げ完了待ち・残り ${remaining} 件）…`
+          : "⏳ 閉会中（読み上げ完了待ち）…";
+      els.stopBannerCode.textContent = "closing_speech";
+      return;
+    }
     els.stopBanner.classList.remove("moderator-closed");
     els.stopBanner.classList.add("hidden");
     els.btnCloseStoppedThread.classList.add("hidden");
@@ -3518,6 +4004,7 @@ function renderStopBanner(): void {
   els.stopBannerCode.textContent = stopped.sub_reason
     ? `${stopped.reason} / ${stopped.sub_reason}`
     : stopped.reason;
+  renderBulkLeaveControls();
 }
 
 function autoResizePostInput(): void {
@@ -3589,15 +4076,23 @@ function renderTopbarStatus(): void {
   const relayRunning = state.relayStatus.running;
   const replayRunning = state.replay.active;
   const hasPosts = Boolean(state.currentThread && state.currentThread.posts.length > 0);
-  const active = relayRunning || state.demoRunning || isSpeaking || hasQueued || replayRunning;
+  const active =
+    relayRunning ||
+    state.demoRunning ||
+    isSpeaking ||
+    hasQueued ||
+    replayRunning ||
+    stageRecorder.isRecording();
 
   els.btnStop.disabled = !active;
   els.btnImmersiveStop.disabled = !active;
   els.btnStartRelay.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
   els.btnStartRelay.textContent = hasPosts ? "▶ リレー再開" : "▶ リレー開始";
   els.btnDemoDialogue.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
-  els.btnReplayToggle.disabled = !hasPosts || relayRunning || state.demoRunning;
-  els.btnReplayToggle.textContent = replayRunning ? "🎞 振り返り中…" : "🎞 振り返り再生";
+  els.btnReplayToggle.disabled = !state.currentThread || relayRunning || state.demoRunning;
+  const recCount = state.threadRecordings.length;
+  els.btnReplayToggle.textContent =
+    recCount > 0 ? `🎞 振り返り再生 (${recCount})` : "🎞 振り返り再生";
   els.btnExportHtml.disabled = !state.currentThread;
   els.queuePill.textContent = `キュー ${state.speechStatus.queue_len} / ${state.speechStatus.max_queue_len}`;
   els.relayRoundPill.textContent = `各 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds} 回`;
@@ -3618,6 +4113,8 @@ function renderTopbarStatus(): void {
 
   syncAutoImmersiveState();
   renderHumanTurnBar();
+  renderStopBanner();
+  renderBulkLeaveControls();
 
   if (replayRunning) {
     els.stageStatePill.textContent = state.replay.playing
@@ -3626,6 +4123,7 @@ function renderTopbarStatus(): void {
     els.stageStatePill.className = "pill tts-ready";
   } else if (relayRunning) {
     const who = state.relayStatus.active_speaker_name ?? "";
+    const prefetchWho = state.relayStatus.prefetch_speaker_name ?? "";
     if (state.relayStatus.phase === "cooldown") {
       els.stageStatePill.textContent = `⏱ クールダウン (${who}・残り ${state.relayStatus.cooldown_remaining_secs ?? 0}s)`;
       els.stageStatePill.className = "pill tts-loading";
@@ -3635,8 +4133,13 @@ function renderTopbarStatus(): void {
     } else if (state.relayStatus.phase === "waiting_human") {
       els.stageStatePill.textContent = `🟢 あなたの番です (${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
       els.stageStatePill.className = "pill speaking";
+    } else if (state.relayStatus.phase === "closing_speech") {
+      els.stageStatePill.textContent = `⏳ 閉会中（読み上げ完了待ち・${who}）`;
+      els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "waiting_speech") {
-      els.stageStatePill.textContent = `🔊 読み上げ完了待ち (${who})`;
+      els.stageStatePill.textContent = prefetchWho
+        ? `🔊 読み上げ中 (${who}・次: ${prefetchWho} 準備中)`
+        : `🔊 読み上げ完了待ち (${who})`;
       els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "waiting_reply") {
       els.stageStatePill.textContent = `⏳ 返信待ち中 (${who}・${state.relayStatus.waiting_elapsed_secs ?? 0}s)`;
@@ -3677,7 +4180,93 @@ async function selectThread(threadId: string): Promise<void> {
   renderSpeechDisplay();
   renderThreadList();
   renderThreadDetail();
+  void refreshCurrentThreadRecordings();
   renderTopbarStatus();
+}
+
+async function refreshCurrentThreadRecordings(): Promise<void> {
+  const tid = state.currentThread?.meta.thread_id;
+  if (!tid) {
+    state.threadRecordings = [];
+    renderTopbarStatus();
+    return;
+  }
+  try {
+    const items = await invoke<typeof state.threadRecordings>("list_thread_recordings", {
+      threadId: tid,
+    });
+    if (state.currentThread?.meta.thread_id === tid) {
+      state.threadRecordings = items;
+      renderTopbarStatus();
+    }
+  } catch {
+    state.threadRecordings = [];
+    renderTopbarStatus();
+  }
+}
+
+function selectReplayRecordingItem(recordingId: string): void {
+  const item = state.threadRecordings.find((r) => r.recording_id === recordingId) ?? null;
+  state.activeReplayRecordingId = item?.recording_id ?? null;
+  if (!item) {
+    els.recordingReplayVideo.pause();
+    els.recordingReplayVideo.removeAttribute("src");
+    els.recordingReplayVideo.load();
+    els.recordingReplayVideo.classList.add("hidden");
+    els.recordingReplayEmpty.classList.remove("hidden");
+    els.recordingReplayPicker.classList.add("hidden");
+    els.btnOpenRecordingExternal.classList.add("hidden");
+    els.btnRevealRecordingModal.classList.add("hidden");
+    return;
+  }
+  els.recordingReplayEmpty.classList.add("hidden");
+  els.recordingReplayVideo.classList.remove("hidden");
+  els.btnOpenRecordingExternal.classList.remove("hidden");
+  els.btnRevealRecordingModal.classList.remove("hidden");
+  const mb = (item.bytes_written / (1024 * 1024)).toFixed(1);
+  const durStr =
+    item.duration_ms > 0 ? formatRecElapsed(Math.max(1, Math.round(item.duration_ms / 1000))) : "--:--";
+  els.recordingReplayMeta.textContent = `${durStr} ・ ${mb} MB ・ ${formatShortTime(item.created_at)}`;
+  els.recordingReplayPicker.classList.remove("hidden");
+  els.recordingReplayVideo.src = item.stream_url;
+  els.recordingReplayVideo.load();
+  void els.recordingReplayVideo.play().catch(() => {
+    // autoplay制限時はコントロールから再生可能
+  });
+}
+
+async function openRecordingReplayModal(): Promise<void> {
+  if (!state.currentThread) return;
+  await refreshCurrentThreadRecordings();
+  state.recordingReplayModalOpen = true;
+  els.recordingReplayModal.classList.remove("hidden");
+  els.recordingReplayTitle.textContent = `🎞 振り返り再生：${state.currentThread.meta.topic}`;
+  els.recordingReplaySelect.innerHTML = "";
+  for (const item of state.threadRecordings) {
+    const opt = document.createElement("option");
+    opt.value = item.recording_id;
+    const dur =
+      item.duration_ms > 0 ? formatRecElapsed(Math.max(1, Math.round(item.duration_ms / 1000))) : "--:--";
+    opt.textContent = `${item.file_name} (${dur})`;
+    els.recordingReplaySelect.appendChild(opt);
+  }
+  if (state.threadRecordings.length > 0) {
+    els.recordingReplaySub.textContent =
+      "本物の声・映像のまま録画ファイルを再生しています。大きく見たい場合は右下の全画面ボタンか「外部アプリで再生」をお使いください。";
+    selectReplayRecordingItem(state.threadRecordings[0].recording_id);
+  } else {
+    els.recordingReplaySub.textContent = "このスレッドに紐づく録画ファイルは見つかりませんでした。";
+    selectReplayRecordingItem("");
+  }
+}
+
+function closeRecordingReplayModal(): void {
+  state.recordingReplayModalOpen = false;
+  state.activeReplayRecordingId = null;
+  els.recordingReplayVideo.pause();
+  els.recordingReplayVideo.removeAttribute("src");
+  els.recordingReplayVideo.load();
+  els.recordingReplayModal.classList.add("hidden");
 }
 
 function setStageTheme(theme: string): void {
@@ -3840,6 +4429,9 @@ function startSilentReplayLoop(): void {
       renderSpeechDisplay();
       updateReplayReadout();
       renderTopbarStatus();
+      if (stageRecorder.currentMode() === "replay") {
+        void stopAndSaveStageRecording(false);
+      }
       return;
     }
 
@@ -3946,6 +4538,9 @@ async function runAudioReplayFromCue(startIndex: number): Promise<void> {
     renderSpeechDisplay();
     updateReplayReadout();
     renderTopbarStatus();
+    if (stageRecorder.currentMode() === "replay") {
+      void stopAndSaveStageRecording(false);
+    }
   }
 }
 
@@ -3984,7 +4579,7 @@ function seekReplayToMs(targetMs: number, forcePlay: boolean): void {
   }
 }
 
-async function enterReplayMode(): Promise<void> {
+async function enterReplayMode(opts?: { recordVideo?: boolean }): Promise<void> {
   if (!state.currentThread) return;
   if (state.relayStatus.running || state.demoRunning) {
     showNotice("リレーまたはデモが進行中のため、停止してから振り返り再生を開始してください。");
@@ -4023,6 +4618,10 @@ async function enterReplayMode(): Promise<void> {
       await state.stageClient.preloadUserBackgrounds(preloadBgEntries);
     }
 
+    if (opts?.recordVideo) {
+      els.replayAudioToggle.checked = true;
+    }
+
     state.replay.active = true;
     state.replay.playing = true;
     state.replay.audioEnabled = els.replayAudioToggle.checked;
@@ -4043,6 +4642,16 @@ async function enterReplayMode(): Promise<void> {
     renderTopbarStatus();
     updateReplayReadout();
 
+    if (opts?.recordVideo) {
+      try {
+        await stageRecorder.start(state.currentThread.meta.thread_id, "replay");
+        updateRecPill(true, 0);
+        renderTopbarStatus();
+      } catch (recErr) {
+        showNotice(`録画の開始に失敗しました（振り返り再生のみ続行します）: ${String(recErr)}`);
+      }
+    }
+
     if (state.replay.audioEnabled) {
       void runAudioReplayFromCue(0);
     } else {
@@ -4055,6 +4664,9 @@ async function enterReplayMode(): Promise<void> {
 
 function exitReplayMode(): void {
   if (!state.replay.active) return;
+  if (stageRecorder.currentMode() === "replay") {
+    void stopAndSaveStageRecording(false);
+  }
   stopReplayLoopsOnly();
   state.replay.active = false;
   state.replay.playing = false;
@@ -4094,6 +4706,158 @@ function dismissExportToast(): void {
   }
   if (els.exportToastHost) {
     els.exportToastHost.innerHTML = "";
+  }
+}
+
+function formatRecElapsed(secs: number): string {
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function updateRecPill(active: boolean, elapsedSecs = 0): void {
+  const label = `🔴 REC ${formatRecElapsed(elapsedSecs)}`;
+  els.recStatusPill.classList.toggle("hidden", !active);
+  els.immersiveRecPill.classList.toggle("hidden", !active);
+  if (active) {
+    els.recStatusPill.textContent = label;
+    els.immersiveRecPill.textContent = label;
+  }
+  const btnText = active ? "⏹ 録画停止" : "🎥 録画";
+  els.btnLiveRecordToggle.textContent = btnText;
+  els.btnLiveRecordToggle.classList.toggle("is-recording", active);
+  els.btnLiveRecordToggle.setAttribute("aria-pressed", String(active));
+  els.btnImmersiveRecord.textContent = btnText;
+  els.btnImmersiveRecord.classList.toggle("is-recording", active);
+  els.btnImmersiveRecord.setAttribute("aria-pressed", String(active));
+  els.btnImmersiveRecord.title = active
+    ? "没入状態のまま録画を停止・保存します（録画確定後に通常画面へ戻ります）"
+    : "没入状態のままウィンドウ全体を MP4/WebM で録画開始します";
+}
+
+const stageRecorder = new StageRecorder({
+  getSnapshot: () => ({
+    topic: state.currentThread?.meta.topic ?? "",
+    stagePaneEl: els.stagePane,
+    stageBgImgEl: els.stageBgImg,
+    stageBgVideoEl: els.stageBgVideo,
+    stageBgOverlayEl: els.stageBgOverlay,
+    stageGridEl: els.stageGrid,
+    stageSubtitleEl: els.stageSubtitle,
+    activeSpeech: state.activeSpeechDisplay
+      ? {
+          speakerName: state.activeSpeechDisplay.speakerName,
+          accentColor: state.activeSpeechDisplay.accentColor,
+          text: state.activeSpeechDisplay.text,
+          mode: state.activeSpeechDisplay.mode,
+        }
+      : null,
+  }),
+  getQualityPreset: () => state.recordingQuality,
+  acquireAudioStream: () => speechPlayer.acquireRecordingAudioStream(),
+  releaseAudioStream: () => speechPlayer.releaseRecordingAudioStream(),
+  onTick: (secs) => {
+    updateRecPill(true, secs);
+  },
+  onExternalStop: () => {
+    void stopAndSaveStageRecording(false);
+  },
+  onError: (detail) => {
+    showNotice(`録画エラー: ${detail}`);
+  },
+});
+
+async function toggleManualWindowRecording(): Promise<void> {
+  if (stageRecorder.isRecording()) {
+    await stopAndSaveStageRecording(false);
+    return;
+  }
+  try {
+    await stageRecorder.start(state.currentThread?.meta.thread_id ?? null, "window");
+    updateRecPill(true, 0);
+    renderTopbarStatus();
+  } catch (err) {
+    updateRecPill(false);
+    renderTopbarStatus();
+    syncAutoImmersiveState();
+    if (err instanceof RecordingCancelledError) {
+      showNotice("録画をキャンセルしました");
+    } else {
+      showNotice(`録画を開始できませんでした: ${String(err)}`);
+    }
+  }
+}
+
+function showRecordingSavedToast(res: StageRecordingResult): void {
+  if (!els.exportToastHost || !res.saved || !res.file_path) return;
+  dismissExportToast();
+
+  const mb = (res.bytes_written / (1024 * 1024)).toFixed(2);
+  const secs = Math.max(1, Math.round(res.durationMs / 1000));
+  const safePath = formatPrivacySafeExportPath(res.file_path);
+
+  const card = document.createElement("div");
+  card.className = "export-toast";
+  card.setAttribute("role", "status");
+  card.innerHTML = `
+    <div class="export-toast-head">
+      <div class="export-toast-title">🎬 ステージ録画を保存しました（.${escapeHtml(res.extension)}）</div>
+      <button type="button" class="btn-mini export-toast-close" data-rec-close="1" title="通知を閉じる">×</button>
+    </div>
+    <div class="export-toast-path">📁 ${escapeHtml(safePath)}</div>
+    <div class="export-toast-meta">長さ 約 ${secs} 秒 ・ ${escapeHtml(mb)} MB</div>
+    <div class="export-toast-actions">
+      <button type="button" class="btn-mini btn-export-reveal" data-rec-reveal="1">📁 フォルダを開く</button>
+      <button type="button" class="btn-mini btn-export-copy" data-rec-copy="1">📋 パスをコピー</button>
+    </div>
+  `;
+
+  card.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target.closest("[data-rec-close]")) {
+      dismissExportToast();
+      return;
+    }
+    if (target.closest("[data-rec-reveal]")) {
+      try {
+        await invoke("reveal_stage_recording_in_folder", { filePath: res.file_path });
+      } catch (err) {
+        showNotice(`フォルダを開けませんでした: ${String(err)}`);
+      }
+      return;
+    }
+    if (target.closest("[data-rec-copy]")) {
+      try {
+        await navigator.clipboard.writeText(res.file_path ?? "");
+        showNotice("録画ファイルのパスをクリップボードへコピーしました");
+      } catch {
+        showNotice(`パス: ${res.file_path ?? ""}`);
+      }
+    }
+  });
+
+  els.exportToastHost.appendChild(card);
+  state.exportToastTimer = window.setTimeout(() => {
+    dismissExportToast();
+  }, 15000);
+}
+
+async function stopAndSaveStageRecording(discard = false): Promise<void> {
+  try {
+    const res = await stageRecorder.stopAndSave(discard);
+    updateRecPill(false);
+    renderTopbarStatus();
+    if (res && res.saved) {
+      showRecordingSavedToast(res);
+      void refreshCurrentThreadRecordings();
+    }
+  } catch (err) {
+    updateRecPill(false);
+    renderTopbarStatus();
+    showNotice(`録画の保存に失敗しました: ${String(err)}`);
+  } finally {
+    // 映像トラック停止・録画確定後（または失敗時）に、保留していた自動没入解除を反映する（Issue #53）
+    syncAutoImmersiveState();
   }
 }
 
@@ -4225,13 +4989,13 @@ async function exportCurrentThreadHtml(): Promise<void> {
     showNotice(
       `📄 静的HTML（無音・自己完結版）を書き出しました ${truncNote} [${kb} KB]: ${safePath}`,
     );
-    els.btnExportHtml.textContent = "✓ 書き出し完了";
+    els.btnExportHtml.textContent = "✓ 完了";
     state.exportBtnResetTimer = window.setTimeout(() => {
-      els.btnExportHtml.textContent = "📄 HTML書き出し";
+      els.btnExportHtml.textContent = "📄 HTML";
       state.exportBtnResetTimer = null;
     }, 2600);
   } catch (err) {
-    els.btnExportHtml.textContent = "📄 HTML書き出し";
+    els.btnExportHtml.textContent = "📄 HTML";
     showNotice(`静的HTML書き出しエラー: ${String(err)}`);
   } finally {
     els.btnExportHtml.disabled = !state.currentThread;
@@ -4497,6 +5261,14 @@ async function startRelayForCurrentThread(): Promise<void> {
   }
   const maxRounds = clampRelayMaxRounds(els.relayMaxRounds.value);
   try {
+    if (els.relayAutoRecordCheckbox.checked && !stageRecorder.isRecording()) {
+      try {
+        await stageRecorder.start(state.currentThread.meta.thread_id, "live");
+        updateRecPill(true, 0);
+      } catch (recErr) {
+        showNotice(`自動録画を開始できませんでした（会話のみ開始します）: ${String(recErr)}`);
+      }
+    }
     await invoke("start_relay_conversation", {
       payload: {
         thread_id: state.currentThread.meta.thread_id,
@@ -4504,9 +5276,15 @@ async function startRelayForCurrentThread(): Promise<void> {
         moderator_id: moderatorId,
         max_rounds: maxRounds,
         wait_for_speech: els.relayWaitSpeechCheckbox.checked,
+        prefetch_next_speaker:
+          els.relayWaitSpeechCheckbox.checked && els.relayPrefetchCheckbox.checked,
       },
     });
+    renderTopbarStatus();
   } catch (err) {
+    if (stageRecorder.currentMode() === "live") {
+      await stopAndSaveStageRecording(true);
+    }
     showNotice(`リレー開始エラー: ${String(err)}`);
   }
 }
@@ -5568,6 +6346,14 @@ function bindEvents(): void {
     syncCreateThreadActionUi();
   });
 
+  const syncPrefetchCheckboxState = () => {
+    const waitEnabled = els.relayWaitSpeechCheckbox.checked;
+    els.relayPrefetchCheckbox.disabled = !waitEnabled;
+    els.relayPrefetchLabel.style.opacity = waitEnabled ? "1" : "0.5";
+  };
+  els.relayWaitSpeechCheckbox.addEventListener("change", syncPrefetchCheckboxState);
+  syncPrefetchCheckboxState();
+
   els.joinToastStack.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
     const expandPid = target.dataset.toastExpand;
@@ -5847,10 +6633,42 @@ function bindEvents(): void {
   });
 
   els.btnReplayToggle.addEventListener("click", () => {
-    if (state.replay.active) {
-      exitReplayMode();
-    } else {
-      void enterReplayMode();
+    void openRecordingReplayModal();
+  });
+
+  els.btnCloseRecordingReplay.addEventListener("click", () => {
+    closeRecordingReplayModal();
+  });
+
+  els.recordingReplayModal.addEventListener("click", (ev) => {
+    if (ev.target === els.recordingReplayModal) {
+      closeRecordingReplayModal();
+    }
+  });
+
+  els.recordingReplaySelect.addEventListener("change", () => {
+    selectReplayRecordingItem(els.recordingReplaySelect.value);
+  });
+
+  els.btnOpenRecordingExternal.addEventListener("click", async () => {
+    if (!state.activeReplayRecordingId) return;
+    els.recordingReplayVideo.pause();
+    try {
+      await invoke("open_stage_recording_in_player", {
+        recordingId: state.activeReplayRecordingId,
+      });
+    } catch (err) {
+      showNotice(`外部アプリで再生できませんでした: ${String(err)}`);
+    }
+  });
+
+  els.btnRevealRecordingModal.addEventListener("click", async () => {
+    const item = state.threadRecordings.find((r) => r.recording_id === state.activeReplayRecordingId);
+    if (!item) return;
+    try {
+      await invoke("reveal_stage_recording_in_folder", { filePath: item.file_path });
+    } catch (err) {
+      showNotice(`フォルダを開けませんでした: ${String(err)}`);
     }
   });
 
@@ -5864,6 +6682,101 @@ function bindEvents(): void {
 
   els.btnCloseDiary.addEventListener("click", () => {
     closeDiaryModal();
+  });
+
+  els.btnOpenSettings.addEventListener("click", () => {
+    openSettingsModal();
+  });
+  els.btnOpenInviteMini.addEventListener("click", () => {
+    openSettingsModal("invite");
+  });
+  els.btnEmptyInviteAi.addEventListener("click", () => {
+    openSettingsModal("invite");
+  });
+  els.btnCloseSettings.addEventListener("click", () => {
+    closeSettingsModal();
+  });
+  els.settingsModal.addEventListener("click", (ev) => {
+    if (ev.target === els.settingsModal) {
+      closeSettingsModal();
+    }
+  });
+  els.settingsTabInvite.addEventListener("click", () => setSettingsTab("invite"));
+  els.settingsTabVoice.addEventListener("click", () => setSettingsTab("voice"));
+  els.settingsTabAdvanced.addEventListener("click", () => setSettingsTab("advanced"));
+  els.settingsTabPrompt.addEventListener("click", () => {
+    setSettingsTab("prompt");
+    showRelayPromptStatus(null);
+  });
+  els.settingsTabRecording.addEventListener("click", () => {
+    setSettingsTab("recording");
+    showRecordingPrefsStatus(null);
+    void loadRecordingPrefs();
+  });
+  els.recordingQualityGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-recording-quality]");
+    if (!btn) return;
+    const q = btn.dataset.recordingQuality as RecordingQualityPreset;
+    if (q === "standard" || q === "high" || q === "ultra") {
+      renderRecordingQualitySelection(q);
+    }
+  });
+  els.btnPickRecordingDir.addEventListener("click", async () => {
+    els.btnPickRecordingDir.disabled = true;
+    try {
+      const picked = await invoke<string | null>("pick_recording_save_dir");
+      if (picked) {
+        els.recordingSaveDirInput.value = picked;
+        showRecordingPrefsStatus("フォルダを選択しました。「💾 保存」を押すと確定します。");
+      }
+    } catch (err) {
+      showRecordingPrefsStatus(`フォルダ選択に失敗しました: ${String(err)}`, true);
+    } finally {
+      els.btnPickRecordingDir.disabled = false;
+    }
+  });
+  els.btnOpenRecordingDir.addEventListener("click", async () => {
+    try {
+      await invoke("open_recording_save_dir");
+    } catch (err) {
+      showRecordingPrefsStatus(`フォルダを開けませんでした: ${String(err)}`, true);
+    }
+  });
+  els.btnSaveRecordingPrefs.addEventListener("click", () => {
+    void saveRecordingPrefs(false);
+  });
+  els.btnResetRecordingDir.addEventListener("click", () => {
+    void saveRecordingPrefs(true);
+  });
+  els.btnEditRelayPrompt.addEventListener("click", () => {
+    showRelayPromptStatus(null);
+    openSettingsModal("prompt");
+    els.relayPromptTextarea.focus();
+  });
+  els.relayPromptTextarea.addEventListener("input", () => {
+    syncRelayPromptCharCount();
+  });
+  els.btnSaveRelayPrompt.addEventListener("click", () => {
+    void saveRelayPromptPrefs(false);
+  });
+  els.btnResetRelayPrompt.addEventListener("click", () => {
+    void saveRelayPromptPrefs(true);
+  });
+  els.btnPendingApprovalsBadge.addEventListener("click", () => {
+    if (state.pendingApproval) {
+      els.approvalBanner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      els.btnApprovePost.focus();
+      return;
+    }
+    if (state.pendingCapApproval) {
+      els.capApprovalBanner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      els.capApprovalToken.focus();
+      return;
+    }
+    const firstPending = els.participantList.querySelector<HTMLElement>(".perm-badge.pending");
+    if (firstPending) {
+      firstPending.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   });
 
   els.btnCloseStoppedThread.addEventListener("click", async () => {
@@ -5886,6 +6799,32 @@ function bindEvents(): void {
     } finally {
       els.btnCloseStoppedThread.disabled = false;
     }
+  });
+
+  els.btnBulkLeaveSidebar.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource =
+      state.bulkLeaveConfirmSource === "sidebar" ? null : "sidebar";
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveCancelSidebar.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource = null;
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveConfirmSidebar.addEventListener("click", () => {
+    void executeBulkLeaveParticipants();
+  });
+
+  els.btnBulkLeaveBanner.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource =
+      state.bulkLeaveConfirmSource === "banner" ? null : "banner";
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveCancelBanner.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource = null;
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveConfirmBanner.addEventListener("click", () => {
+    void executeBulkLeaveParticipants();
   });
 
   type PendingDropJoin = {
@@ -6306,6 +7245,14 @@ function bindEvents(): void {
     const cue = state.replay.timeline.cues.find((c) => c.post_id === postId);
     if (!cue) return;
     seekReplayToMs(cue.start_ms, true);
+  });
+
+  els.btnLiveRecordToggle.addEventListener("click", () => {
+    void toggleManualWindowRecording();
+  });
+
+  els.btnImmersiveRecord.addEventListener("click", () => {
+    void toggleManualWindowRecording();
   });
 
   els.btnStop.addEventListener("click", () => {
@@ -6880,6 +7827,16 @@ function bindEvents(): void {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (state.recordingReplayModalOpen) {
+        ev.preventDefault();
+        closeRecordingReplayModal();
+        return;
+      }
+      if (state.settingsModalOpen) {
+        ev.preventDefault();
+        closeSettingsModal();
+        return;
+      }
       if (state.diary.open) {
         ev.preventDefault();
         closeDiaryModal();
@@ -6893,6 +7850,9 @@ function bindEvents(): void {
   });
 
   window.addEventListener("beforeunload", () => {
+    if (stageRecorder.isRecording()) {
+      void stageRecorder.stopAndSave(true);
+    }
     releaseStageBgVideo();
     state.stageClient?.dispose();
   });
@@ -7052,10 +8012,15 @@ async function subscribeTauriEvents(): Promise<void> {
     renderParticipantsSidebar();
   });
 
-  await listen<{ participant_id: string; display_name: string; kicked?: boolean }>(
+  await listen<{
+    participant_id: string;
+    display_name: string;
+    kicked?: boolean;
+    bulk_leave?: boolean;
+  }>(
     "stage:participant_left",
     (ev) => {
-      const { participant_id, display_name, kicked } = ev.payload;
+      const { participant_id, display_name, kicked, bulk_leave } = ev.payload;
       state.participants = state.participants.filter((p) => p.participant_id !== participant_id);
       delete state.mascotLeaseActive[participant_id];
       delete state.participantEmotions[participant_id];
@@ -7081,11 +8046,13 @@ async function subscribeTauriEvents(): Promise<void> {
       }
       renderParticipantsSidebar();
       renderStage();
-      showNotice(
-        kicked
-          ? `🚪 ${display_name} を舞台から退出させました`
-          : `👋 ${display_name} が舞台から退出しました`,
-      );
+      if (!bulk_leave) {
+        showNotice(
+          kicked
+            ? `🚪 ${display_name} を舞台から退出させました`
+            : `👋 ${display_name} が舞台から退出しました`,
+        );
+      }
     },
   );
 
@@ -7258,6 +8225,9 @@ async function subscribeTauriEvents(): Promise<void> {
       state.currentThread.stopped = ev.payload;
       renderThreadDetail();
     }
+    if (stageRecorder.currentMode() === "live" || stageRecorder.currentMode() === "window") {
+      void stopAndSaveStageRecording(false);
+    }
   });
 
   await listen<{ thread_id: string; message: string }>("stage:notice", (ev) => {
@@ -7331,6 +8301,8 @@ async function bootstrap(): Promise<void> {
   renderMascotAdapterList();
   void refreshNearbyMascots();
   void loadVoicePrefsInitial();
+  void loadRelayPromptPrefs();
+  void loadRecordingPrefs();
   renderApprovalBanner();
   renderCapabilityApprovalBanner();
   renderParticipantsSidebar();

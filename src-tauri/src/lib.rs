@@ -85,8 +85,13 @@ pub struct AppState {
     pub stashed_mascot_permissions: Arc<Mutex<HashMap<String, ParticipantPermissions>>>,
     pub avatar_cache: AvatarCacheStore,
     pub voice_prefs: Arc<Mutex<VoicePrefsStore>>,
+    pub relay_prompt_prefs: Arc<Mutex<RelayPromptPrefs>>,
+    pub recording_prefs: Arc<Mutex<RecordingPrefs>>,
+    pub recording_index: Arc<Mutex<Vec<RecordingIndexEntry>>>,
     pub startup_voice_cleanup_notice: Arc<Mutex<Option<String>>>,
     pub exported_html_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
+    pub active_recordings: Arc<Mutex<HashMap<String, ActiveRecordingSession>>>,
+    pub saved_recording_paths: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     pub render_speech_limiter: Arc<Semaphore>,
     pub render_pacer: Arc<Mutex<ParticipantRatePacer>>,
     pub speech_config: Arc<Mutex<SpeechConfig>>,
@@ -97,6 +102,406 @@ pub struct AppState {
     pub demo_stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_demo_thread_id: Arc<Mutex<Option<String>>>,
     pub demo_mode: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayPromptPrefs {
+    #[serde(default)]
+    pub custom_style_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelayPromptPrefsResponse {
+    pub custom_style_prompt: Option<String>,
+    pub default_style_prompt: String,
+    pub effective_style_prompt: String,
+    pub is_custom: bool,
+    pub max_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingPrefs {
+    #[serde(default = "default_recording_quality")]
+    pub quality: String,
+    #[serde(default)]
+    pub custom_save_dir: Option<String>,
+}
+
+fn default_recording_quality() -> String {
+    "standard".to_string()
+}
+
+impl Default for RecordingPrefs {
+    fn default() -> Self {
+        Self {
+            quality: default_recording_quality(),
+            custom_save_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordingPrefsResponse {
+    pub quality: String,
+    pub custom_save_dir: Option<String>,
+    pub effective_save_dir: String,
+    pub default_save_dir: String,
+    pub previous_save_dir: Option<String>,
+}
+
+fn normalize_recording_quality(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => "high",
+        "ultra" => "ultra",
+        _ => "standard",
+    }
+}
+
+fn default_recording_prefs_path() -> PathBuf {
+    default_adapters_path()
+        .parent()
+        .map(|p| p.join("recording_prefs.json"))
+        .unwrap_or_else(|| PathBuf::from("recording_prefs.json"))
+}
+
+fn load_recording_prefs(path: &std::path::Path) -> RecordingPrefs {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return RecordingPrefs::default();
+    };
+    let Ok(mut parsed) = serde_json::from_str::<RecordingPrefs>(&raw) else {
+        return RecordingPrefs::default();
+    };
+    parsed.quality = normalize_recording_quality(&parsed.quality).to_string();
+    parsed.custom_save_dir = parsed
+        .custom_save_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    parsed
+}
+
+fn save_recording_prefs(path: &std::path::Path, prefs: &RecordingPrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("録画設定フォルダの作成に失敗しました: {}", e))?;
+    }
+    let json = serde_json::to_string_pretty(prefs)
+        .map_err(|e| format!("録画設定のシリアライズに失敗しました: {}", e))?;
+    std::fs::write(path, json).map_err(|e| format!("録画設定の保存に失敗しました: {}", e))
+}
+
+fn is_forbidden_recording_dir(path: &std::path::Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let norm = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        let blocked = [
+            "c:\\windows",
+            "c:\\program files",
+            "c:\\program files (x86)",
+            "c:\\programdata",
+        ];
+        if blocked.iter().any(|b| norm == *b || norm.starts_with(&format!("{}\\", b))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_and_prepare_recording_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("保存先フォルダのパスが空です".to_string());
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err("保存先フォルダは絶対パスで指定してください".to_string());
+    }
+    if is_forbidden_recording_dir(&candidate) {
+        return Err("システムフォルダやドライブ直下は録画保存先に指定できません".to_string());
+    }
+    std::fs::create_dir_all(&candidate)
+        .map_err(|e| format!("保存先フォルダを作成できませんでした: {}", e))?;
+    let canonical = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone()),
+    );
+    if is_forbidden_recording_dir(&canonical) {
+        return Err("システムフォルダやドライブ直下は録画保存先に指定できません".to_string());
+    }
+    // 書き込み可能テスト（空ファイルを書いて即削除）
+    let probe_path = canonical.join(format!(
+        ".aionstage_write_probe_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe_path)
+        .map_err(|e| format!("保存先フォルダへ書き込めません（権限を確認してください）: {}", e))?;
+    let _ = std::fs::remove_file(&probe_path);
+    Ok(canonical)
+}
+
+fn resolve_effective_recordings_dir(prefs: &RecordingPrefs) -> PathBuf {
+    if let Some(custom) = prefs.custom_save_dir.as_deref() {
+        let p = PathBuf::from(custom);
+        if p.is_absolute() && !is_forbidden_recording_dir(&p) {
+            return p;
+        }
+    }
+    default_recordings_dir()
+}
+
+fn build_recording_prefs_response(
+    prefs: &RecordingPrefs,
+    previous_save_dir: Option<String>,
+) -> RecordingPrefsResponse {
+    let default_dir = default_recordings_dir();
+    let effective_dir = resolve_effective_recordings_dir(prefs);
+    RecordingPrefsResponse {
+        quality: normalize_recording_quality(&prefs.quality).to_string(),
+        custom_save_dir: prefs.custom_save_dir.clone(),
+        effective_save_dir: effective_dir.to_string_lossy().to_string(),
+        default_save_dir: default_dir.to_string_lossy().to_string(),
+        previous_save_dir,
+    }
+}
+
+#[tauri::command]
+fn get_recording_prefs(state: State<'_, AppState>) -> RecordingPrefsResponse {
+    let prefs = state
+        .recording_prefs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    build_recording_prefs_response(&prefs, None)
+}
+
+#[tauri::command]
+fn update_recording_prefs(
+    state: State<'_, AppState>,
+    quality: Option<String>,
+    custom_save_dir: Option<String>,
+) -> Result<RecordingPrefsResponse, String> {
+    let prev = state
+        .recording_prefs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let prev_effective = resolve_effective_recordings_dir(&prev);
+
+    let next_quality = quality
+        .as_deref()
+        .map(normalize_recording_quality)
+        .unwrap_or_else(|| normalize_recording_quality(&prev.quality))
+        .to_string();
+
+    let next_custom_dir = match custom_save_dir {
+        None => prev.custom_save_dir.clone(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let prepared = validate_and_prepare_recording_dir(trimmed)?;
+                let default_canon = strip_windows_verbatim_prefix(
+                    &std::fs::canonicalize(default_recordings_dir())
+                        .unwrap_or_else(|_| default_recordings_dir()),
+                );
+                if prepared == default_canon {
+                    None
+                } else {
+                    Some(prepared.to_string_lossy().to_string())
+                }
+            }
+        }
+    };
+
+    let next = RecordingPrefs {
+        quality: next_quality,
+        custom_save_dir: next_custom_dir,
+    };
+    save_recording_prefs(&default_recording_prefs_path(), &next)?;
+    if let Ok(mut guard) = state.recording_prefs.lock() {
+        *guard = next.clone();
+    }
+
+    let next_effective = resolve_effective_recordings_dir(&next);
+    let previous_save_dir = if next_effective != prev_effective {
+        Some(prev_effective.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    Ok(build_recording_prefs_response(&next, previous_save_dir))
+}
+
+#[tauri::command]
+fn open_recording_save_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let prefs = state
+        .recording_prefs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let dir = resolve_effective_recordings_dir(&prefs);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("録画フォルダの作成に失敗しました: {}", e))?;
+    let canonical = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()),
+    );
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("フォルダを開けませんでした: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("フォルダを開けませんでした: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("フォルダを開けませんでした: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_recording_save_dir(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let initial = {
+        let prefs = state
+            .recording_prefs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        resolve_effective_recordings_dir(&prefs)
+    };
+    tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let init_str = initial.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 Add-Type -AssemblyName System.Windows.Forms; \
+                 $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                 $d.Description = 'AI on Stage 録画ファイルの保存先フォルダを選択してください'; \
+                 $d.ShowNewFolderButton = $true; \
+                 if (Test-Path '{}') {{ $d.SelectedPath = '{}' }}; \
+                 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Write($d.SelectedPath) }}",
+                init_str, init_str
+            );
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("フォルダ選択ダイアログを起動できませんでした: {}", e))?;
+            if !out.status.success() {
+                return Err("フォルダ選択ダイアログの実行に失敗しました".to_string());
+            }
+            let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if selected.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(selected))
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = initial;
+            Err("このOSでは直接パス入力で保存先を指定してください".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("フォルダ選択タスクが中断されました: {}", e))?
+}
+
+fn default_relay_prompt_path() -> PathBuf {
+    default_adapters_path()
+        .parent()
+        .map(|p| p.join("relay_prompt.json"))
+        .unwrap_or_else(|| PathBuf::from("relay_prompt.json"))
+}
+
+fn load_relay_prompt_prefs(path: &std::path::Path) -> RelayPromptPrefs {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return RelayPromptPrefs::default();
+    };
+    let Ok(mut prefs) = serde_json::from_str::<RelayPromptPrefs>(&raw) else {
+        return RelayPromptPrefs::default();
+    };
+    if let Some(ref text) = prefs.custom_style_prompt {
+        prefs.custom_style_prompt = stage_core::prefix::normalize_custom_relay_style_prompt(text)
+            .ok()
+            .flatten();
+    }
+    prefs
+}
+
+fn save_relay_prompt_prefs(path: &std::path::Path, prefs: &RelayPromptPrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("設定ディレクトリの作成に失敗しました: {}", e))?;
+    }
+    let body = serde_json::to_string_pretty(prefs)
+        .map_err(|e| format!("会話プロンプト設定のシリアライズに失敗しました: {}", e))?;
+    std::fs::write(path, body)
+        .map_err(|e| format!("会話プロンプト設定の保存に失敗しました: {}", e))
+}
+
+fn build_relay_prompt_response(prefs: &RelayPromptPrefs) -> RelayPromptPrefsResponse {
+    let default_str = stage_core::prefix::DEFAULT_RELAY_STYLE_PROMPT.to_string();
+    let is_custom = prefs.custom_style_prompt.is_some();
+    let effective = prefs
+        .custom_style_prompt
+        .clone()
+        .unwrap_or_else(|| default_str.clone());
+    RelayPromptPrefsResponse {
+        custom_style_prompt: prefs.custom_style_prompt.clone(),
+        default_style_prompt: default_str,
+        effective_style_prompt: effective,
+        is_custom,
+        max_chars: stage_core::prefix::MAX_CUSTOM_RELAY_STYLE_PROMPT_CHARS,
+    }
+}
+
+#[tauri::command]
+fn get_relay_prompt_prefs(state: State<'_, AppState>) -> RelayPromptPrefsResponse {
+    let prefs = state
+        .relay_prompt_prefs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    build_relay_prompt_response(&prefs)
+}
+
+#[tauri::command]
+fn update_relay_prompt_prefs(
+    state: State<'_, AppState>,
+    custom_style_prompt: Option<String>,
+) -> Result<RelayPromptPrefsResponse, String> {
+    let normalized = match custom_style_prompt {
+        Some(raw) => stage_core::prefix::normalize_custom_relay_style_prompt(&raw)?,
+        None => None,
+    };
+    let next = RelayPromptPrefs {
+        custom_style_prompt: normalized.clone(),
+    };
+    save_relay_prompt_prefs(&default_relay_prompt_path(), &next)?;
+    if let Ok(mut guard) = state.relay_prompt_prefs.lock() {
+        *guard = next.clone();
+    }
+    state.relay.set_custom_style_prompt(normalized);
+    Ok(build_relay_prompt_response(&next))
 }
 
 /// 5 秒間隔の `renew` で一時的な通信エラーを許容する連続回数（3 回 = 15 秒 ＜ TTL 45 秒）。
@@ -504,6 +909,48 @@ async fn release_stage_participation_lease(
     }
 }
 
+/// 舞台参加リースの解除を試みる（一括退出用）。
+/// - リース未保持の場合は `Ok(false)`
+/// - `leave` 成功時はリースを削除・自動更新タスクを停止して `Ok(true)`
+/// - `leave` がタイムアウト・通信エラー等で失敗した場合はリースを削除せず `Err(理由)` を返し、
+///   呼び出し側でその参加者をリストに残して再試行できるようにする（Muse レビュー要件）。
+async fn try_release_stage_participation_lease(
+    stage_leases: &Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
+    participant_id: &str,
+) -> Result<bool, String> {
+    let target = stage_leases.lock().ok().and_then(|map| {
+        map.get(participant_id)
+            .map(|e| (e.lease_id.clone(), e.adapter.clone()))
+    });
+    let Some((lease_id, adapter)) = target else {
+        return Ok(false);
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.stage_participation(
+            "leave",
+            Some(&lease_id),
+            DEFAULT_STAGE_LEASE_TTL_SECS,
+            "AI on Stage",
+        ),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            if let Some(entry) = stage_leases
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(participant_id))
+            {
+                let _ = entry.stop_tx.send(true);
+            }
+            Ok(true)
+        }
+        Ok(Err(e)) => Err(format!("単体復帰（leave）に失敗しました: {}", e)),
+        Err(_) => Err("単体復帰（leave）がタイムアウトしました（3秒）".to_string()),
+    }
+}
+
 /// 舞台参加リース対応マスコットの生存を厳密な `renew(lease_id)` で確認する。
 /// マスコット側でトレイ手動復帰・別セッション上書き・連携OFF等が起きていた場合は、
 /// 自動再 enter せずリースを終了して UI へ `🔓 単体復帰中` を通知し、二重発話防止のため Err を返す。
@@ -694,6 +1141,216 @@ async fn kick_participant(
     }))
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BulkLeaveFailure {
+    pub participant_id: String,
+    pub display_name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkLeaveResult {
+    pub departed_count: usize,
+    pub departed_ids: Vec<String>,
+    pub departed_names: Vec<String>,
+    pub failed: Vec<BulkLeaveFailure>,
+}
+
+/// 一括退出の実行可否ガード（会議進行中および閉会読み上げ中・再生中は拒否する）。
+fn check_bulk_leave_allowed(relay_running: bool, audio_idle: bool) -> Result<(), String> {
+    if relay_running {
+        return Err(
+            "リレー会話が進行中のため一括退出できません。停止または閉会完了後に実行してください"
+                .to_string(),
+        );
+    }
+    if !audio_idle {
+        return Err(
+            "読み上げ再生中（閉会読み上げ待ちを含む）のため一括退出できません。読み上げ完了後または停止後に実行してください"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 一括退出の対象となる外部 AI（Agent）およびマスコット（Mascot）のみ抽出する。
+/// 人間（Human）およびデモ参加者（LocalDemo）は対象外。
+fn collect_bulk_leave_targets(reg: &ParticipantRegistry) -> Vec<Participant> {
+    reg.list()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.client_kind,
+                stage_participants::ClientKind::Agent | stage_participants::ClientKind::Mascot
+            )
+        })
+        .collect()
+}
+
+/// 会議終了後（閉会後・停止中・読み上げ完了後）に、参加中の全 AI／マスコットを一括で舞台から退出させる。
+/// - マスコットは舞台参加リースを解除して単体表示へ安全復帰させたうえで舞台リストから外す（`persist_token=true` の接続設定は残す）。
+/// - 単体復帰に失敗したマスコットは舞台リストへ残して再試行可能とし、他の参加者の退出処理は続行する。
+#[tauri::command]
+async fn leave_all_participants(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<BulkLeaveResult, String> {
+    check_bulk_leave_allowed(state.relay.is_running(), state.audio.is_idle())?;
+
+    let targets = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        collect_bulk_leave_targets(&reg)
+    };
+
+    if targets.is_empty() {
+        return Ok(BulkLeaveResult {
+            departed_count: 0,
+            departed_ids: Vec::new(),
+            departed_names: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
+
+    let target_thread_id = thread_id
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            state
+                .store
+                .list_threads(None)
+                .first()
+                .map(|t| t.thread_id.clone())
+        });
+
+    let mut departed_ids = Vec::new();
+    let mut departed_names = Vec::new();
+    let mut failed = Vec::new();
+    let mut had_mascot_adapter = false;
+
+    for target in targets {
+        let pid = target.participant_id.clone();
+
+        // マスコットの場合はまず舞台参加リースを安全解除（失敗したらリストに残して次へ進む）
+        if target.client_kind == stage_participants::ClientKind::Mascot {
+            match try_release_stage_participation_lease(&state.stage_leases, &pid).await {
+                Ok(released) => {
+                    if released {
+                        let _ = app.emit(
+                            "stage:mascot_lease_changed",
+                            json!({
+                                "participant_id": pid,
+                                "active": false,
+                                "reason": "bulk_leave_after_close",
+                            }),
+                        );
+                    }
+                }
+                Err(reason) => {
+                    failed.push(BulkLeaveFailure {
+                        participant_id: pid,
+                        display_name: target.display_name,
+                        reason,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let removed = {
+            let Ok(mut reg) = state.registry.lock() else {
+                failed.push(BulkLeaveFailure {
+                    participant_id: pid,
+                    display_name: target.display_name,
+                    reason: "registry lock poisoned".to_string(),
+                });
+                continue;
+            };
+            reg.remove_participant(&pid)
+        };
+        let Some(departed) = removed else {
+            continue;
+        };
+
+        if let Ok(mut stashed) = state.stashed_mascot_permissions.lock() {
+            stashed.remove(&departed.participant_id);
+        }
+
+        state.turn_hub.cancel_participant(
+            &departed.participant_id,
+            "session_closed",
+            "会議終了により舞台から一括退出されました",
+        );
+
+        state
+            .avatar_cache
+            .remove_participant_cache(&departed.participant_id);
+        cleanup_participant_ephemeral_voices(
+            &app,
+            &state.voice_prefs,
+            &participant_voice_pref_key(&departed),
+        );
+
+        if let Ok(mut adp) = state.adapters.lock() {
+            if let Some(m) = adp.get_mascot_adapter(&departed.participant_id) {
+                had_mascot_adapter = true;
+                if !m.config.persist_token {
+                    adp.remove(&departed.participant_id);
+                    let _ = adp.save_persisted_adapters(&default_adapters_path());
+                }
+            } else {
+                adp.remove(&departed.participant_id);
+            }
+        }
+
+        if let Some(tid) = target_thread_id.as_deref() {
+            let _ = state.store.append_presence(
+                tid,
+                &departed.participant_id,
+                &departed.display_name,
+                "left",
+                "offline",
+            );
+        }
+
+        let _ = app.emit(
+            "stage:participant_left",
+            json!({
+                "participant_id": departed.participant_id,
+                "display_name": departed.display_name,
+                "kicked": false,
+                "bulk_leave": true,
+            }),
+        );
+
+        departed_ids.push(departed.participant_id);
+        departed_names.push(departed.display_name);
+    }
+
+    if had_mascot_adapter {
+        let _ = app.emit(
+            "stage:mascot_adapters_updated",
+            state
+                .adapters
+                .lock()
+                .map(|a| a.list_mascot_public_info())
+                .unwrap_or_default(),
+        );
+    }
+
+    Ok(BulkLeaveResult {
+        departed_count: departed_ids.len(),
+        departed_ids,
+        departed_names,
+        failed,
+    })
+}
+
 fn resolve_bridge_setup_info() -> BridgeSetupInfo {
     let bin_name = if cfg!(windows) {
         "ai-on-stage-bridge.exe"
@@ -800,6 +1457,8 @@ pub struct StartRelayPayload {
     pub max_rounds: u32,
     #[serde(default)]
     pub wait_for_speech: Option<bool>,
+    #[serde(default)]
+    pub prefetch_next_speaker: Option<bool>,
 }
 
 fn participant_voice_pref_key(p: &Participant) -> String {
@@ -2807,6 +3466,17 @@ async fn start_relay_conversation(
     state
         .relay
         .set_wait_for_speech(payload.wait_for_speech.unwrap_or(true));
+    // 先読みパイプライン（TTS 再生中に次の話者 1 名のみ先読み）：既定 ON（逃げ道として OFF も可）
+    state
+        .relay
+        .set_prefetch_next_speaker(payload.prefetch_next_speaker.unwrap_or(true));
+    // カスタム会話プロンプト（設定済みなら反映）
+    let custom_prompt = state
+        .relay_prompt_prefs
+        .lock()
+        .ok()
+        .and_then(|g| g.custom_style_prompt.clone());
+    state.relay.set_custom_style_prompt(custom_prompt);
 
     state.relay.start_relay(
         payload.thread_id,
@@ -2989,6 +3659,844 @@ fn reveal_exported_html_in_folder(
             .lock()
             .map_err(|_| "exported_html_paths lock poisoned".to_string())?;
         verify_allowed_exported_html_path(&guard, &file_path)?
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let raw_arg = build_windows_explorer_select_raw_arg(&verified)?;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(raw_arg)
+            .spawn()
+            .map_err(|e| format!("フォルダ表示の起動に失敗しました: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&verified)
+            .spawn()
+            .map_err(|e| format!("Finder 表示の起動に失敗しました: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = verified.parent() {
+            std::process::Command::new("xdg-open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("フォルダ表示の起動に失敗しました: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct ActiveRecordingSession {
+    pub thread_id: Option<String>,
+    pub mode: String,
+    pub extension: String,
+    pub part_path: PathBuf,
+    pub final_path: PathBuf,
+    pub file: std::fs::File,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingIndexEntry {
+    pub recording_id: String,
+    pub thread_id: Option<String>,
+    pub mode: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub duration_ms: u64,
+    pub bytes_written: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadRecordingItem {
+    pub recording_id: String,
+    pub thread_id: Option<String>,
+    pub mode: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub duration_ms: u64,
+    pub bytes_written: u64,
+    pub created_at: String,
+    pub stream_url: String,
+}
+
+fn default_recording_index_path() -> PathBuf {
+    default_adapters_path()
+        .parent()
+        .map(|p| p.join("recording_index.json"))
+        .unwrap_or_else(|| PathBuf::from("recording_index.json"))
+}
+
+fn load_recording_index(path: &std::path::Path) -> Vec<RecordingIndexEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<RecordingIndexEntry>>(&raw).unwrap_or_default()
+}
+
+fn save_recording_index(
+    path: &std::path::Path,
+    entries: &[RecordingIndexEntry],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("録画インデックスフォルダの作成に失敗しました: {}", e))?;
+    }
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("録画インデックスのシリアライズに失敗しました: {}", e))?;
+    std::fs::write(path, json)
+        .map_err(|e| format!("録画インデックスの保存に失敗しました: {}", e))
+}
+
+fn build_recording_stream_url(recording_id: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("http://stage-rec.localhost/video/{}", recording_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("stage-rec://localhost/video/{}", recording_id)
+    }
+}
+
+fn filter_thread_recordings(
+    entries: &[RecordingIndexEntry],
+    thread_id: &str,
+) -> Vec<ThreadRecordingItem> {
+    let target = thread_id.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .rev()
+        .filter(|e| e.thread_id.as_deref() == Some(target))
+        .filter(|e| std::path::Path::new(&e.file_path).is_file())
+        .map(|e| ThreadRecordingItem {
+            recording_id: e.recording_id.clone(),
+            thread_id: e.thread_id.clone(),
+            mode: e.mode.clone(),
+            file_path: e.file_path.clone(),
+            file_name: e.file_name.clone(),
+            extension: e.extension.clone(),
+            duration_ms: e.duration_ms,
+            bytes_written: e.bytes_written,
+            created_at: e.created_at.clone(),
+            stream_url: build_recording_stream_url(&e.recording_id),
+        })
+        .collect()
+}
+
+fn parse_single_http_range(range_header: &str, file_len: u64) -> Option<(u64, u64)> {
+    let spec = range_header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    if file_len == 0 {
+        return None;
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = file_len.saturating_sub(suffix);
+        return Some((start, file_len - 1));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= file_len {
+        return None;
+    }
+    let max_chunk: u64 = 2 * 1024 * 1024;
+    let end = if end_s.trim().is_empty() {
+        (start.saturating_add(max_chunk - 1)).min(file_len - 1)
+    } else {
+        let parsed_end: u64 = end_s.trim().parse().ok()?;
+        parsed_end.min(file_len - 1).min(start.saturating_add(max_chunk - 1))
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn serve_stage_recording_protocol(
+    app: &AppHandle,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let build_err = |status: u16, msg: &str| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(msg.as_bytes().to_vec())
+            .unwrap()
+    };
+
+    if request.method().as_str().eq_ignore_ascii_case("OPTIONS") {
+        return tauri::http::Response::builder()
+            .status(204)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .header("Access-Control-Allow-Headers", "Range")
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    let path_str = request.uri().path();
+    let Some(rec_id) = path_str
+        .strip_prefix("/video/")
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    else {
+        return build_err(400, "invalid recording id");
+    };
+
+    let entry = {
+        let state = app.state::<AppState>();
+        let Ok(guard) = state.recording_index.lock() else {
+            return build_err(500, "index lock error");
+        };
+        guard.iter().rev().find(|e| e.recording_id == rec_id).cloned()
+    };
+    let Some(entry) = entry else {
+        return build_err(404, "recording not found");
+    };
+
+    let Ok(mut file) = std::fs::File::open(&entry.file_path) else {
+        return build_err(404, "recording file missing");
+    };
+    let Ok(meta) = file.metadata() else {
+        return build_err(500, "metadata error");
+    };
+    let file_len = meta.len();
+    let mime = if entry.extension.eq_ignore_ascii_case("webm") {
+        "video/webm"
+    } else {
+        "video/mp4"
+    };
+
+    if request.method().as_str().eq_ignore_ascii_case("HEAD") {
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", file_len.to_string())
+            .header("Cache-Control", "no-store")
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    if let Some(range_val) = request.headers().get("range").and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_single_http_range(range_val, file_len) else {
+            return tauri::http::Response::builder()
+                .status(416)
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Content-Range", format!("bytes */{}", file_len))
+                .body(Vec::new())
+                .unwrap();
+        };
+        let len = (end - start + 1) as usize;
+        let mut buf = vec![0u8; len];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+            return build_err(500, "read error");
+        }
+        return tauri::http::Response::builder()
+            .status(206)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes {}-{}/{}", start, end, file_len))
+            .header("Content-Length", len.to_string())
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .unwrap();
+    }
+
+    // Range ヘッダなし（小ファイルは200全返却、大きいファイルは先頭2MBを206返却）
+    let cap: u64 = 8 * 1024 * 1024;
+    if file_len <= cap {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return build_err(500, "read error");
+        }
+        tauri::http::Response::builder()
+            .status(200)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", buf.len().to_string())
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .unwrap()
+    } else {
+        let end = (2 * 1024 * 1024u64 - 1).min(file_len - 1);
+        let len = (end + 1) as usize;
+        let mut buf = vec![0u8; len];
+        if file.read_exact(&mut buf).is_err() {
+            return build_err(500, "read error");
+        }
+        tauri::http::Response::builder()
+            .status(206)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes 0-{}/{}", end, file_len))
+            .header("Content-Length", len.to_string())
+            .header("Cache-Control", "no-store")
+            .body(buf)
+            .unwrap()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StartRecordingResponse {
+    pub recording_id: String,
+    pub file_name: String,
+    pub extension: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FinishRecordingResponse {
+    pub saved: bool,
+    pub file_path: Option<String>,
+    pub file_name: Option<String>,
+    pub bytes_written: u64,
+}
+
+const MAX_RECORDING_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB 安全上限
+
+fn default_recordings_dir() -> PathBuf {
+    default_adapters_path()
+        .parent()
+        .map(|p| p.join("recordings"))
+        .unwrap_or_else(|| PathBuf::from("recordings"))
+}
+
+fn sanitize_recording_ext(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mp4" => Ok("mp4"),
+        "webm" => Ok("webm"),
+        other => Err(format!("未対応の録画形式です: {}", other)),
+    }
+}
+
+fn sanitize_recording_tag(raw: &str, max_len: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(max_len)
+        .collect();
+    if cleaned.is_empty() {
+        "stage".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 前回クラッシュ等で未確定のまま残留した `*.part` 録画ファイルを起動時に自動掃除する（Muse レビュー要件）。
+fn cleanup_stale_recording_parts(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.ends_with(".part"))
+                .unwrap_or(false)
+        {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// MP4 (`moov`) 内の `mvhd` / `tkhd` / `mdhd` / `mehd` の duration を録画時間（ミリ秒）で
+/// インプレース補正し、fragmented MP4 が Windows メディアプレーヤーでライブ扱いになるのを防ぐ。
+fn patch_mp4_moov_duration(path: &std::path::Path, duration_ms: u64) -> Result<bool, String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if duration_ms == 0 {
+        return Ok(false);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("MP4ヘッダ補正のためファイルを開けませんでした: {}", e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("MP4メタデータ取得失敗: {}", e))?
+        .len();
+
+    // 先頭からトップレベルボックスを走査して moov を探す（先頭 4MB 以内）
+    let scan_limit = file_len.min(4 * 1024 * 1024);
+    let mut pos: u64 = 0;
+    let mut moov_offset: Option<u64> = None;
+    let mut moov_size: usize = 0;
+    let mut hdr = [0u8; 8];
+    while pos + 8 <= scan_limit {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek失敗: {}", e))?;
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = &hdr[4..8];
+        let box_size = if raw_size == 1 {
+            let mut ext = [0u8; 8];
+            if file.read_exact(&mut ext).is_err() {
+                break;
+            }
+            u64::from_be_bytes(ext)
+        } else if raw_size == 0 {
+            file_len.saturating_sub(pos)
+        } else {
+            raw_size
+        };
+        if box_size < 8 || pos.saturating_add(box_size) > file_len {
+            break;
+        }
+        if box_type == b"moov" {
+            if box_size <= 2 * 1024 * 1024 {
+                moov_offset = Some(pos);
+                moov_size = box_size as usize;
+            }
+            break;
+        }
+        pos = pos.saturating_add(box_size);
+    }
+
+    let Some(moov_pos) = moov_offset else {
+        return Ok(false);
+    };
+    let mut moov = vec![0u8; moov_size];
+    file.seek(SeekFrom::Start(moov_pos))
+        .map_err(|e| format!("moov seek失敗: {}", e))?;
+    file.read_exact(&mut moov)
+        .map_err(|e| format!("moov 読み込み失敗: {}", e))?;
+
+    fn read_u32(b: &[u8], off: usize) -> Option<u32> {
+        let s: [u8; 4] = b.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(s))
+    }
+    fn write_u32(b: &mut [u8], off: usize, v: u32) {
+        if let Some(slot) = b.get_mut(off..off + 4) {
+            slot.copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    fn write_u64(b: &mut [u8], off: usize, v: u64) {
+        if let Some(slot) = b.get_mut(off..off + 8) {
+            slot.copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    fn scale_duration(duration_ms: u64, timescale: u32) -> u64 {
+        if timescale == 0 {
+            return duration_ms;
+        }
+        ((duration_ms as u128).saturating_mul(timescale as u128) / 1000u128) as u64
+    }
+
+    // 1st pass: mvhd の timescale を取得
+    let mut movie_timescale: u32 = 1000;
+    {
+        let mut p = 8usize;
+        while p + 8 <= moov.len() {
+            let sz = read_u32(&moov, p).unwrap_or(0) as usize;
+            if sz < 8 || p + sz > moov.len() {
+                break;
+            }
+            if &moov[p + 4..p + 8] == b"mvhd" {
+                let ver = *moov.get(p + 8).unwrap_or(&0);
+                let ts_off = if ver == 1 { p + 28 } else { p + 20 };
+                if let Some(ts) = read_u32(&moov, ts_off) {
+                    if ts > 0 {
+                        movie_timescale = ts;
+                    }
+                }
+                break;
+            }
+            p += sz;
+        }
+    }
+
+    let movie_dur = scale_duration(duration_ms, movie_timescale);
+    let mut patched = false;
+
+    fn patch_container(
+        buf: &mut [u8],
+        start: usize,
+        end: usize,
+        duration_ms: u64,
+        movie_dur: u64,
+        patched: &mut bool,
+    ) {
+        let mut p = start;
+        while p + 8 <= end {
+            let sz = read_u32(buf, p).unwrap_or(0) as usize;
+            if sz < 8 || p + sz > end {
+                break;
+            }
+            let btype = [buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]];
+            match &btype {
+                b"mvhd" => {
+                    let ver = *buf.get(p + 8).unwrap_or(&0);
+                    if ver == 1 && p + 40 <= p + sz {
+                        write_u64(buf, p + 32, movie_dur);
+                        *patched = true;
+                    } else if ver == 0 && p + 28 <= p + sz {
+                        write_u32(buf, p + 24, movie_dur.min(u32::MAX as u64) as u32);
+                        *patched = true;
+                    }
+                }
+                b"tkhd" => {
+                    let ver = *buf.get(p + 8).unwrap_or(&0);
+                    if ver == 1 && p + 44 <= p + sz {
+                        write_u64(buf, p + 36, movie_dur);
+                        *patched = true;
+                    } else if ver == 0 && p + 32 <= p + sz {
+                        write_u32(buf, p + 28, movie_dur.min(u32::MAX as u64) as u32);
+                        *patched = true;
+                    }
+                }
+                b"mdhd" => {
+                    let ver = *buf.get(p + 8).unwrap_or(&0);
+                    if ver == 1 && p + 40 <= p + sz {
+                        let ts = read_u32(buf, p + 28).unwrap_or(1000);
+                        write_u64(buf, p + 32, scale_duration(duration_ms, ts));
+                        *patched = true;
+                    } else if ver == 0 && p + 28 <= p + sz {
+                        let ts = read_u32(buf, p + 20).unwrap_or(1000);
+                        let dur = scale_duration(duration_ms, ts);
+                        write_u32(buf, p + 24, dur.min(u32::MAX as u64) as u32);
+                        *patched = true;
+                    }
+                }
+                b"mehd" => {
+                    let ver = *buf.get(p + 8).unwrap_or(&0);
+                    if ver == 1 && p + 20 <= p + sz {
+                        write_u64(buf, p + 12, movie_dur);
+                        *patched = true;
+                    } else if ver == 0 && p + 16 <= p + sz {
+                        write_u32(buf, p + 12, movie_dur.min(u32::MAX as u64) as u32);
+                        *patched = true;
+                    }
+                }
+                b"trak" | b"mdia" | b"mvex" => {
+                    patch_container(buf, p + 8, p + sz, duration_ms, movie_dur, patched);
+                }
+                _ => {}
+            }
+            p += sz;
+        }
+    }
+
+    patch_container(&mut moov, 8, moov_size, duration_ms, movie_dur, &mut patched);
+    if patched {
+        file.seek(SeekFrom::Start(moov_pos))
+            .map_err(|e| format!("moov 書込seek失敗: {}", e))?;
+        file.write_all(&moov)
+            .map_err(|e| format!("moov 書込失敗: {}", e))?;
+        let _ = file.sync_all();
+    }
+    Ok(patched)
+}
+
+#[tauri::command]
+fn start_stage_recording(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+    mode: Option<String>,
+    extension: String,
+) -> Result<StartRecordingResponse, String> {
+    let ext = sanitize_recording_ext(&extension)?;
+    let mode_tag = match mode.as_deref().map(|s| s.trim()) {
+        Some("replay") => "replay",
+        Some("window") => "window",
+        _ => "live",
+    };
+    let clean_thread_id = thread_id
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let dir = {
+        let prefs = state
+            .recording_prefs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        resolve_effective_recordings_dir(&prefs)
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("録画フォルダの作成に失敗しました: {}", e))?;
+
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let mut file_name = format!("AIonStage_{}.{}", stamp, ext);
+    let mut suffix = 2u32;
+    while dir.join(&file_name).exists() || dir.join(format!("{}.part", file_name)).exists() {
+        file_name = format!("AIonStage_{}_{}.{}", stamp, suffix, ext);
+        suffix = suffix.saturating_add(1);
+    }
+    let final_path = dir.join(&file_name);
+    let part_path = dir.join(format!("{}.part", file_name));
+
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&part_path)
+        .map_err(|e| format!("録画一時ファイルの作成に失敗しました: {}", e))?;
+
+    let recording_id = format!("rec_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let mut guard = state
+        .active_recordings
+        .lock()
+        .map_err(|_| "active_recordings lock poisoned".to_string())?;
+    guard.insert(
+        recording_id.clone(),
+        ActiveRecordingSession {
+            thread_id: clean_thread_id,
+            mode: mode_tag.to_string(),
+            extension: ext.to_string(),
+            part_path,
+            final_path,
+            file,
+            bytes_written: 0,
+        },
+    );
+
+    Ok(StartRecordingResponse {
+        recording_id,
+        file_name,
+        extension: ext.to_string(),
+    })
+}
+
+#[tauri::command]
+fn append_stage_recording_chunk(
+    state: State<'_, AppState>,
+    recording_id: String,
+    chunk: Vec<u8>,
+) -> Result<u64, String> {
+    use std::io::Write;
+    let mut guard = state
+        .active_recordings
+        .lock()
+        .map_err(|_| "active_recordings lock poisoned".to_string())?;
+    let session = guard
+        .get_mut(&recording_id)
+        .ok_or_else(|| "指定された録画セッションが見つかりません".to_string())?;
+    let next_total = session.bytes_written.saturating_add(chunk.len() as u64);
+    if next_total > MAX_RECORDING_BYTES {
+        return Err("録画ファイルが上限サイズ（2GB）を超過したため停止しました".to_string());
+    }
+    session
+        .file
+        .write_all(&chunk)
+        .map_err(|e| format!("録画データの書き込みに失敗しました: {}", e))?;
+    session.bytes_written = next_total;
+    Ok(session.bytes_written)
+}
+
+#[tauri::command]
+fn finish_stage_recording(
+    state: State<'_, AppState>,
+    recording_id: String,
+    discard: Option<bool>,
+    duration_ms: Option<u64>,
+) -> Result<FinishRecordingResponse, String> {
+    let session = {
+        let mut guard = state
+            .active_recordings
+            .lock()
+            .map_err(|_| "active_recordings lock poisoned".to_string())?;
+        guard.remove(&recording_id)
+    };
+    let Some(session) = session else {
+        return Ok(FinishRecordingResponse {
+            saved: false,
+            file_path: None,
+            file_name: None,
+            bytes_written: 0,
+        });
+    };
+
+    let bytes_written = session.bytes_written;
+    let thread_id = session.thread_id;
+    let mode = session.mode;
+    let extension = session.extension;
+    let part_path = session.part_path;
+    let final_path = session.final_path;
+    let _ = session.file.sync_all();
+    drop(session.file);
+
+    if discard.unwrap_or(false) || bytes_written == 0 {
+        let _ = std::fs::remove_file(&part_path);
+        return Ok(FinishRecordingResponse {
+            saved: false,
+            file_path: None,
+            file_name: None,
+            bytes_written: 0,
+        });
+    }
+
+    let is_mp4 = final_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    if is_mp4 {
+        if let Some(ms) = duration_ms.filter(|&d| d > 0) {
+            let _ = patch_mp4_moov_duration(&part_path, ms);
+        }
+    }
+
+    std::fs::rename(&part_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("録画ファイルの確定保存に失敗しました: {}", e)
+    })?;
+
+    let canonical = std::fs::canonicalize(&final_path).unwrap_or_else(|_| final_path.clone());
+    let cleaned = strip_windows_verbatim_prefix(&canonical);
+    if let Ok(mut allow) = state.saved_recording_paths.lock() {
+        allow.insert(cleaned.clone());
+    }
+    let file_name = cleaned
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string());
+
+    let entry = RecordingIndexEntry {
+        recording_id: recording_id.clone(),
+        thread_id,
+        mode,
+        file_path: cleaned.to_string_lossy().to_string(),
+        file_name: file_name.clone().unwrap_or_else(|| "recording.mp4".to_string()),
+        extension,
+        duration_ms: duration_ms.unwrap_or(0),
+        bytes_written,
+        created_at: chrono::Local::now().to_rfc3339(),
+    };
+    if let Ok(mut idx) = state.recording_index.lock() {
+        idx.push(entry);
+        // 最大 500 件まで保持（古いものから自動トリム）
+        if idx.len() > 500 {
+            let drain_n = idx.len() - 500;
+            idx.drain(0..drain_n);
+        }
+        let _ = save_recording_index(&default_recording_index_path(), &idx);
+    }
+
+    Ok(FinishRecordingResponse {
+        saved: true,
+        file_path: Some(cleaned.to_string_lossy().to_string()),
+        file_name,
+        bytes_written,
+    })
+}
+
+#[tauri::command]
+fn list_thread_recordings(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Vec<ThreadRecordingItem> {
+    let Ok(guard) = state.recording_index.lock() else {
+        return Vec::new();
+    };
+    filter_thread_recordings(&guard, &thread_id)
+}
+
+#[tauri::command]
+fn open_stage_recording_in_player(
+    state: State<'_, AppState>,
+    recording_id: String,
+) -> Result<(), String> {
+    let path_str = {
+        let guard = state
+            .recording_index
+            .lock()
+            .map_err(|_| "recording_index lock poisoned".to_string())?;
+        guard
+            .iter()
+            .rev()
+            .find(|e| e.recording_id == recording_id.trim())
+            .map(|e| e.file_path.clone())
+            .ok_or_else(|| "指定された録画ファイルがインデックスに見つかりません".to_string())?
+    };
+    let canonical = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(&path_str)
+            .map_err(|_| "録画ファイルが見つかりません（移動または削除された可能性があります）".to_string())?,
+    );
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("外部動画プレーヤーの起動に失敗しました: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("外部動画プレーヤーの起動に失敗しました: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|e| format!("外部動画プレーヤーの起動に失敗しました: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_stage_recording_in_folder(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<(), String> {
+    let verified = {
+        let guard = state
+            .saved_recording_paths
+            .lock()
+            .map_err(|_| "saved_recording_paths lock poisoned".to_string())?;
+        let raw_trimmed = file_path.trim();
+        if raw_trimmed.is_empty() {
+            return Err("ファイルパスが空です".to_string());
+        }
+        let target = strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(raw_trimmed)
+                .map_err(|_| "録画ファイルが見つかりません".to_string())?,
+        );
+        let in_index = state
+            .recording_index
+            .lock()
+            .map(|idx| {
+                idx.iter().any(|e| {
+                    std::fs::canonicalize(&e.file_path)
+                        .map(|p| strip_windows_verbatim_prefix(&p) == target)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if !guard.contains(&target) && !in_index {
+            return Err("許可されていない録画ファイルパスです".to_string());
+        }
+        target
     };
     #[cfg(target_os = "windows")]
     {
@@ -3616,6 +5124,9 @@ fn report_speech_result(
 pub fn run() {
     let demo_mode = parse_demo_mode_flag(std::env::args().skip(1));
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("stage-rec", |ctx, request| {
+            serve_stage_recording_protocol(ctx.app_handle(), request)
+        })
         .setup(move |app| {
             let store = ConversationStore::new(default_threads_dir());
             let avatar_cache = AvatarCacheStore::new(default_avatar_cache_dir());
@@ -3879,6 +5390,20 @@ pub fn run() {
                 })
             }));
 
+            let recording_prefs_initial = load_recording_prefs(&default_recording_prefs_path());
+            let _ = cleanup_stale_recording_parts(&default_recordings_dir());
+            let custom_rec_dir = resolve_effective_recordings_dir(&recording_prefs_initial);
+            if custom_rec_dir != default_recordings_dir() {
+                let _ = cleanup_stale_recording_parts(&custom_rec_dir);
+            }
+            let recording_prefs = Arc::new(Mutex::new(recording_prefs_initial));
+            let recording_index = Arc::new(Mutex::new(load_recording_index(
+                &default_recording_index_path(),
+            )));
+            let relay_prompt_initial = load_relay_prompt_prefs(&default_relay_prompt_path());
+            relay.set_custom_style_prompt(relay_prompt_initial.custom_style_prompt.clone());
+            let relay_prompt_prefs = Arc::new(Mutex::new(relay_prompt_initial));
+
             app.manage(AppState {
                 store,
                 registry,
@@ -3887,8 +5412,13 @@ pub fn run() {
                 stashed_mascot_permissions: Arc::new(Mutex::new(HashMap::new())),
                 avatar_cache,
                 voice_prefs,
+                relay_prompt_prefs,
+                recording_prefs,
+                recording_index,
                 startup_voice_cleanup_notice,
                 exported_html_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                active_recordings: Arc::new(Mutex::new(HashMap::new())),
+                saved_recording_paths: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 render_speech_limiter: Arc::new(Semaphore::new(1)),
                 render_pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
                 speech_config,
@@ -3920,6 +5450,7 @@ pub fn run() {
             discover_nearby_mascots,
             summon_discovered_mascot,
             kick_participant,
+            leave_all_participants,
             parse_stage_manifest_text,
             release_mascot_stage_lease,
             refresh_mascot_profile,
@@ -3928,6 +5459,8 @@ pub fn run() {
             get_custom_participant_avatar,
             clear_custom_participant_avatar,
             get_voice_prefs,
+            get_relay_prompt_prefs,
+            update_relay_prompt_prefs,
             update_irodori_cpu_config,
             probe_irodori_cpu_server,
             get_participant_voice_pref,
@@ -3950,6 +5483,16 @@ pub fn run() {
             export_thread_html,
             open_exported_html,
             reveal_exported_html_in_folder,
+            start_stage_recording,
+            append_stage_recording_chunk,
+            finish_stage_recording,
+            reveal_stage_recording_in_folder,
+            list_thread_recordings,
+            open_stage_recording_in_player,
+            get_recording_prefs,
+            update_recording_prefs,
+            open_recording_save_dir,
+            pick_recording_save_dir,
             create_thread,
             submit_post,
             start_demo_dialogue,
@@ -4199,5 +5742,197 @@ mod tests {
             ),
             LeaseRenewAction::Lost("user_restored_from_tray".to_string())
         );
+    }
+
+    #[test]
+    fn bulk_leave_guard_blocks_relay_and_speech_and_selects_only_ai_and_mascots() {
+        // 実行中・読み上げ中は両方とも fail-closed で拒否
+        assert!(check_bulk_leave_allowed(true, true).is_err());
+        assert!(check_bulk_leave_allowed(false, false).is_err());
+        assert!(check_bulk_leave_allowed(true, false).is_err());
+        assert!(check_bulk_leave_allowed(false, true).is_ok());
+
+        // 対象抽出は Agent と Mascot のみ（Human / LocalDemo は除外）
+        let mut reg = ParticipantRegistry::new();
+        reg.register_human_participant(HUMAN_HOST_PARTICIPANT_ID, "あなた");
+        reg.register_local_participant("p_demo", "ミオ", ParticipantManifest::default());
+        reg.register_mascot_participant(Some("m_muse"), "Muse", ParticipantManifest::default());
+        let agent = reg
+            .register_external_hello(
+                "0.2",
+                "Codex",
+                stage_participants::ClientKind::Agent,
+                ParticipantManifest::default(),
+            )
+            .unwrap();
+
+        let targets = collect_bulk_leave_targets(&reg);
+        let ids: Vec<String> = targets.into_iter().map(|p| p.participant_id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"m_muse".to_string()));
+        assert!(ids.contains(&agent.participant_id));
+        assert!(!ids.contains(&HUMAN_HOST_PARTICIPANT_ID.to_string()));
+        assert!(!ids.contains(&"p_demo".to_string()));
+    }
+
+    #[test]
+    fn recording_sanitize_and_stale_part_cleanup() {
+        assert_eq!(sanitize_recording_ext("MP4").unwrap(), "mp4");
+        assert_eq!(sanitize_recording_ext("webm").unwrap(), "webm");
+        assert!(sanitize_recording_ext("exe").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_rec_clean_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("broken.mp4.part");
+        let done = dir.join("good.mp4");
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(&done, b"complete").unwrap();
+
+        let removed = cleanup_stale_recording_parts(&dir);
+        assert_eq!(removed, 1);
+        assert!(!part.exists());
+        assert!(done.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_prefs_validation_and_persistence() {
+        assert_eq!(normalize_recording_quality("standard"), "standard");
+        assert_eq!(normalize_recording_quality("HIGH"), "high");
+        assert_eq!(normalize_recording_quality("ultra"), "ultra");
+        assert_eq!(normalize_recording_quality("unknown"), "standard");
+
+        // 相対パスは拒否
+        assert!(validate_and_prepare_recording_dir("relative/path").is_err());
+
+        // 一時ディレクトリは書き込み検証＆永続化が通る
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_rec_prefs_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let prepared = validate_and_prepare_recording_dir(&dir.to_string_lossy()).unwrap();
+        assert!(prepared.exists());
+
+        let prefs_file = prepared.join("recording_prefs.json");
+        let saved = RecordingPrefs {
+            quality: "high".to_string(),
+            custom_save_dir: Some(prepared.to_string_lossy().to_string()),
+        };
+        save_recording_prefs(&prefs_file, &saved).unwrap();
+        let loaded = load_recording_prefs(&prefs_file);
+        assert_eq!(loaded.quality, "high");
+        assert_eq!(loaded.custom_save_dir, saved.custom_save_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_moov_duration_patch_updates_v1_boxes() {
+        let mut mvhd = vec![0u8; 44];
+        mvhd[0..4].copy_from_slice(&(44u32.to_be_bytes()));
+        mvhd[4..8].copy_from_slice(b"mvhd");
+        mvhd[8] = 1; // version 1
+        mvhd[28..32].copy_from_slice(&(1000u32.to_be_bytes())); // timescale 1000
+
+        let mut mdhd = vec![0u8; 44];
+        mdhd[0..4].copy_from_slice(&(44u32.to_be_bytes()));
+        mdhd[4..8].copy_from_slice(b"mdhd");
+        mdhd[8] = 1;
+        mdhd[28..32].copy_from_slice(&(30000u32.to_be_bytes())); // timescale 30000
+
+        let mut mdia = Vec::new();
+        mdia.extend_from_slice(&((8 + mdhd.len()) as u32).to_be_bytes());
+        mdia.extend_from_slice(b"mdia");
+        mdia.extend_from_slice(&mdhd);
+
+        let mut tkhd = vec![0u8; 44];
+        tkhd[0..4].copy_from_slice(&(44u32.to_be_bytes()));
+        tkhd[4..8].copy_from_slice(b"tkhd");
+        tkhd[8] = 1;
+
+        let mut trak = Vec::new();
+        trak.extend_from_slice(&((8 + tkhd.len() + mdia.len()) as u32).to_be_bytes());
+        trak.extend_from_slice(b"trak");
+        trak.extend_from_slice(&tkhd);
+        trak.extend_from_slice(&mdia);
+
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&((8 + mvhd.len() + trak.len()) as u32).to_be_bytes());
+        moov.extend_from_slice(b"moov");
+        moov.extend_from_slice(&mvhd);
+        moov.extend_from_slice(&trak);
+
+        let mut ftyp = vec![0u8; 16];
+        ftyp[0..4].copy_from_slice(&(16u32.to_be_bytes()));
+        ftyp[4..8].copy_from_slice(b"ftyp");
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&ftyp);
+        mp4.extend_from_slice(&moov);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ai_on_stage_mp4_patch_{}.mp4",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, &mp4).unwrap();
+
+        let patched = patch_mp4_moov_duration(&tmp, 12_500).unwrap();
+        assert!(patched);
+        let out = std::fs::read(&tmp).unwrap();
+        let mvhd_off = 16 + 8;
+        assert_eq!(u64::from_be_bytes(out[mvhd_off + 32..mvhd_off + 40].try_into().unwrap()), 12_500);
+        let tkhd_off = mvhd_off + 44 + 8;
+        assert_eq!(u64::from_be_bytes(out[tkhd_off + 36..tkhd_off + 44].try_into().unwrap()), 12_500);
+        let mdhd_off = tkhd_off + 44 + 8;
+        assert_eq!(u64::from_be_bytes(out[mdhd_off + 32..mdhd_off + 40].try_into().unwrap()), 375_000);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn recording_index_persists_and_filters_by_thread_and_existence() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_rec_idx_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("AIonStage_test.mp4");
+        std::fs::write(&existing, b"dummy mp4").unwrap();
+        let missing = dir.join("AIonStage_missing.mp4");
+        let idx_path = dir.join("recording_index.json");
+
+        let entries = vec![
+            RecordingIndexEntry {
+                recording_id: "rec_old".to_string(),
+                thread_id: Some("th_1".to_string()),
+                mode: "window".to_string(),
+                file_path: missing.to_string_lossy().to_string(),
+                file_name: "AIonStage_missing.mp4".to_string(),
+                extension: "mp4".to_string(),
+                duration_ms: 5000,
+                bytes_written: 100,
+                created_at: "2026-12-29T21:00:00+09:00".to_string(),
+            },
+            RecordingIndexEntry {
+                recording_id: "rec_ok".to_string(),
+                thread_id: Some("th_1".to_string()),
+                mode: "window".to_string(),
+                file_path: existing.to_string_lossy().to_string(),
+                file_name: "AIonStage_test.mp4".to_string(),
+                extension: "mp4".to_string(),
+                duration_ms: 12000,
+                bytes_written: 200,
+                created_at: "2026-12-29T21:05:00+09:00".to_string(),
+            },
+        ];
+        save_recording_index(&idx_path, &entries).unwrap();
+        let loaded = load_recording_index(&idx_path);
+        let filtered = filter_thread_recordings(&loaded, "th_1");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].recording_id, "rec_ok");
+        assert!(filtered[0].stream_url.ends_with("/video/rec_ok"));
+        assert!(filter_thread_recordings(&loaded, "th_other").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

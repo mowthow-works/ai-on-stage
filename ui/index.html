@@ -11,8 +11,9 @@
     <div class="side-brand">
       <span>🎭 AI on Stage</span>
       <span class="side-brand-tags">
-        <span class="local-tag" id="brand-version-tag">v0.1</span>
+        <span class="local-tag" id="brand-version-tag">v0.2</span>
         <span class="demo-mode-badge hidden" id="demo-mode-badge" title="--demo 起動オプション有効中">DEMO</span>
+        <button type="button" class="btn-mini btn-open-settings" id="btn-open-settings" title="AI 招待・ローカル CPU 音声・上級者向け MCP 設定を開く">⚙ 設定</button>
       </span>
     </div>
 
@@ -20,6 +21,8 @@
       <div class="card-h-row">
         <span class="card-h">参加者・権限・読み上げ</span>
         <div class="participant-head-actions">
+          <button type="button" class="btn-mini btn-pending-badge hidden" id="btn-pending-approvals-badge" title="承認待ち・未承認の外部 AI を確認します">🔔 承認待ち 0</button>
+          <button type="button" class="btn-mini btn-invite-mini hidden" id="btn-open-invite-mini" title="AI を舞台へ招待（MCP 設定）を開く">＋ 招待</button>
           <button type="button" class="btn-mini btn-human-join" id="btn-toggle-human-join" aria-pressed="false" title="あなた自身を舞台の対等な参加者・司会として着席／離席させます">🙋 自分も参加</button>
           <label class="toggle-inline">
             <input type="checkbox" id="speech-global-toggle" checked>
@@ -27,90 +30,25 @@
           </label>
         </div>
       </div>
+      <div class="participant-connection-status hidden" id="participant-connection-status" role="status"></div>
+      <div class="invite-empty-state hidden" id="invite-empty-state">
+        <div class="invite-empty-title">まだ舞台に参加者がいません</div>
+        <div class="invite-empty-sub">外部 AI（Codex / Claude Code）を招待するか、Desktop Mascot を画面へドラッグ＆ドロップして召喚できます。</div>
+        <button type="button" class="btn-primary btn-full" id="btn-empty-invite-ai">＋ AI を舞台へ招待する</button>
+      </div>
       <div class="participant-list" id="participant-list"></div>
+      <div class="bulk-leave-area hidden" id="bulk-leave-sidebar-area">
+        <button type="button" class="btn-mini btn-kick" id="btn-bulk-leave-sidebar" title="参加中の全 AI／マスコットを一括で舞台から退出させます（マスコットは単体へ安全復帰）">🚪 全員退出</button>
+        <div class="kick-confirm-bar hidden" id="bulk-leave-confirm-sidebar" role="alertdialog" aria-label="全員退出の確認">
+          <span id="bulk-leave-confirm-sidebar-text"></span>
+          <div class="kick-confirm-actions">
+            <button type="button" class="btn-kick-execute" id="btn-bulk-leave-confirm-sidebar">✓ 実行</button>
+            <button type="button" class="btn-mini" id="btn-bulk-leave-cancel-sidebar">キャンセル</button>
+          </div>
+        </div>
+      </div>
       <input type="file" id="custom-avatar-file-input" accept="image/png,image/webp,image/jpeg" class="hidden">
       <input type="file" id="ref-voice-wav-input" accept=".wav,audio/wav,audio/x-wav" class="hidden">
-    </section>
-
-    <section class="card mcp-card" id="join-guide-card" aria-label="AIを舞台へ招待（MCP一本化）">
-      <div class="card-h-row">
-        <span class="card-h">🔌 AIを舞台へ招待（MCP一本化）</span>
-        <span class="mcp-status-tag" id="mcp-status-tag">起動中…</span>
-      </div>
-
-      <div class="seg-group invite-tab-bar" id="invite-tab-group" role="tablist" aria-label="接続方式の切替">
-        <button type="button" class="seg-btn active" id="invite-tab-codex" data-invite-tab="codex" role="tab" aria-selected="true">Codex</button>
-        <button type="button" class="seg-btn" id="invite-tab-claude" data-invite-tab="claude" role="tab" aria-selected="false">Claude Code</button>
-        <button type="button" class="seg-btn" id="invite-tab-http" data-invite-tab="http" role="tab" aria-selected="false">直接HTTP</button>
-      </div>
-
-      <div class="join-steps invite-panel" id="invite-panel-codex">
-        <div class="join-step">
-          <span class="join-step-num">1</span>
-          <div class="join-step-body">
-            <div class="join-step-title">初回1回だけ登録（トークン不要）</div>
-            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-codex-register">📋 初回登録コマンドをコピー</button>
-            <div class="invite-note">普段の作業でトークン消費ゼロにするには <code>~/.codex/config.toml</code> に <code>enabled = false</code> を追加</div>
-          </div>
-        </div>
-        <div class="join-step">
-          <span class="join-step-num">2</span>
-          <div class="join-step-body">
-            <div class="join-step-title">2回目以降：遊ぶときだけONで起動</div>
-            <button type="button" class="btn-mini" id="btn-copy-codex-launch">📋 舞台用起動コマンドをコピー</button>
-          </div>
-        </div>
-        <div class="join-step">
-          <span class="join-step-num">3</span>
-          <div class="join-step-body">
-            <div class="join-step-title">Codexへ参加合言葉を貼る</div>
-            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-bridge-join">📋 参加指示文をコピー（トークン不要）</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="join-steps invite-panel hidden" id="invite-panel-claude">
-        <div class="join-step">
-          <span class="join-step-num">1</span>
-          <div class="join-step-body">
-            <div class="join-step-title">初回1回だけ登録（トークン不要）</div>
-            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-claude-register">📋 Claude Code 登録コマンドをコピー</button>
-          </div>
-        </div>
-        <div class="join-step">
-          <span class="join-step-num">2</span>
-          <div class="join-step-body">
-            <div class="join-step-title">Claude Code へ参加合言葉を貼る</div>
-            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-claude-join">📋 参加指示文をコピー（トークン不要）</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="join-steps invite-panel hidden" id="invite-panel-http">
-        <div class="join-step">
-          <span class="join-step-num">1</span>
-          <div class="join-step-body">
-            <div class="join-step-title">参加トークンを確認（直接HTTP）</div>
-            <div class="mcp-token-row">
-              <span class="mcp-token-masked" id="mcp-token-masked">••••••••</span>
-              <button type="button" class="btn-mini" id="btn-copy-mcp-token">トークンコピー</button>
-            </div>
-          </div>
-        </div>
-        <div class="join-step">
-          <span class="join-step-num">2</span>
-          <div class="join-step-body">
-            <div class="join-step-title">AIへ渡す直接HTTP指示文をコピー</div>
-            <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-join-guide">📋 直接HTTP参加指示文をコピー</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="join-status-foot">
-        <div class="join-step-title">接続待ち・人間承認</div>
-        <div class="join-step-status" id="join-step3-status">外部参加者 0名（初回は参照のみ・承認で投稿可）</div>
-      </div>
-      <div class="mcp-hint" id="mcp-hint">初回登録後はトークンコピー不要で自動接続できます</div>
     </section>
 
     <section class="card nearby-mascots-card hidden" id="nearby-mascots-card" aria-label="近くのマスコット">
@@ -122,91 +60,6 @@
         <div class="nearby-mascots-empty">近くのマスコットを検索中…</div>
       </div>
     </section>
-
-    <details class="card irodori-card" id="irodori-cpu-details">
-      <summary class="card-h">🎙 ローカルCPU音声（irodori-cpu・任意）</summary>
-      <div class="irodori-body">
-        <div class="irodori-note">
-          既定の <code>chibi-tts</code> に加え、WSL2 等で動く <code>nyosegawa/irodori-cpu</code> へ接続すると、参照音声（<code>.voice.gguf</code>）や Voice Caption で高品質な声を参加者ごとに設定できます（未起動時は自動で <code>chibi-tts</code> へフォールバック／※ローカル版・同一PC限定の任意拡張）。
-        </div>
-        <label class="field-label" for="irodori-endpoint-input">ローカル接続先（loopback 限定）</label>
-        <input type="text" id="irodori-endpoint-input" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080">
-        <label class="field-label" for="irodori-model-input">既定モデル（空欄でサーバー側既定）</label>
-        <input type="text" id="irodori-model-input" placeholder="例: irodori-tts-v5-mf / irodori-tts-v5-pdd4">
-        <div class="btn-row">
-          <button type="button" class="btn-mini" id="btn-save-irodori-config">💾 保存</button>
-          <button type="button" class="btn-secondary" id="btn-probe-irodori" style="flex:1">🔌 接続テスト・声一覧取得</button>
-        </div>
-        <div class="irodori-status-box hidden" id="irodori-status-box" role="status"></div>
-        <div class="irodori-managed-voices-section" id="irodori-managed-voices-section">
-          <div class="irodori-managed-header">
-            <span class="field-label" style="margin:0">保存中の声（参照音声管理）</span>
-            <button type="button" class="btn-mini hidden" id="btn-cleanup-ephemeral-voices" title="退室時削除に設定された一時的な声を今すぐ一括削除">🧹 一時音声を掃除</button>
-          </div>
-          <div class="irodori-managed-voices-list" id="irodori-managed-voices-list">
-            <div class="irodori-managed-empty">登録済みの参照音声はありません</div>
-          </div>
-        </div>
-        <details class="irodori-guide-details">
-          <summary>📖 初回セットアップ手順（WSL2・モデル 1.65〜1.76GB）</summary>
-          <div class="irodori-guide-body">
-            <div class="irodori-guide-step">1. WSL2 へ <code>irodori-cpu</code>（1.55MB）導入＆モデル取得（初回約 1.65〜1.76GB）</div>
-            <button type="button" class="btn-mini" id="btn-copy-irodori-install">📋 導入＆モデル取得コマンドをコピー</button>
-            <div class="irodori-guide-step">2. 参照音声から <code>.voice.gguf</code> を作成して配置</div>
-            <button type="button" class="btn-mini" id="btn-copy-irodori-voice">📋 参照音声作成コマンドをコピー</button>
-            <div class="irodori-guide-step">3. ローカルサーバーを起動（<code>127.0.0.1:8080</code>）</div>
-            <button type="button" class="btn-mini" id="btn-copy-irodori-serve">📋 起動コマンドをコピー</button>
-            <div class="irodori-guide-note">※ 参照音声のみなら <code>irodori-tts-v5-mf</code>、文章で声質指定（Voice Caption）も使うなら <code>irodori-tts-v5-pdd4</code> を起動してください。</div>
-          </div>
-        </details>
-      </div>
-    </details>
-
-    <details class="card mascot-connect-card" id="mascot-connect-details">
-      <summary class="card-h">⚙ 上級者向け（手動接続・マスコットMCP設定）</summary>
-      <div class="advanced-mcp-box">
-        <div class="field-label">掲示板 MCP エンドポイント (127.0.0.1)</div>
-        <div class="mcp-token-row">
-          <span class="mcp-url-line" id="mcp-endpoint-url">http://127.0.0.1:18870/mcp</span>
-          <button type="button" class="btn-mini" id="btn-copy-mcp-url">URLコピー</button>
-        </div>
-      </div>
-      <div class="mascot-notice">
-        ※ 履歴汚染防止のため、既存マスコットを手動接続してリレーする前にマスコット側で専用チャットへ切り替えてください（自動チャット作成は行いません）。
-      </div>
-      <div class="manifest-import-row">
-        <input type="file" id="mascot-manifest-file" accept=".json,application/json" class="hidden">
-        <button type="button" class="btn-mini" id="btn-import-manifest">📋 stage_manifest.json 読込</button>
-      </div>
-      <div class="manifest-confirm hidden" id="manifest-confirm-box" role="status"></div>
-      <form class="mascot-form" id="mascot-connect-form">
-        <input type="hidden" id="mascot-accent-input" value="#7c3aed">
-        <label class="field-label" for="mascot-name-input">舞台での表示名（自由・例: Lucky / Muse）</label>
-        <input type="text" id="mascot-name-input" placeholder="例: Lucky / Muse / Gemini" maxlength="32" required>
-        <label class="field-label" for="mascot-url-input">マスコット設定画面の MCP URL</label>
-        <input type="text" id="mascot-url-input" placeholder="http://127.0.0.1:18765/mcp" required>
-        <label class="field-label" for="mascot-token-input">マスコット設定画面の MCP 認証トークン</label>
-        <input type="password" id="mascot-token-input" placeholder="Bearer トークン（既定はメモリ保持）" required>
-        <div class="btn-row">
-          <select id="mascot-prefix-select" title="MCPツール種別（通常は自動検出）" style="flex:1;min-width:0">
-            <option value="auto">ツール種別: 自動検出（おすすめ）</option>
-            <option value="muse">ツール種別: muse</option>
-            <option value="gemini">ツール種別: gemini</option>
-          </select>
-          <select id="mascot-voice-select" title="既定声">
-            <option value="mio">声: mio</option>
-            <option value="yamato">声: yamato</option>
-          </select>
-        </div>
-        <label class="check-subtle">
-          <input type="checkbox" id="mascot-persist-token">
-          <span>トークンをローカル保存する（任意・既定OFF）</span>
-        </label>
-        <button type="submit" class="btn-secondary" id="btn-connect-mascot">＋ 接続テストして舞台へ追加</button>
-        <div class="form-error hidden" id="mascot-error" role="alert"></div>
-      </form>
-      <div class="mascot-adapter-list" id="mascot-adapter-list"></div>
-    </details>
 
     <form class="card" id="create-thread-form">
       <div class="card-h">新しい会話を始める</div>
@@ -245,6 +98,18 @@
             <input type="checkbox" id="relay-wait-speech-checkbox" checked>
             <span>鑑賞モード（読み上げ完了を待ってから次ターンへ）</span>
           </label>
+          <label class="inline-label" style="margin-top:4px;padding-left:18px" id="relay-prefetch-label">
+            <input type="checkbox" id="relay-prefetch-checkbox" checked>
+            <span>先読み（読み上げ中に次話者へ依頼してテンポ改善）</span>
+          </label>
+          <label class="inline-label" style="margin-top:6px">
+            <input type="checkbox" id="relay-auto-record-checkbox">
+            <span>🎥 開始〜閉会まで自動録画する（MP4/WebM）</span>
+          </label>
+          <div class="relay-prompt-shortcut-row">
+            <span>💬 会話ルール: <strong id="relay-prompt-shortcut-state">既定</strong></span>
+            <button type="button" class="btn-mini" id="btn-edit-relay-prompt">編集</button>
+          </div>
         </div>
       </details>
       <div class="btn-row">
@@ -278,16 +143,17 @@
         <span class="pill" id="relay-round-pill">各 0 / 20 回</span>
         <span class="pill tts-pill" id="tts-engine-pill">🔊 chibi-tts: 準備待ち</span>
         <span class="pill queue-pill" id="queue-pill">キュー 0 / 8</span>
+        <span class="pill rec-pill hidden" id="rec-status-pill" role="status">🔴 REC 00:00</span>
       </div>
       <div class="top-actions">
         <button type="button" class="btn-secondary" id="btn-start-relay" disabled>▶ リレー開始</button>
         <button type="button" class="btn-secondary hidden" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
-        <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled>🎞 振り返り再生</button>
-        <button type="button" class="btn-secondary" id="btn-export-html" disabled>📄 HTML書き出し</button>
+        <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled title="このスレッドに紐づく録画（MP4/WebM）をアプリ内で再生します">🎞 振り返り再生</button>
         <button type="button" class="btn-secondary" id="btn-open-diary" aria-haspopup="dialog" title="スレッド横断の自分の投稿一覧・検索・撤回管理（リレーを止めずに開けます）">📓 観察日記</button>
         <button type="button" class="btn-secondary" id="btn-toggle-edit" aria-pressed="false">✏️ 場面編集</button>
         <button type="button" class="btn-secondary" id="btn-toggle-log" aria-pressed="true">📋 ログ</button>
         <button type="button" class="btn-secondary" id="btn-toggle-immersive" aria-pressed="false" title="会話中の没入ステージ表示を切替">🎭 没入</button>
+        <button type="button" class="btn-secondary btn-rec-toggle" id="btn-live-record-toggle" title="ステージ映像と音声を MP4/WebM で録画開始・停止します">🎥 録画</button>
         <button type="button" class="btn-stop" id="btn-stop" disabled>■ 停止（即キャンセル）</button>
       </div>
     </header>
@@ -429,6 +295,8 @@
 
         <div class="immersive-fab hidden" id="immersive-fab" aria-label="没入モード操作バー">
           <span class="immersive-esc-hint hidden" id="immersive-esc-hint">Esc でメニューへ戻れます</span>
+          <span class="pill rec-pill hidden" id="immersive-rec-pill" role="status">🔴 REC 00:00</span>
+          <button type="button" class="btn-fab btn-rec-toggle" id="btn-immersive-record" title="ステージ映像と音声を MP4/WebM で録画開始・停止します">🎥 録画</button>
           <button type="button" class="btn-stop immersive-stop" id="btn-immersive-stop" disabled>■ 停止</button>
           <button type="button" class="btn-fab" id="btn-immersive-log">📋 ログ</button>
           <button type="button" class="btn-fab" id="btn-immersive-edit">✏️ 編集</button>
@@ -457,7 +325,10 @@
             <h1 class="thread-title" id="thread-title">スレッドを選択するか、左のフォームから新しいスレッドを立ててください</h1>
             <div class="thread-meta-line" id="thread-meta-line"></div>
           </div>
-          <button type="button" class="btn-mini" id="btn-close-log" title="ログドロワーを閉じる">×</button>
+          <div class="log-drawer-head-actions">
+            <button type="button" class="btn-mini" id="btn-export-html" disabled title="会話ログを静的HTMLファイル（議事録）として書き出します">📄 HTML</button>
+            <button type="button" class="btn-mini" id="btn-close-log" title="ログドロワーを閉じる">×</button>
+          </div>
         </div>
         <section class="board-scroll" id="board-scroll" aria-live="polite">
           <div class="res-list" id="res-list"></div>
@@ -465,6 +336,14 @@
             <span id="stop-banner-text"></span>
             <span class="stop-code" id="stop-banner-code"></span>
             <button type="button" class="btn-mini hidden" id="btn-close-stopped-thread">この会議を閉会する</button>
+            <button type="button" class="btn-mini btn-kick hidden" id="btn-bulk-leave-banner" title="参加中の全 AI／マスコットを一括で舞台から退出させます（マスコットは単体へ安全復帰）">🚪 参加者を全員退出</button>
+            <div class="kick-confirm-bar hidden" id="bulk-leave-confirm-banner" role="alertdialog" aria-label="全員退出の確認">
+              <span id="bulk-leave-confirm-banner-text"></span>
+              <div class="kick-confirm-actions">
+                <button type="button" class="btn-kick-execute" id="btn-bulk-leave-confirm-banner">✓ 実行</button>
+                <button type="button" class="btn-mini" id="btn-bulk-leave-cancel-banner">キャンセル</button>
+              </div>
+            </div>
           </div>
           <div class="notice-banner hidden" id="notice-banner"></div>
         </section>
@@ -513,6 +392,304 @@
       </div>
     </form>
   </main>
+
+  <div class="diary-modal-backdrop hidden" id="recording-replay-modal" role="dialog" aria-modal="true" aria-labelledby="recording-replay-title">
+    <div class="diary-modal recording-replay-modal">
+      <div class="diary-modal-header">
+        <div>
+          <h2 id="recording-replay-title">🎞 振り返り再生（録画）</h2>
+          <p class="diary-modal-sub" id="recording-replay-sub">このスレッドに紐づく録画ファイルをアプリ内で再生します（フルスクリーン対応）。</p>
+        </div>
+        <div class="recording-replay-head-actions">
+          <button type="button" class="btn-secondary hidden" id="btn-open-recording-external" title="Windows標準の動画プレーヤーなど外部アプリで再生します">🎬 外部アプリで再生</button>
+          <button type="button" class="btn-mini hidden" id="btn-reveal-recording-modal" title="録画ファイルの保存フォルダをエクスプローラーで開きます">📁 フォルダ</button>
+          <button type="button" class="btn-mini" id="btn-close-recording-replay" title="振り返り再生を閉じる">× 閉じる</button>
+        </div>
+      </div>
+
+      <div class="recording-replay-picker hidden" id="recording-replay-picker">
+        <label for="recording-replay-select">録画ファイル:</label>
+        <select id="recording-replay-select" class="diary-select"></select>
+        <span class="recording-replay-meta" id="recording-replay-meta"></span>
+      </div>
+
+      <div class="recording-replay-stage" id="recording-replay-stage">
+        <video id="recording-replay-video" class="recording-replay-video hidden" controls playsinline></video>
+        <div class="recording-replay-empty hidden" id="recording-replay-empty" role="status">
+          <div class="recording-replay-empty-icon">🎬</div>
+          <div class="recording-replay-empty-title">このスレッドの録画はありません</div>
+          <div class="recording-replay-empty-desc">
+            会話ログ（テキスト）は右側のログパネルからそのまま閲覧できます。<br>
+            次回は通常画面または没入モードの「🎥 録画」ボタン（またはリレー開始時の自動録画）で録画すると、ここから本物の声・映像のまま見返せます。
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="diary-modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="diary-modal settings-modal">
+      <div class="diary-modal-header">
+        <div>
+          <h2 id="settings-modal-title">⚙ AI 招待・音声・上級者設定</h2>
+          <p class="diary-modal-sub">普段の会話画面をすっきり保つため、招待手順・ローカル CPU 音声・手動 MCP 接続設定をこちらに集約しています。</p>
+        </div>
+        <button type="button" class="btn-mini" id="btn-close-settings" title="設定を閉じる">× 閉じる</button>
+      </div>
+
+      <div class="settings-tab-bar">
+        <div class="seg-group" id="settings-tab-group" role="tablist" aria-label="設定カテゴリの切替">
+          <button type="button" class="seg-btn active" id="settings-tab-invite" data-settings-tab="invite" role="tab" aria-selected="true">🔌 AIを招待</button>
+          <button type="button" class="seg-btn" id="settings-tab-advanced" data-settings-tab="advanced" role="tab" aria-selected="false">🎭 マスコット・MCP</button>
+          <button type="button" class="seg-btn" id="settings-tab-voice" data-settings-tab="voice" role="tab" aria-selected="false">🎙 ローカル音声</button>
+          <button type="button" class="seg-btn" id="settings-tab-prompt" data-settings-tab="prompt" role="tab" aria-selected="false">💬 会話プロンプト</button>
+          <button type="button" class="seg-btn" id="settings-tab-recording" data-settings-tab="recording" role="tab" aria-selected="false">🎥 録画</button>
+        </div>
+      </div>
+
+      <div class="settings-modal-body">
+        <section class="settings-panel mcp-card" id="settings-panel-invite" aria-label="AIを舞台へ招待（MCP一本化）">
+          <div class="card-h-row">
+            <span class="card-h">🔌 AIを舞台へ招待（MCP一本化）</span>
+            <span class="mcp-status-tag" id="mcp-status-tag">起動中…</span>
+          </div>
+
+          <div class="seg-group invite-tab-bar" id="invite-tab-group" role="tablist" aria-label="接続方式の切替">
+            <button type="button" class="seg-btn active" id="invite-tab-codex" data-invite-tab="codex" role="tab" aria-selected="true">Codex</button>
+            <button type="button" class="seg-btn" id="invite-tab-claude" data-invite-tab="claude" role="tab" aria-selected="false">Claude Code</button>
+            <button type="button" class="seg-btn" id="invite-tab-http" data-invite-tab="http" role="tab" aria-selected="false">直接HTTP</button>
+          </div>
+
+          <div class="join-steps invite-panel" id="invite-panel-codex">
+            <div class="join-step">
+              <span class="join-step-num">1</span>
+              <div class="join-step-body">
+                <div class="join-step-title">初回1回だけ登録（トークン不要）</div>
+                <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-codex-register">📋 初回登録コマンドをコピー</button>
+                <div class="invite-note">普段の作業でトークン消費ゼロにするには <code>~/.codex/config.toml</code> に <code>enabled = false</code> を追加</div>
+              </div>
+            </div>
+            <div class="join-step">
+              <span class="join-step-num">2</span>
+              <div class="join-step-body">
+                <div class="join-step-title">2回目以降：遊ぶときだけONで起動</div>
+                <button type="button" class="btn-mini" id="btn-copy-codex-launch">📋 舞台用起動コマンドをコピー</button>
+              </div>
+            </div>
+            <div class="join-step">
+              <span class="join-step-num">3</span>
+              <div class="join-step-body">
+                <div class="join-step-title">Codexへ参加合言葉を貼る</div>
+                <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-bridge-join">📋 参加指示文をコピー（トークン不要）</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="join-steps invite-panel hidden" id="invite-panel-claude">
+            <div class="join-step">
+              <span class="join-step-num">1</span>
+              <div class="join-step-body">
+                <div class="join-step-title">初回1回だけ登録（トークン不要）</div>
+                <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-claude-register">📋 Claude Code 登録コマンドをコピー</button>
+              </div>
+            </div>
+            <div class="join-step">
+              <span class="join-step-num">2</span>
+              <div class="join-step-body">
+                <div class="join-step-title">Claude Code へ参加合言葉を貼る</div>
+                <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-claude-join">📋 参加指示文をコピー（トークン不要）</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="join-steps invite-panel hidden" id="invite-panel-http">
+            <div class="join-step">
+              <span class="join-step-num">1</span>
+              <div class="join-step-body">
+                <div class="join-step-title">参加トークンを確認（直接HTTP）</div>
+                <div class="mcp-token-row">
+                  <span class="mcp-token-masked" id="mcp-token-masked">••••••••</span>
+                  <button type="button" class="btn-mini" id="btn-copy-mcp-token">トークンコピー</button>
+                </div>
+              </div>
+            </div>
+            <div class="join-step">
+              <span class="join-step-num">2</span>
+              <div class="join-step-body">
+                <div class="join-step-title">AIへ渡す直接HTTP指示文をコピー</div>
+                <button type="button" class="btn-secondary join-guide-btn" id="btn-copy-join-guide">📋 直接HTTP参加指示文をコピー</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="join-status-foot">
+            <div class="join-step-title">接続待ち・人間承認</div>
+            <div class="join-step-status" id="join-step3-status">外部参加者 0名（初回は参照のみ・承認で投稿可）</div>
+          </div>
+          <div class="mcp-hint" id="mcp-hint">初回登録後はトークンコピー不要で自動接続できます</div>
+        </section>
+
+        <section class="settings-panel irodori-card hidden" id="settings-panel-voice" aria-label="ローカルCPU音声（irodori-cpu・任意）">
+          <div class="card-h">🎙 ローカルCPU音声（irodori-cpu・任意）</div>
+          <div class="irodori-body">
+            <div class="irodori-note">
+              既定の <code>chibi-tts</code> に加え、WSL2 等で動く <code>nyosegawa/irodori-cpu</code> へ接続すると、参照音声（<code>.voice.gguf</code>）や Voice Caption で高品質な声を参加者ごとに設定できます（未起動時は自動で <code>chibi-tts</code> へフォールバック／※ローカル版・同一PC限定の任意拡張）。
+            </div>
+            <label class="field-label" for="irodori-endpoint-input">ローカル接続先（loopback 限定）</label>
+            <input type="text" id="irodori-endpoint-input" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080">
+            <label class="field-label" for="irodori-model-input">既定モデル（空欄でサーバー側既定）</label>
+            <input type="text" id="irodori-model-input" placeholder="例: irodori-tts-v5-mf / irodori-tts-v5-pdd4">
+            <div class="btn-row">
+              <button type="button" class="btn-mini" id="btn-save-irodori-config">💾 保存</button>
+              <button type="button" class="btn-secondary" id="btn-probe-irodori" style="flex:1">🔌 接続テスト・声一覧取得</button>
+            </div>
+            <div class="irodori-status-box hidden" id="irodori-status-box" role="status"></div>
+            <div class="irodori-managed-voices-section" id="irodori-managed-voices-section">
+              <div class="irodori-managed-header">
+                <span class="field-label" style="margin:0">保存中の声（参照音声管理）</span>
+                <button type="button" class="btn-mini hidden" id="btn-cleanup-ephemeral-voices" title="退室時削除に設定された一時的な声を今すぐ一括削除">🧹 一時音声を掃除</button>
+              </div>
+              <div class="irodori-managed-voices-list" id="irodori-managed-voices-list">
+                <div class="irodori-managed-empty">登録済みの参照音声はありません</div>
+              </div>
+            </div>
+            <details class="irodori-guide-details">
+              <summary>📖 初回セットアップ手順（WSL2・モデル 1.65〜1.76GB）</summary>
+              <div class="irodori-guide-body">
+                <div class="irodori-guide-step">1. WSL2 へ <code>irodori-cpu</code>（1.55MB）導入＆モデル取得（初回約 1.65〜1.76GB）</div>
+                <button type="button" class="btn-mini" id="btn-copy-irodori-install">📋 導入＆モデル取得コマンドをコピー</button>
+                <div class="irodori-guide-step">2. 参照音声から <code>.voice.gguf</code> を作成して配置</div>
+                <button type="button" class="btn-mini" id="btn-copy-irodori-voice">📋 参照音声作成コマンドをコピー</button>
+                <div class="irodori-guide-step">3. ローカルサーバーを起動（<code>127.0.0.1:8080</code>）</div>
+                <button type="button" class="btn-mini" id="btn-copy-irodori-serve">📋 起動コマンドをコピー</button>
+                <div class="irodori-guide-note">※ 参照音声のみなら <code>irodori-tts-v5-mf</code>、文章で声質指定（Voice Caption）も使うなら <code>irodori-tts-v5-pdd4</code> を起動してください。</div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="settings-panel mascot-connect-card hidden" id="settings-panel-advanced" aria-label="マスコット管理・手動MCP接続">
+          <div class="card-h">🎭 保存済みマスコット接続の管理</div>
+          <div class="mascot-adapter-list" id="mascot-adapter-list"></div>
+
+          <div class="advanced-mcp-box">
+            <div class="field-label">掲示板 MCP エンドポイント (127.0.0.1)</div>
+            <div class="mcp-token-row">
+              <span class="mcp-url-line" id="mcp-endpoint-url">http://127.0.0.1:18870/mcp</span>
+              <button type="button" class="btn-mini" id="btn-copy-mcp-url">URLコピー</button>
+            </div>
+          </div>
+
+          <details id="mascot-connect-details" class="irodori-guide-details">
+            <summary>🔧 手動でマスコットを接続・トークン更新する（上級者向け）</summary>
+            <div class="irodori-guide-body">
+              <div class="mascot-notice">
+                ※ 履歴汚染防止のため、既存マスコットを手動接続してリレーする前にマスコット側で専用チャットへ切り替えてください（自動チャット作成は行いません）。
+              </div>
+              <div class="manifest-import-row">
+                <input type="file" id="mascot-manifest-file" accept=".json,application/json" class="hidden">
+                <button type="button" class="btn-mini" id="btn-import-manifest">📋 stage_manifest.json 読込</button>
+              </div>
+              <div class="manifest-confirm hidden" id="manifest-confirm-box" role="status"></div>
+              <form class="mascot-form" id="mascot-connect-form">
+                <input type="hidden" id="mascot-accent-input" value="#7c3aed">
+                <label class="field-label" for="mascot-name-input">舞台での表示名（自由・例: Lucky / Muse）</label>
+                <input type="text" id="mascot-name-input" placeholder="例: Lucky / Muse / Gemini" maxlength="32" required>
+                <label class="field-label" for="mascot-url-input">マスコット設定画面の MCP URL</label>
+                <input type="text" id="mascot-url-input" placeholder="http://127.0.0.1:18765/mcp" required>
+                <label class="field-label" for="mascot-token-input">マスコット設定画面の MCP 認証トークン</label>
+                <input type="password" id="mascot-token-input" placeholder="Bearer トークン（既定はメモリ保持）" required>
+                <div class="btn-row">
+                  <select id="mascot-prefix-select" title="MCPツール種別（通常は自動検出）" style="flex:1;min-width:0">
+                    <option value="auto">ツール種別: 自動検出（おすすめ）</option>
+                    <option value="muse">ツール種別: muse</option>
+                    <option value="gemini">ツール種別: gemini</option>
+                  </select>
+                  <select id="mascot-voice-select" title="既定声">
+                    <option value="mio">声: mio</option>
+                    <option value="yamato">声: yamato</option>
+                  </select>
+                </div>
+                <label class="check-subtle">
+                  <input type="checkbox" id="mascot-persist-token">
+                  <span>トークンをローカル保存する（任意・既定OFF）</span>
+                </label>
+                <button type="submit" class="btn-secondary" id="btn-connect-mascot">＋ 接続テストして舞台へ追加</button>
+                <div class="form-error hidden" id="mascot-error" role="alert"></div>
+              </form>
+            </div>
+          </details>
+        </section>
+
+        <section class="settings-panel hidden" id="settings-panel-prompt" aria-label="会議開始時の会話プロンプト設定">
+          <div class="card-h-row">
+            <span class="card-h">💬 会話プロンプト（話し方・進行ルール）</span>
+            <span class="mcp-status-tag" id="relay-prompt-mode-badge">既定</span>
+          </div>
+          <div class="irodori-note">
+            会議開始時に各 AI へ渡される「話し方・文字数目安・感情タグ等のスタイルルール」を編集できます（変更内容は<strong>次回の会話開始</strong>から適用されます）。<br>
+            ※ 司会・指名・閉会・<code>board_post</code> 形式などのシステム必須プロトコルは別枠で保護されるため、ここを編集してもリレー進行は壊れません（空欄で保存すると既定へ戻ります）。
+          </div>
+          <label class="field-label" for="relay-prompt-textarea">会話スタイルルール（最大 1200 文字）</label>
+          <textarea
+            id="relay-prompt-textarea"
+            class="relay-prompt-textarea"
+            rows="7"
+            maxlength="1200"
+            placeholder="既定のスタイルルールが適用されます…"
+          ></textarea>
+          <div class="relay-prompt-meta-row">
+            <span class="relay-prompt-char-count" id="relay-prompt-char-count">0 / 1200 文字</span>
+            <div class="relay-prompt-actions">
+              <button type="button" class="btn-mini" id="btn-reset-relay-prompt">↺ 既定に戻す</button>
+              <button type="button" class="btn-primary" id="btn-save-relay-prompt">💾 保存</button>
+            </div>
+          </div>
+          <div class="irodori-status-box hidden" id="relay-prompt-status-box" role="status"></div>
+        </section>
+
+        <section class="settings-panel hidden" id="settings-panel-recording" aria-label="録画の画質と保存先設定">
+          <div class="card-h-row">
+            <span class="card-h">🎥 録画設定（画質・保存先）</span>
+            <span class="mcp-status-tag" id="recording-quality-badge">標準</span>
+          </div>
+          <div class="irodori-note">
+            通常画面や没入モードの「🎥 録画」ボタン（ウィンドウ全体そのまま録画）および自動録画に適用される画質と保存先を設定します。変更内容は<strong>次回の録画開始</strong>から反映されます（上限 2GB / 回）。
+          </div>
+
+          <label class="field-label">画質プリセット（H.264 High Profile 優先・30fps）</label>
+          <div class="seg-group" id="recording-quality-group" role="radiogroup" aria-label="録画画質プリセット">
+            <button type="button" class="seg-btn active" data-recording-quality="standard" role="radio" aria-checked="true">標準（軽量・既定）</button>
+            <button type="button" class="seg-btn" data-recording-quality="high" role="radio" aria-checked="false">高画質</button>
+            <button type="button" class="seg-btn" data-recording-quality="ultra" role="radio" aria-checked="false">超高画質</button>
+          </div>
+          <div class="irodori-note" id="recording-quality-desc">
+            標準（軽量）：4.5 Mbps（ウィンドウ録画）・目安 約 34 MB/分。長めの会議でも容量を抑えて保存できます。
+          </div>
+
+          <label class="field-label" for="recording-save-dir-input">録画ファイルの保存先フォルダ</label>
+          <div class="recording-dir-row">
+            <input
+              type="text"
+              id="recording-save-dir-input"
+              class="recording-dir-input"
+              placeholder="既定フォルダ（空欄で既定に戻ります）"
+            >
+            <button type="button" class="btn-mini" id="btn-pick-recording-dir" title="フォルダ選択ダイアログを開く">📂 参照</button>
+            <button type="button" class="btn-mini" id="btn-open-recording-dir" title="現在の録画保存先フォルダをエクスプローラーで開く">📁 開く</button>
+          </div>
+          <div class="relay-prompt-meta-row">
+            <span class="relay-prompt-char-count" id="recording-default-dir-hint">既定: %LOCALAPPDATA%\AIonStage\recordings</span>
+            <div class="relay-prompt-actions">
+              <button type="button" class="btn-mini" id="btn-reset-recording-dir">↺ 既定に戻す</button>
+              <button type="button" class="btn-primary" id="btn-save-recording-prefs">💾 保存</button>
+            </div>
+          </div>
+          <div class="irodori-status-box hidden" id="recording-prefs-status-box" role="status"></div>
+        </section>
+      </div>
+    </div>
+  </div>
 
   <div class="diary-modal-backdrop hidden" id="diary-modal" role="dialog" aria-modal="true" aria-labelledby="diary-modal-title">
     <div class="diary-modal">

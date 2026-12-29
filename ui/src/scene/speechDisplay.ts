@@ -72,6 +72,7 @@ export interface ImmersiveSyncInput {
   sessionStarted: boolean;
   speechStillActive: boolean;
   hasDraftOrFocus: boolean;
+  recordingActive?: boolean;
 }
 
 export interface ImmersiveSyncDecision {
@@ -96,6 +97,7 @@ export function computeAutoImmersiveTransition(
     sessionStarted,
     speechStillActive,
     hasDraftOrFocus,
+    recordingActive = false,
   } = input;
 
   if (sessionStarted) {
@@ -116,6 +118,15 @@ export function computeAutoImmersiveTransition(
   }
 
   if (!speechStillActive) {
+    // 没入モードで録画している間は、最後の声の直後に通常画面が末尾へ映り込まないよう自動解除を保留する（Issue #53）
+    if (recordingActive && immersiveMode) {
+      return {
+        nextImmersiveMode: immersiveMode,
+        nextAutoEntered: immersiveAutoEntered,
+        nextDismissedForSession: dismissedForSession,
+        changed: false,
+      };
+    }
     const shouldAutoExit = immersiveMode && immersiveAutoEntered;
     return {
       nextImmersiveMode: shouldAutoExit ? false : immersiveMode,
