@@ -64,6 +64,9 @@ export class ChibiSpeechPlayer {
   private activeReplaySpeechId: string | null = null;
   private activeReplaySource: AudioBufferSourceNode | null = null;
   private replayRafId: number | null = null;
+  private recordingDest: MediaStreamAudioDestinationNode | null = null;
+  private recordingKeepAliveOsc: OscillatorNode | null = null;
+  private recordingKeepAliveGain: GainNode | null = null;
 
   constructor(private readonly callbacks: SpeechPlayerCallbacks) {}
 
@@ -127,6 +130,54 @@ export class ChibiSpeechPlayer {
       void this.audioCtx.resume();
     }
     return this.audioCtx;
+  }
+
+  /**
+   * 録画用のデジタル音声ストリームを取得する（全TTSエンジンの再生音声をクリアに分岐）。
+   * 無音区間で MediaRecorder の音声トラックが脱落・音ズレするのを防ぐため極小無音ノードを接続する。
+   */
+  public acquireRecordingAudioStream(): MediaStream {
+    const ctx = this.ensureAudioContext();
+    if (!this.recordingDest) {
+      this.recordingDest = ctx.createMediaStreamDestination();
+    }
+    if (!this.recordingKeepAliveOsc) {
+      try {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 240;
+        gain.gain.value = 0.00001;
+        osc.connect(gain);
+        gain.connect(this.recordingDest);
+        osc.start();
+        this.recordingKeepAliveOsc = osc;
+        this.recordingKeepAliveGain = gain;
+      } catch {
+        // 無音キープアライブ生成失敗時も本体ストリームは返却する
+      }
+    }
+    return this.recordingDest.stream;
+  }
+
+  /** 録画終了時に無音キープアライブノードを解放する。 */
+  public releaseRecordingAudioStream(): void {
+    if (this.recordingKeepAliveOsc) {
+      try {
+        this.recordingKeepAliveOsc.stop();
+        this.recordingKeepAliveOsc.disconnect();
+      } catch {
+        // ignore
+      }
+      this.recordingKeepAliveOsc = null;
+    }
+    if (this.recordingKeepAliveGain) {
+      try {
+        this.recordingKeepAliveGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.recordingKeepAliveGain = null;
+    }
   }
 
   public async handleDispatch(payload: SpeechDispatchPayload): Promise<void> {
@@ -235,6 +286,9 @@ export class ChibiSpeechPlayer {
           const source = ctx.createBufferSource();
           source.buffer = prepared.buffer;
           source.connect(ctx.destination);
+          if (this.recordingDest) {
+            source.connect(this.recordingDest);
+          }
           this.activeSource = source;
 
           const startedAt = ctx.currentTime;
@@ -393,6 +447,9 @@ export class ChibiSpeechPlayer {
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.connect(ctx.destination);
+      if (this.recordingDest) {
+        source.connect(this.recordingDest);
+      }
       this.activeReplaySource = source;
 
       const startedAt = ctx.currentTime;

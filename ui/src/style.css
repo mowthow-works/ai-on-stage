@@ -4251,3 +4251,51 @@ textarea.post-input {
   align-items: center;
   gap: 6px;
 }
+
+/* Issue #51: 録画中 REC ピル・録画開始/停止ボタン */
+.rec-pill {
+  background: #fee2e2;
+  border-color: #ef4444;
+  color: #b91c1c;
+  font-weight: 700;
+  animation: recPulse 1.4s ease-in-out infinite;
+}
+
+.btn-rec-toggle.is-recording {
+  background: #dc2626 !important;
+  border-color: #b91c1c !important;
+  color: #ffffff !important;
+  font-weight: 700;
+}
+
+.btn-rec-toggle.is-recording:hover {
+  background: #b91c1c !important;
+}
+
+.recording-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.recording-dir-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--ink);
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.recording-dir-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+@keyframes recPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}

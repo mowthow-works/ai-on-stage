@@ -35,6 +35,12 @@ import {
   resolveThreadMetaDisplay,
 } from "./stage/releaseMode";
 import {
+  RecordingCancelledError,
+  StageRecorder,
+  type RecordingQualityPreset,
+  type StageRecordingResult,
+} from "./stage/stageRecorder";
+import {
   buildBridgeJoinPrompt,
   buildClaudeRegisterCommand,
   buildCodexLaunchCommand,
@@ -220,7 +226,10 @@ interface UiState {
   bulkLeaveConfirmSource: "sidebar" | "banner" | null;
   bulkLeaveBusy: boolean;
   settingsModalOpen: boolean;
-  settingsTab: "invite" | "voice" | "advanced" | "prompt";
+  settingsTab: "invite" | "voice" | "advanced" | "prompt" | "recording";
+  recordingQuality: RecordingQualityPreset;
+  recordingEffectiveDir: string;
+  recordingDefaultDir: string;
   relayPromptDefault: string;
   relayPromptMaxChars: number;
   relayPromptIsCustom: boolean;
@@ -382,6 +391,9 @@ const state: UiState = {
   bulkLeaveBusy: false,
   settingsModalOpen: false,
   settingsTab: "invite",
+  recordingQuality: "standard",
+  recordingEffectiveDir: "",
+  recordingDefaultDir: "",
   relayPromptDefault: "",
   relayPromptMaxChars: 1200,
   relayPromptIsCustom: false,
@@ -635,6 +647,7 @@ const els = {
   relayWaitSpeechCheckbox: document.getElementById("relay-wait-speech-checkbox") as HTMLInputElement,
   relayPrefetchCheckbox: document.getElementById("relay-prefetch-checkbox") as HTMLInputElement,
   relayPrefetchLabel: document.getElementById("relay-prefetch-label") as HTMLElement,
+  relayAutoRecordCheckbox: document.getElementById("relay-auto-record-checkbox") as HTMLInputElement,
   relayMaxRounds: document.getElementById("relay-max-rounds") as HTMLInputElement,
   btnCreateAndRelay: document.getElementById("btn-create-and-relay") as HTMLButtonElement,
   btnCreateThreadOnly: document.getElementById("btn-create-thread-only") as HTMLButtonElement,
@@ -650,14 +663,17 @@ const els = {
   relayRoundPill: document.getElementById("relay-round-pill") as HTMLElement,
   ttsEnginePill: document.getElementById("tts-engine-pill") as HTMLElement,
   queuePill: document.getElementById("queue-pill") as HTMLElement,
+  recStatusPill: document.getElementById("rec-status-pill") as HTMLElement,
   btnStartRelay: document.getElementById("btn-start-relay") as HTMLButtonElement,
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
   btnReplayToggle: document.getElementById("btn-replay-toggle") as HTMLButtonElement,
+  btnRecordReplay: document.getElementById("btn-record-replay") as HTMLButtonElement,
   btnExportHtml: document.getElementById("btn-export-html") as HTMLButtonElement,
   btnOpenDiary: document.getElementById("btn-open-diary") as HTMLButtonElement,
   btnToggleEdit: document.getElementById("btn-toggle-edit") as HTMLButtonElement,
   btnToggleLog: document.getElementById("btn-toggle-log") as HTMLButtonElement,
   btnToggleImmersive: document.getElementById("btn-toggle-immersive") as HTMLButtonElement,
+  btnLiveRecordToggle: document.getElementById("btn-live-record-toggle") as HTMLButtonElement,
   btnStop: document.getElementById("btn-stop") as HTMLButtonElement,
   sceneEditBar: document.getElementById("scene-edit-bar") as HTMLElement,
   sceneBgList: document.getElementById("scene-bg-list") as HTMLElement,
@@ -695,6 +711,8 @@ const els = {
   stageGridOverlay: document.getElementById("stage-grid-overlay") as HTMLElement,
   immersiveFab: document.getElementById("immersive-fab") as HTMLElement,
   immersiveEscHint: document.getElementById("immersive-esc-hint") as HTMLElement,
+  immersiveRecPill: document.getElementById("immersive-rec-pill") as HTMLElement,
+  btnImmersiveRecord: document.getElementById("btn-immersive-record") as HTMLButtonElement,
   btnImmersiveStop: document.getElementById("btn-immersive-stop") as HTMLButtonElement,
   btnImmersiveLog: document.getElementById("btn-immersive-log") as HTMLButtonElement,
   btnImmersiveEdit: document.getElementById("btn-immersive-edit") as HTMLButtonElement,
@@ -747,10 +765,22 @@ const els = {
   settingsTabVoice: document.getElementById("settings-tab-voice") as HTMLButtonElement,
   settingsTabAdvanced: document.getElementById("settings-tab-advanced") as HTMLButtonElement,
   settingsTabPrompt: document.getElementById("settings-tab-prompt") as HTMLButtonElement,
+  settingsTabRecording: document.getElementById("settings-tab-recording") as HTMLButtonElement,
   settingsPanelInvite: document.getElementById("settings-panel-invite") as HTMLElement,
   settingsPanelVoice: document.getElementById("settings-panel-voice") as HTMLElement,
   settingsPanelAdvanced: document.getElementById("settings-panel-advanced") as HTMLElement,
   settingsPanelPrompt: document.getElementById("settings-panel-prompt") as HTMLElement,
+  settingsPanelRecording: document.getElementById("settings-panel-recording") as HTMLElement,
+  recordingQualityBadge: document.getElementById("recording-quality-badge") as HTMLElement,
+  recordingQualityGroup: document.getElementById("recording-quality-group") as HTMLElement,
+  recordingQualityDesc: document.getElementById("recording-quality-desc") as HTMLElement,
+  recordingSaveDirInput: document.getElementById("recording-save-dir-input") as HTMLInputElement,
+  btnPickRecordingDir: document.getElementById("btn-pick-recording-dir") as HTMLButtonElement,
+  btnOpenRecordingDir: document.getElementById("btn-open-recording-dir") as HTMLButtonElement,
+  recordingDefaultDirHint: document.getElementById("recording-default-dir-hint") as HTMLElement,
+  btnResetRecordingDir: document.getElementById("btn-reset-recording-dir") as HTMLButtonElement,
+  btnSaveRecordingPrefs: document.getElementById("btn-save-recording-prefs") as HTMLButtonElement,
+  recordingPrefsStatusBox: document.getElementById("recording-prefs-status-box") as HTMLElement,
   relayPromptShortcutState: document.getElementById("relay-prompt-shortcut-state") as HTMLElement,
   btnEditRelayPrompt: document.getElementById("btn-edit-relay-prompt") as HTMLButtonElement,
   relayPromptModeBadge: document.getElementById("relay-prompt-mode-badge") as HTMLElement,
@@ -1857,6 +1887,9 @@ async function stopStageAction(): Promise<void> {
   } catch (err) {
     showNotice(String(err));
   }
+  if (stageRecorder.isRecording() && stageRecorder.currentMode() !== "window") {
+    await stopAndSaveStageRecording(false);
+  }
 }
 
 function showCapApprovalError(msg: string | null): void {
@@ -1916,13 +1949,14 @@ function renderMcpCard(): void {
   renderParticipantHeaderGuides();
 }
 
-function setSettingsTab(tab: "invite" | "voice" | "advanced" | "prompt"): void {
+function setSettingsTab(tab: "invite" | "voice" | "advanced" | "prompt" | "recording"): void {
   state.settingsTab = tab;
   const pairs: Array<[typeof tab, HTMLButtonElement, HTMLElement]> = [
     ["invite", els.settingsTabInvite, els.settingsPanelInvite],
     ["advanced", els.settingsTabAdvanced, els.settingsPanelAdvanced],
     ["voice", els.settingsTabVoice, els.settingsPanelVoice],
     ["prompt", els.settingsTabPrompt, els.settingsPanelPrompt],
+    ["recording", els.settingsTabRecording, els.settingsPanelRecording],
   ];
   for (const [key, btn, panel] of pairs) {
     const active = key === tab;
@@ -1932,7 +1966,7 @@ function setSettingsTab(tab: "invite" | "voice" | "advanced" | "prompt"): void {
   }
 }
 
-function openSettingsModal(tab?: "invite" | "voice" | "advanced" | "prompt"): void {
+function openSettingsModal(tab?: "invite" | "voice" | "advanced" | "prompt" | "recording"): void {
   if (tab) {
     setSettingsTab(tab);
   } else {
@@ -1941,6 +1975,120 @@ function openSettingsModal(tab?: "invite" | "voice" | "advanced" | "prompt"): vo
   state.settingsModalOpen = true;
   els.settingsModal.classList.remove("hidden");
   renderMcpCard();
+}
+
+const RECORDING_QUALITY_META: Record<
+  RecordingQualityPreset,
+  { badge: string; desc: string }
+> = {
+  standard: {
+    badge: "標準",
+    desc: "標準（軽量・既定）：4.5 Mbps（ウィンドウ録画）・目安 約 34 MB/分。長めの会議でも容量を抑えて保存できます。",
+  },
+  high: {
+    badge: "高画質",
+    desc: "高画質：8 Mbps（ウィンドウ録画）・目安 約 60 MB/分。文字や立ち絵の輪郭をくっきり残せます。",
+  },
+  ultra: {
+    badge: "超高画質",
+    desc: "超高画質：12 Mbps（ウィンドウ録画）・目安 約 90 MB/分。高解像度画面を鮮明に残したいとき向けです。",
+  },
+};
+
+function renderRecordingQualitySelection(preset: RecordingQualityPreset): void {
+  const meta = RECORDING_QUALITY_META[preset] ?? RECORDING_QUALITY_META.standard;
+  els.recordingQualityBadge.textContent = meta.badge;
+  els.recordingQualityDesc.textContent = meta.desc;
+  const btns = els.recordingQualityGroup.querySelectorAll<HTMLButtonElement>(
+    "[data-recording-quality]",
+  );
+  for (const btn of btns) {
+    const active = btn.dataset.recordingQuality === preset;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  }
+}
+
+function showRecordingPrefsStatus(msg: string | null, isError = false): void {
+  if (!msg) {
+    els.recordingPrefsStatusBox.textContent = "";
+    els.recordingPrefsStatusBox.classList.add("hidden");
+    els.recordingPrefsStatusBox.classList.remove("is-error");
+    return;
+  }
+  els.recordingPrefsStatusBox.textContent = msg;
+  els.recordingPrefsStatusBox.classList.remove("hidden");
+  els.recordingPrefsStatusBox.classList.toggle("is-error", isError);
+}
+
+function applyRecordingPrefsResponse(res: {
+  quality: string;
+  custom_save_dir: string | null;
+  effective_save_dir: string;
+  default_save_dir: string;
+  previous_save_dir?: string | null;
+}): void {
+  const q: RecordingQualityPreset =
+    res.quality === "high" || res.quality === "ultra" ? res.quality : "standard";
+  state.recordingQuality = q;
+  state.recordingEffectiveDir = res.effective_save_dir;
+  state.recordingDefaultDir = res.default_save_dir;
+  renderRecordingQualitySelection(q);
+  els.recordingSaveDirInput.value = res.custom_save_dir ?? res.effective_save_dir;
+  els.recordingDefaultDirHint.textContent = `既定: ${formatPrivacySafeExportPath(res.default_save_dir)}`;
+}
+
+async function loadRecordingPrefs(): Promise<void> {
+  try {
+    const res = await invoke<{
+      quality: string;
+      custom_save_dir: string | null;
+      effective_save_dir: string;
+      default_save_dir: string;
+      previous_save_dir?: string | null;
+    }>("get_recording_prefs");
+    applyRecordingPrefsResponse(res);
+  } catch (err) {
+    showRecordingPrefsStatus(`録画設定の読み込みに失敗しました: ${String(err)}`, true);
+  }
+}
+
+async function saveRecordingPrefs(resetDir = false): Promise<void> {
+  showRecordingPrefsStatus(null);
+  const selectedBtn = els.recordingQualityGroup.querySelector<HTMLButtonElement>(
+    "[data-recording-quality].active",
+  );
+  const quality = (selectedBtn?.dataset.recordingQuality ?? state.recordingQuality) as RecordingQualityPreset;
+  const customSaveDir = resetDir ? "" : els.recordingSaveDirInput.value.trim();
+
+  els.btnSaveRecordingPrefs.disabled = true;
+  els.btnResetRecordingDir.disabled = true;
+  try {
+    const res = await invoke<{
+      quality: string;
+      custom_save_dir: string | null;
+      effective_save_dir: string;
+      default_save_dir: string;
+      previous_save_dir?: string | null;
+    }>("update_recording_prefs", {
+      quality,
+      customSaveDir,
+    });
+    applyRecordingPrefsResponse(res);
+    const prevNote = res.previous_save_dir
+      ? `（以前の録画ファイルは ${formatPrivacySafeExportPath(res.previous_save_dir)} に残っています）`
+      : "";
+    showRecordingPrefsStatus(
+      resetDir
+        ? `保存先を既定フォルダへ戻しました。${prevNote}`
+        : `録画設定を保存しました（次回の録画開始から反映されます）。${prevNote}`,
+    );
+  } catch (err) {
+    showRecordingPrefsStatus(`保存に失敗しました: ${String(err)}`, true);
+  } finally {
+    els.btnSaveRecordingPrefs.disabled = false;
+    els.btnResetRecordingDir.disabled = false;
+  }
 }
 
 function syncRelayPromptCharCount(): void {
@@ -3690,6 +3838,8 @@ function renderThreadDetail(): void {
   els.btnDemoDialogue.disabled = !hasThread || busy;
   els.btnStartRelay.disabled = !hasThread || busy;
   els.btnReplayToggle.disabled = !hasPosts || state.demoRunning || state.relayStatus.running;
+  els.btnRecordReplay.disabled =
+    !hasPosts || state.demoRunning || state.relayStatus.running || stageRecorder.isRecording();
   els.btnExportHtml.disabled = !hasThread;
 
   if (!detail) {
@@ -3909,6 +4059,10 @@ function renderTopbarStatus(): void {
   els.btnDemoDialogue.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
   els.btnReplayToggle.disabled = !hasPosts || relayRunning || state.demoRunning;
   els.btnReplayToggle.textContent = replayRunning ? "🎞 振り返り中…" : "🎞 振り返り再生";
+  els.btnRecordReplay.disabled =
+    !hasPosts || relayRunning || state.demoRunning || replayRunning || stageRecorder.isRecording();
+  els.btnRecordReplay.textContent =
+    stageRecorder.currentMode() === "replay" ? "🔴 録画中…" : "🎥 録画して振り返り";
   els.btnExportHtml.disabled = !state.currentThread;
   els.queuePill.textContent = `キュー ${state.speechStatus.queue_len} / ${state.speechStatus.max_queue_len}`;
   els.relayRoundPill.textContent = `各 ${state.relayStatus.current_round} / ${state.relayStatus.max_rounds} 回`;
@@ -4159,6 +4313,9 @@ function startSilentReplayLoop(): void {
       renderSpeechDisplay();
       updateReplayReadout();
       renderTopbarStatus();
+      if (stageRecorder.currentMode() === "replay") {
+        void stopAndSaveStageRecording(false);
+      }
       return;
     }
 
@@ -4265,6 +4422,9 @@ async function runAudioReplayFromCue(startIndex: number): Promise<void> {
     renderSpeechDisplay();
     updateReplayReadout();
     renderTopbarStatus();
+    if (stageRecorder.currentMode() === "replay") {
+      void stopAndSaveStageRecording(false);
+    }
   }
 }
 
@@ -4303,7 +4463,7 @@ function seekReplayToMs(targetMs: number, forcePlay: boolean): void {
   }
 }
 
-async function enterReplayMode(): Promise<void> {
+async function enterReplayMode(opts?: { recordVideo?: boolean }): Promise<void> {
   if (!state.currentThread) return;
   if (state.relayStatus.running || state.demoRunning) {
     showNotice("リレーまたはデモが進行中のため、停止してから振り返り再生を開始してください。");
@@ -4342,6 +4502,10 @@ async function enterReplayMode(): Promise<void> {
       await state.stageClient.preloadUserBackgrounds(preloadBgEntries);
     }
 
+    if (opts?.recordVideo) {
+      els.replayAudioToggle.checked = true;
+    }
+
     state.replay.active = true;
     state.replay.playing = true;
     state.replay.audioEnabled = els.replayAudioToggle.checked;
@@ -4362,6 +4526,16 @@ async function enterReplayMode(): Promise<void> {
     renderTopbarStatus();
     updateReplayReadout();
 
+    if (opts?.recordVideo) {
+      try {
+        await stageRecorder.start(state.currentThread.meta.thread_id, "replay");
+        updateRecPill(true, 0);
+        renderTopbarStatus();
+      } catch (recErr) {
+        showNotice(`録画の開始に失敗しました（振り返り再生のみ続行します）: ${String(recErr)}`);
+      }
+    }
+
     if (state.replay.audioEnabled) {
       void runAudioReplayFromCue(0);
     } else {
@@ -4374,6 +4548,9 @@ async function enterReplayMode(): Promise<void> {
 
 function exitReplayMode(): void {
   if (!state.replay.active) return;
+  if (stageRecorder.currentMode() === "replay") {
+    void stopAndSaveStageRecording(false);
+  }
   stopReplayLoopsOnly();
   state.replay.active = false;
   state.replay.playing = false;
@@ -4413,6 +4590,150 @@ function dismissExportToast(): void {
   }
   if (els.exportToastHost) {
     els.exportToastHost.innerHTML = "";
+  }
+}
+
+function formatRecElapsed(secs: number): string {
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function updateRecPill(active: boolean, elapsedSecs = 0): void {
+  const label = `🔴 REC ${formatRecElapsed(elapsedSecs)}`;
+  els.recStatusPill.classList.toggle("hidden", !active);
+  els.immersiveRecPill.classList.toggle("hidden", !active);
+  if (active) {
+    els.recStatusPill.textContent = label;
+    els.immersiveRecPill.textContent = label;
+  }
+  const btnText = active ? "⏹ 録画停止" : "🎥 録画";
+  els.btnLiveRecordToggle.textContent = btnText;
+  els.btnLiveRecordToggle.classList.toggle("is-recording", active);
+  els.btnLiveRecordToggle.setAttribute("aria-pressed", String(active));
+  els.btnImmersiveRecord.textContent = btnText;
+  els.btnImmersiveRecord.classList.toggle("is-recording", active);
+  els.btnImmersiveRecord.setAttribute("aria-pressed", String(active));
+}
+
+const stageRecorder = new StageRecorder({
+  getSnapshot: () => ({
+    topic: state.currentThread?.meta.topic ?? "",
+    stagePaneEl: els.stagePane,
+    stageBgImgEl: els.stageBgImg,
+    stageBgVideoEl: els.stageBgVideo,
+    stageBgOverlayEl: els.stageBgOverlay,
+    stageGridEl: els.stageGrid,
+    stageSubtitleEl: els.stageSubtitle,
+    activeSpeech: state.activeSpeechDisplay
+      ? {
+          speakerName: state.activeSpeechDisplay.speakerName,
+          accentColor: state.activeSpeechDisplay.accentColor,
+          text: state.activeSpeechDisplay.text,
+          mode: state.activeSpeechDisplay.mode,
+        }
+      : null,
+  }),
+  getQualityPreset: () => state.recordingQuality,
+  acquireAudioStream: () => speechPlayer.acquireRecordingAudioStream(),
+  releaseAudioStream: () => speechPlayer.releaseRecordingAudioStream(),
+  onTick: (secs) => {
+    updateRecPill(true, secs);
+  },
+  onExternalStop: () => {
+    void stopAndSaveStageRecording(false);
+  },
+  onError: (detail) => {
+    showNotice(`録画エラー: ${detail}`);
+  },
+});
+
+async function toggleManualWindowRecording(): Promise<void> {
+  if (stageRecorder.isRecording()) {
+    await stopAndSaveStageRecording(false);
+    return;
+  }
+  try {
+    await stageRecorder.start(state.currentThread?.meta.thread_id ?? null, "window");
+    updateRecPill(true, 0);
+    renderTopbarStatus();
+  } catch (err) {
+    updateRecPill(false);
+    renderTopbarStatus();
+    if (err instanceof RecordingCancelledError) {
+      showNotice("録画をキャンセルしました");
+    } else {
+      showNotice(`録画を開始できませんでした: ${String(err)}`);
+    }
+  }
+}
+
+function showRecordingSavedToast(res: StageRecordingResult): void {
+  if (!els.exportToastHost || !res.saved || !res.file_path) return;
+  dismissExportToast();
+
+  const mb = (res.bytes_written / (1024 * 1024)).toFixed(2);
+  const secs = Math.max(1, Math.round(res.durationMs / 1000));
+  const safePath = formatPrivacySafeExportPath(res.file_path);
+
+  const card = document.createElement("div");
+  card.className = "export-toast";
+  card.setAttribute("role", "status");
+  card.innerHTML = `
+    <div class="export-toast-head">
+      <div class="export-toast-title">🎬 ステージ録画を保存しました（.${escapeHtml(res.extension)}）</div>
+      <button type="button" class="btn-mini export-toast-close" data-rec-close="1" title="通知を閉じる">×</button>
+    </div>
+    <div class="export-toast-path">📁 ${escapeHtml(safePath)}</div>
+    <div class="export-toast-meta">長さ 約 ${secs} 秒 ・ ${escapeHtml(mb)} MB</div>
+    <div class="export-toast-actions">
+      <button type="button" class="btn-mini btn-export-reveal" data-rec-reveal="1">📁 フォルダを開く</button>
+      <button type="button" class="btn-mini btn-export-copy" data-rec-copy="1">📋 パスをコピー</button>
+    </div>
+  `;
+
+  card.addEventListener("click", async (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target.closest("[data-rec-close]")) {
+      dismissExportToast();
+      return;
+    }
+    if (target.closest("[data-rec-reveal]")) {
+      try {
+        await invoke("reveal_stage_recording_in_folder", { filePath: res.file_path });
+      } catch (err) {
+        showNotice(`フォルダを開けませんでした: ${String(err)}`);
+      }
+      return;
+    }
+    if (target.closest("[data-rec-copy]")) {
+      try {
+        await navigator.clipboard.writeText(res.file_path ?? "");
+        showNotice("録画ファイルのパスをクリップボードへコピーしました");
+      } catch {
+        showNotice(`パス: ${res.file_path ?? ""}`);
+      }
+    }
+  });
+
+  els.exportToastHost.appendChild(card);
+  state.exportToastTimer = window.setTimeout(() => {
+    dismissExportToast();
+  }, 15000);
+}
+
+async function stopAndSaveStageRecording(discard = false): Promise<void> {
+  try {
+    const res = await stageRecorder.stopAndSave(discard);
+    updateRecPill(false);
+    renderTopbarStatus();
+    if (res && res.saved) {
+      showRecordingSavedToast(res);
+    }
+  } catch (err) {
+    updateRecPill(false);
+    renderTopbarStatus();
+    showNotice(`録画の保存に失敗しました: ${String(err)}`);
   }
 }
 
@@ -4816,6 +5137,14 @@ async function startRelayForCurrentThread(): Promise<void> {
   }
   const maxRounds = clampRelayMaxRounds(els.relayMaxRounds.value);
   try {
+    if (els.relayAutoRecordCheckbox.checked && !stageRecorder.isRecording()) {
+      try {
+        await stageRecorder.start(state.currentThread.meta.thread_id, "live");
+        updateRecPill(true, 0);
+      } catch (recErr) {
+        showNotice(`自動録画を開始できませんでした（会話のみ開始します）: ${String(recErr)}`);
+      }
+    }
     await invoke("start_relay_conversation", {
       payload: {
         thread_id: state.currentThread.meta.thread_id,
@@ -4827,7 +5156,11 @@ async function startRelayForCurrentThread(): Promise<void> {
           els.relayWaitSpeechCheckbox.checked && els.relayPrefetchCheckbox.checked,
       },
     });
+    renderTopbarStatus();
   } catch (err) {
+    if (stageRecorder.currentMode() === "live") {
+      await stopAndSaveStageRecording(true);
+    }
     showNotice(`リレー開始エラー: ${String(err)}`);
   }
 }
@@ -6182,6 +6515,13 @@ function bindEvents(): void {
       void enterReplayMode();
     }
   });
+  els.btnRecordReplay.addEventListener("click", () => {
+    if (state.replay.active) {
+      exitReplayMode();
+    } else {
+      void enterReplayMode({ recordVideo: true });
+    }
+  });
 
   els.btnExportHtml.addEventListener("click", () => {
     void exportCurrentThreadHtml();
@@ -6218,6 +6558,46 @@ function bindEvents(): void {
   els.settingsTabPrompt.addEventListener("click", () => {
     setSettingsTab("prompt");
     showRelayPromptStatus(null);
+  });
+  els.settingsTabRecording.addEventListener("click", () => {
+    setSettingsTab("recording");
+    showRecordingPrefsStatus(null);
+    void loadRecordingPrefs();
+  });
+  els.recordingQualityGroup.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-recording-quality]");
+    if (!btn) return;
+    const q = btn.dataset.recordingQuality as RecordingQualityPreset;
+    if (q === "standard" || q === "high" || q === "ultra") {
+      renderRecordingQualitySelection(q);
+    }
+  });
+  els.btnPickRecordingDir.addEventListener("click", async () => {
+    els.btnPickRecordingDir.disabled = true;
+    try {
+      const picked = await invoke<string | null>("pick_recording_save_dir");
+      if (picked) {
+        els.recordingSaveDirInput.value = picked;
+        showRecordingPrefsStatus("フォルダを選択しました。「💾 保存」を押すと確定します。");
+      }
+    } catch (err) {
+      showRecordingPrefsStatus(`フォルダ選択に失敗しました: ${String(err)}`, true);
+    } finally {
+      els.btnPickRecordingDir.disabled = false;
+    }
+  });
+  els.btnOpenRecordingDir.addEventListener("click", async () => {
+    try {
+      await invoke("open_recording_save_dir");
+    } catch (err) {
+      showRecordingPrefsStatus(`フォルダを開けませんでした: ${String(err)}`, true);
+    }
+  });
+  els.btnSaveRecordingPrefs.addEventListener("click", () => {
+    void saveRecordingPrefs(false);
+  });
+  els.btnResetRecordingDir.addEventListener("click", () => {
+    void saveRecordingPrefs(true);
   });
   els.btnEditRelayPrompt.addEventListener("click", () => {
     showRelayPromptStatus(null);
@@ -6716,6 +7096,14 @@ function bindEvents(): void {
     const cue = state.replay.timeline.cues.find((c) => c.post_id === postId);
     if (!cue) return;
     seekReplayToMs(cue.start_ms, true);
+  });
+
+  els.btnLiveRecordToggle.addEventListener("click", () => {
+    void toggleManualWindowRecording();
+  });
+
+  els.btnImmersiveRecord.addEventListener("click", () => {
+    void toggleManualWindowRecording();
   });
 
   els.btnStop.addEventListener("click", () => {
@@ -7308,6 +7696,9 @@ function bindEvents(): void {
   });
 
   window.addEventListener("beforeunload", () => {
+    if (stageRecorder.isRecording()) {
+      void stageRecorder.stopAndSave(true);
+    }
     releaseStageBgVideo();
     state.stageClient?.dispose();
   });
@@ -7680,6 +8071,9 @@ async function subscribeTauriEvents(): Promise<void> {
       state.currentThread.stopped = ev.payload;
       renderThreadDetail();
     }
+    if (stageRecorder.currentMode() === "live") {
+      void stopAndSaveStageRecording(false);
+    }
   });
 
   await listen<{ thread_id: string; message: string }>("stage:notice", (ev) => {
@@ -7754,6 +8148,7 @@ async function bootstrap(): Promise<void> {
   void refreshNearbyMascots();
   void loadVoicePrefsInitial();
   void loadRelayPromptPrefs();
+  void loadRecordingPrefs();
   renderApprovalBanner();
   renderCapabilityApprovalBanner();
   renderParticipantsSidebar();
