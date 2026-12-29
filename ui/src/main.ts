@@ -217,6 +217,8 @@ interface UiState {
     collapseTimer: number | null;
   }>;
   pendingKickParticipantId: string | null;
+  bulkLeaveConfirmSource: "sidebar" | "banner" | null;
+  bulkLeaveBusy: boolean;
   humanSelectedTargetId: string | null;
   participantVisualPrev: Record<string, AvatarVisualState>;
   enteringUntil: Record<string, number>;
@@ -371,6 +373,8 @@ const state: UiState = {
   dismissedApprovals: new Map(),
   joinToasts: [],
   pendingKickParticipantId: null,
+  bulkLeaveConfirmSource: null,
+  bulkLeaveBusy: false,
   humanSelectedTargetId: null,
   participantVisualPrev: {},
   enteringUntil: {},
@@ -715,6 +719,17 @@ const els = {
   stopBannerText: document.getElementById("stop-banner-text") as HTMLElement,
   stopBannerCode: document.getElementById("stop-banner-code") as HTMLElement,
   btnCloseStoppedThread: document.getElementById("btn-close-stopped-thread") as HTMLButtonElement,
+  bulkLeaveSidebarArea: document.getElementById("bulk-leave-sidebar-area") as HTMLElement,
+  btnBulkLeaveSidebar: document.getElementById("btn-bulk-leave-sidebar") as HTMLButtonElement,
+  bulkLeaveConfirmSidebar: document.getElementById("bulk-leave-confirm-sidebar") as HTMLElement,
+  bulkLeaveConfirmSidebarText: document.getElementById("bulk-leave-confirm-sidebar-text") as HTMLElement,
+  btnBulkLeaveConfirmSidebar: document.getElementById("btn-bulk-leave-confirm-sidebar") as HTMLButtonElement,
+  btnBulkLeaveCancelSidebar: document.getElementById("btn-bulk-leave-cancel-sidebar") as HTMLButtonElement,
+  btnBulkLeaveBanner: document.getElementById("btn-bulk-leave-banner") as HTMLButtonElement,
+  bulkLeaveConfirmBanner: document.getElementById("bulk-leave-confirm-banner") as HTMLElement,
+  bulkLeaveConfirmBannerText: document.getElementById("bulk-leave-confirm-banner-text") as HTMLElement,
+  btnBulkLeaveConfirmBanner: document.getElementById("btn-bulk-leave-confirm-banner") as HTMLButtonElement,
+  btnBulkLeaveCancelBanner: document.getElementById("btn-bulk-leave-cancel-banner") as HTMLButtonElement,
   dropJoinBanner: document.getElementById("drop-join-banner") as HTMLElement,
   dropJoinBannerText: document.getElementById("drop-join-banner-text") as HTMLElement,
   btnAcceptDropJoin: document.getElementById("btn-accept-drop-join") as HTMLButtonElement,
@@ -2399,6 +2414,112 @@ function renderParticipantsSidebar(): void {
     els.relayFirstSelect.value = prevFirst;
   }
   updateStageStatusOnly();
+  renderBulkLeaveControls();
+}
+
+function getBulkLeaveTargetParticipants(): Participant[] {
+  return state.participants.filter(
+    (p) => p.client_kind === "agent" || p.client_kind === "mascot",
+  );
+}
+
+function isBulkLeaveBlocked(): boolean {
+  return Boolean(
+    state.relayStatus.running ||
+      state.demoRunning ||
+      state.speechStatus.speaking_speech_id ||
+      (state.speechStatus.queue_len || 0) > 0,
+  );
+}
+
+function renderBulkLeaveControls(): void {
+  const targets = getBulkLeaveTargetParticipants();
+  const blocked = isBulkLeaveBlocked();
+  const canBulkLeave = targets.length > 0 && !blocked;
+
+  if (!canBulkLeave) {
+    state.bulkLeaveConfirmSource = null;
+  }
+
+  // 1. 左サイドバーの全員退出ボタン＆2段階確認バー
+  els.bulkLeaveSidebarArea.classList.toggle("hidden", !canBulkLeave);
+  els.btnBulkLeaveSidebar.disabled = !canBulkLeave || state.bulkLeaveBusy;
+  els.btnBulkLeaveSidebar.textContent = state.bulkLeaveBusy
+    ? "⏳ 退出処理中…"
+    : `🚪 全員退出 (${targets.length}名)`;
+
+  const showSidebarConfirm = canBulkLeave && state.bulkLeaveConfirmSource === "sidebar";
+  els.bulkLeaveConfirmSidebar.classList.toggle("hidden", !showSidebarConfirm);
+  if (showSidebarConfirm) {
+    els.bulkLeaveConfirmSidebarText.textContent = `参加中の AI／マスコット ${targets.length} 名を全員退出（マスコットは単体へ安全復帰）させますか？`;
+    els.btnBulkLeaveConfirmSidebar.disabled = state.bulkLeaveBusy;
+    els.btnBulkLeaveCancelSidebar.disabled = state.bulkLeaveBusy;
+  }
+
+  // 2. 閉会／停止バナー内の全員退出ボタン＆2段階確認バー
+  const hasStoppedBanner = Boolean(state.currentThread?.stopped);
+  const showBannerBtn = canBulkLeave && hasStoppedBanner;
+  els.btnBulkLeaveBanner.classList.toggle("hidden", !showBannerBtn);
+  els.btnBulkLeaveBanner.disabled = !showBannerBtn || state.bulkLeaveBusy;
+  els.btnBulkLeaveBanner.textContent = state.bulkLeaveBusy
+    ? "⏳ 退出処理中…"
+    : `🚪 参加者を全員退出 (${targets.length}名)`;
+
+  const showBannerConfirm = showBannerBtn && state.bulkLeaveConfirmSource === "banner";
+  els.bulkLeaveConfirmBanner.classList.toggle("hidden", !showBannerConfirm);
+  if (showBannerConfirm) {
+    els.bulkLeaveConfirmBannerText.textContent = `参加中の AI／マスコット ${targets.length} 名を全員退出（マスコットは単体へ安全復帰）させますか？`;
+    els.btnBulkLeaveConfirmBanner.disabled = state.bulkLeaveBusy;
+    els.btnBulkLeaveCancelBanner.disabled = state.bulkLeaveBusy;
+  }
+}
+
+async function executeBulkLeaveParticipants(): Promise<void> {
+  if (state.bulkLeaveBusy) return;
+  if (isBulkLeaveBlocked()) {
+    showNotice("会話進行中または読み上げ中のため一括退出できません。完了または停止後に実行してください。");
+    state.bulkLeaveConfirmSource = null;
+    renderBulkLeaveControls();
+    return;
+  }
+  state.bulkLeaveBusy = true;
+  renderBulkLeaveControls();
+  try {
+    const res = await invoke<{
+      departed_count: number;
+      departed_ids: string[];
+      departed_names: string[];
+      failed: Array<{ participant_id: string; display_name: string; reason: string }>;
+    }>("leave_all_participants", {
+      threadId: state.currentThread?.meta.thread_id ?? null,
+    });
+    state.bulkLeaveConfirmSource = null;
+    for (const pid of res.departed_ids) {
+      avatarCutoutManager.clearParticipant(pid);
+      state.avatarSprites.delete(pid);
+      state.customAvatars.delete(pid);
+    }
+    renderParticipantsSidebar();
+    renderStage();
+    await refreshNearbyMascots();
+    if (res.failed.length > 0) {
+      const failText = res.failed.map((f) => `${f.display_name}（${f.reason}）`).join(" / ");
+      showNotice(
+        `⚠ ${res.departed_count} 名を退出しましたが、${res.failed.length} 名は単体復帰に失敗したためリストに残しました（再試行できます）: ${failText}`,
+      );
+    } else if (res.departed_count > 0) {
+      showNotice(
+        `🚪 ${res.departed_count} 名を舞台から一括退出させました（${res.departed_names.join("・")}）`,
+      );
+    } else {
+      showNotice("退出対象の AI／マスコットはいませんでした。");
+    }
+  } catch (err) {
+    showNotice(`一括退出エラー: ${String(err)}`);
+  } finally {
+    state.bulkLeaveBusy = false;
+    renderBulkLeaveControls();
+  }
 }
 
 function getStageStatusText(p: Participant): {
@@ -3539,6 +3660,7 @@ function renderStopBanner(): void {
   els.stopBannerCode.textContent = stopped.sub_reason
     ? `${stopped.reason} / ${stopped.sub_reason}`
     : stopped.reason;
+  renderBulkLeaveControls();
 }
 
 function autoResizePostInput(): void {
@@ -3640,6 +3762,7 @@ function renderTopbarStatus(): void {
   syncAutoImmersiveState();
   renderHumanTurnBar();
   renderStopBanner();
+  renderBulkLeaveControls();
 
   if (replayRunning) {
     els.stageStatePill.textContent = state.replay.playing
@@ -5926,6 +6049,32 @@ function bindEvents(): void {
     }
   });
 
+  els.btnBulkLeaveSidebar.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource =
+      state.bulkLeaveConfirmSource === "sidebar" ? null : "sidebar";
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveCancelSidebar.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource = null;
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveConfirmSidebar.addEventListener("click", () => {
+    void executeBulkLeaveParticipants();
+  });
+
+  els.btnBulkLeaveBanner.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource =
+      state.bulkLeaveConfirmSource === "banner" ? null : "banner";
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveCancelBanner.addEventListener("click", () => {
+    state.bulkLeaveConfirmSource = null;
+    renderBulkLeaveControls();
+  });
+  els.btnBulkLeaveConfirmBanner.addEventListener("click", () => {
+    void executeBulkLeaveParticipants();
+  });
+
   type PendingDropJoin = {
     display_name: string;
     provider: string;
@@ -7090,10 +7239,15 @@ async function subscribeTauriEvents(): Promise<void> {
     renderParticipantsSidebar();
   });
 
-  await listen<{ participant_id: string; display_name: string; kicked?: boolean }>(
+  await listen<{
+    participant_id: string;
+    display_name: string;
+    kicked?: boolean;
+    bulk_leave?: boolean;
+  }>(
     "stage:participant_left",
     (ev) => {
-      const { participant_id, display_name, kicked } = ev.payload;
+      const { participant_id, display_name, kicked, bulk_leave } = ev.payload;
       state.participants = state.participants.filter((p) => p.participant_id !== participant_id);
       delete state.mascotLeaseActive[participant_id];
       delete state.participantEmotions[participant_id];
@@ -7119,11 +7273,13 @@ async function subscribeTauriEvents(): Promise<void> {
       }
       renderParticipantsSidebar();
       renderStage();
-      showNotice(
-        kicked
-          ? `🚪 ${display_name} を舞台から退出させました`
-          : `👋 ${display_name} が舞台から退出しました`,
-      );
+      if (!bulk_leave) {
+        showNotice(
+          kicked
+            ? `🚪 ${display_name} を舞台から退出させました`
+            : `👋 ${display_name} が舞台から退出しました`,
+        );
+      }
     },
   );
 

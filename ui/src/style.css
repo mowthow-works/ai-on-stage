@@ -3508,6 +3508,24 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
   background: #b91c1c;
 }
 
+.bulk-leave-area {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bulk-leave-area > .btn-kick {
+  align-self: flex-end;
+}
+
+.stop-banner .kick-confirm-bar {
+  width: 100%;
+  margin-top: 6px;
+}
+
 /* 右下非破壊入室ポップアップ（権限プリセット＋詳細トグル） */
 .join-toast-stack {
   position: fixed;
