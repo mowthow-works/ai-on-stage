@@ -219,6 +219,8 @@ interface UiState {
   pendingKickParticipantId: string | null;
   bulkLeaveConfirmSource: "sidebar" | "banner" | null;
   bulkLeaveBusy: boolean;
+  settingsModalOpen: boolean;
+  settingsTab: "invite" | "voice" | "advanced";
   humanSelectedTargetId: string | null;
   participantVisualPrev: Record<string, AvatarVisualState>;
   enteringUntil: Record<string, number>;
@@ -375,6 +377,8 @@ const state: UiState = {
   pendingKickParticipantId: null,
   bulkLeaveConfirmSource: null,
   bulkLeaveBusy: false,
+  settingsModalOpen: false,
+  settingsTab: "invite",
   humanSelectedTargetId: null,
   participantVisualPrev: {},
   enteringUntil: {},
@@ -730,6 +734,20 @@ const els = {
   bulkLeaveConfirmBannerText: document.getElementById("bulk-leave-confirm-banner-text") as HTMLElement,
   btnBulkLeaveConfirmBanner: document.getElementById("btn-bulk-leave-confirm-banner") as HTMLButtonElement,
   btnBulkLeaveCancelBanner: document.getElementById("btn-bulk-leave-cancel-banner") as HTMLButtonElement,
+  btnOpenSettings: document.getElementById("btn-open-settings") as HTMLButtonElement,
+  settingsModal: document.getElementById("settings-modal") as HTMLElement,
+  btnCloseSettings: document.getElementById("btn-close-settings") as HTMLButtonElement,
+  settingsTabInvite: document.getElementById("settings-tab-invite") as HTMLButtonElement,
+  settingsTabVoice: document.getElementById("settings-tab-voice") as HTMLButtonElement,
+  settingsTabAdvanced: document.getElementById("settings-tab-advanced") as HTMLButtonElement,
+  settingsPanelInvite: document.getElementById("settings-panel-invite") as HTMLElement,
+  settingsPanelVoice: document.getElementById("settings-panel-voice") as HTMLElement,
+  settingsPanelAdvanced: document.getElementById("settings-panel-advanced") as HTMLElement,
+  btnPendingApprovalsBadge: document.getElementById("btn-pending-approvals-badge") as HTMLButtonElement,
+  btnOpenInviteMini: document.getElementById("btn-open-invite-mini") as HTMLButtonElement,
+  participantConnectionStatus: document.getElementById("participant-connection-status") as HTMLElement,
+  inviteEmptyState: document.getElementById("invite-empty-state") as HTMLElement,
+  btnEmptyInviteAi: document.getElementById("btn-empty-invite-ai") as HTMLButtonElement,
   dropJoinBanner: document.getElementById("drop-join-banner") as HTMLElement,
   dropJoinBannerText: document.getElementById("drop-join-banner-text") as HTMLElement,
   btnAcceptDropJoin: document.getElementById("btn-accept-drop-join") as HTMLButtonElement,
@@ -1879,9 +1897,65 @@ function renderMcpCard(): void {
     parts.push("接続待機中（初回は参照のみ）");
   }
   els.joinStep3Status.textContent = parts.join(" / ");
+  renderParticipantHeaderGuides();
+}
+
+function setSettingsTab(tab: "invite" | "voice" | "advanced"): void {
+  state.settingsTab = tab;
+  const pairs: Array<[typeof tab, HTMLButtonElement, HTMLElement]> = [
+    ["invite", els.settingsTabInvite, els.settingsPanelInvite],
+    ["voice", els.settingsTabVoice, els.settingsPanelVoice],
+    ["advanced", els.settingsTabAdvanced, els.settingsPanelAdvanced],
+  ];
+  for (const [key, btn, panel] of pairs) {
+    const active = key === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    panel.classList.toggle("hidden", !active);
+  }
+}
+
+function openSettingsModal(tab?: "invite" | "voice" | "advanced"): void {
+  if (tab) {
+    setSettingsTab(tab);
+  } else {
+    setSettingsTab(state.settingsTab);
+  }
+  state.settingsModalOpen = true;
+  els.settingsModal.classList.remove("hidden");
+  renderMcpCard();
+}
+
+function closeSettingsModal(): void {
+  state.settingsModalOpen = false;
+  els.settingsModal.classList.add("hidden");
+}
+
+function renderParticipantHeaderGuides(): void {
+  const hasAnyParticipant = state.participants.length > 0;
+  els.inviteEmptyState.classList.toggle("hidden", hasAnyParticipant);
+  els.btnOpenInviteMini.classList.toggle("hidden", !hasAnyParticipant);
+
+  const summary = computeExternalJoinSummary(state.participants);
+  const pendingPost = Math.max(summary.pendingPostCount, state.pendingApproval ? 1 : 0);
+  const pendingCap = Math.max(summary.pendingCapCount, state.pendingCapApproval ? 1 : 0);
+  const pendingTotal = pendingPost + pendingCap;
+
+  els.btnPendingApprovalsBadge.classList.toggle("hidden", pendingTotal === 0);
+  if (pendingTotal > 0) {
+    els.btnPendingApprovalsBadge.textContent = `🔔 承認待ち ${pendingTotal}`;
+    const details: string[] = [];
+    if (pendingPost > 0) details.push(`投稿承認待ち ${pendingPost}名`);
+    if (pendingCap > 0) details.push(`能力承認待ち ${pendingCap}名`);
+    els.participantConnectionStatus.textContent = `🔌 外部接続あり（${summary.connectedCount}名）: ${details.join(" / ")} — 下の参加者カードまたはバナーで許可できます`;
+    els.participantConnectionStatus.classList.remove("hidden");
+  } else {
+    els.participantConnectionStatus.classList.add("hidden");
+  }
 }
 
 function openMascotFirstApprovalForm(item: NearbyMascotInfo, reasonMsg?: string): void {
+  openSettingsModal("advanced");
   els.mascotConnectDetails.open = true;
   els.mascotNameInput.value = item.display_name;
   els.mascotUrlInput.value = item.endpoint_url;
@@ -2224,13 +2298,6 @@ function renderParticipantsSidebar(): void {
   }
   els.participantList.innerHTML = "";
 
-  if (state.participants.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "participant-empty-note";
-    empty.textContent = "まだ参加者がいません。下の案内から AI やマスコットを招待してください。";
-    els.participantList.appendChild(empty);
-  }
-
   for (const p of state.participants) {
     const row = document.createElement("div");
     row.className = "participant-row";
@@ -2415,6 +2482,7 @@ function renderParticipantsSidebar(): void {
   }
   updateStageStatusOnly();
   renderBulkLeaveControls();
+  renderParticipantHeaderGuides();
 }
 
 function getBulkLeaveTargetParticipants(): Participant[] {
@@ -3200,11 +3268,11 @@ function renderStage(): void {
           <div class="stage-empty-step primary">
             <span class="stage-empty-badge">おすすめ</span>
             <div>
-              <strong>左の「🔌 AIを舞台へ招待（MCP一本化）」から「📋 参加指示文をコピー」</strong>して、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
+              <strong>左の「＋ AI を舞台へ招待する」</strong>（または上部の<strong>「⚙ 設定」→「🔌 AIを招待」</strong>）から参加指示文をコピーして、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
             </div>
           </div>
           <div class="stage-empty-step secondary">
-            補足：すでに起動している Desktop Mascot を直接つなぐ場合は、左の<strong>「⚙ 上級者向け（手動接続・マスコットMCP設定）」</strong>から接続してください。
+            補足：すでに起動している Desktop Mascot を画面へドラッグ＆ドロップするか、上部の<strong>「⚙ 設定」→「🎭 マスコット・MCP」</strong>から接続してください。
           </div>
         </div>
       `;
@@ -6027,6 +6095,43 @@ function bindEvents(): void {
     closeDiaryModal();
   });
 
+  els.btnOpenSettings.addEventListener("click", () => {
+    openSettingsModal();
+  });
+  els.btnOpenInviteMini.addEventListener("click", () => {
+    openSettingsModal("invite");
+  });
+  els.btnEmptyInviteAi.addEventListener("click", () => {
+    openSettingsModal("invite");
+  });
+  els.btnCloseSettings.addEventListener("click", () => {
+    closeSettingsModal();
+  });
+  els.settingsModal.addEventListener("click", (ev) => {
+    if (ev.target === els.settingsModal) {
+      closeSettingsModal();
+    }
+  });
+  els.settingsTabInvite.addEventListener("click", () => setSettingsTab("invite"));
+  els.settingsTabVoice.addEventListener("click", () => setSettingsTab("voice"));
+  els.settingsTabAdvanced.addEventListener("click", () => setSettingsTab("advanced"));
+  els.btnPendingApprovalsBadge.addEventListener("click", () => {
+    if (state.pendingApproval) {
+      els.approvalBanner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      els.btnApprovePost.focus();
+      return;
+    }
+    if (state.pendingCapApproval) {
+      els.capApprovalBanner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      els.capApprovalToken.focus();
+      return;
+    }
+    const firstPending = els.participantList.querySelector<HTMLElement>(".perm-badge.pending");
+    if (firstPending) {
+      firstPending.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  });
+
   els.btnCloseStoppedThread.addEventListener("click", async () => {
     const threadId = state.currentThread?.meta.thread_id ?? null;
     if (!threadId || els.btnCloseStoppedThread.disabled) return;
@@ -7067,6 +7172,11 @@ function bindEvents(): void {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (state.settingsModalOpen) {
+        ev.preventDefault();
+        closeSettingsModal();
+        return;
+      }
       if (state.diary.open) {
         ev.preventDefault();
         closeDiaryModal();
