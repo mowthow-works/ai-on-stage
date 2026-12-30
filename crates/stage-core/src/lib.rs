@@ -2,6 +2,7 @@ pub mod background_cache;
 pub mod emotion;
 pub mod export_html;
 pub mod prefix;
+pub mod pushed_audio;
 pub mod rate_pacer;
 pub mod scene_layouts;
 pub mod stop_reason;

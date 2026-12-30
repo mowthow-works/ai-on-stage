@@ -22,6 +22,7 @@ use stage_core::prefix::{
     build_moderated_relay_prompt_with_style, parse_relay_reply, validate_unique_prefix_targets,
     BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
 };
+use stage_core::pushed_audio::PushedAudioSegment;
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{ConversationStore, NewPostInput, PostRecord, StoppedRecord};
@@ -88,6 +89,7 @@ pub enum RelayEvent {
     PostAdded {
         post: PostRecord,
         participant: Participant,
+        pushed_audio: Option<Vec<PushedAudioSegment>>,
     },
     Stopped(StoppedRecord),
 }
@@ -772,6 +774,7 @@ impl RelayCoordinator {
         let mut pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<TurnCommitOutcome, String>>> =
             None;
         let mut pull_routing = TurnRoutingDirective::default();
+        let mut pull_pushed_audio: Option<Vec<PushedAudioSegment>> = None;
         let pull_turn_id = human_turn_id
             .clone()
             .unwrap_or_else(PullTurnHub::new_turn_id);
@@ -819,8 +822,9 @@ impl RelayCoordinator {
                     )
                     .await
                 {
-                    Ok((raw, routing, tx)) => {
+                    Ok((raw, routing, pushed_audio, tx)) => {
                         pull_routing = routing;
+                        pull_pushed_audio = pushed_audio;
                         if is_prefetch {
                             // 先読み時は受理（保留）と確定を明確に分離し、board_post 呼び出し元へ即 ACK を返す
                             let _ = tx.send(Ok(TurnCommitOutcome::QueuedForSpeech {
@@ -944,6 +948,7 @@ impl RelayCoordinator {
             other_targets,
             reply_text,
             pull_routing,
+            pull_pushed_audio,
             pull_result_tx,
         })
     }
@@ -1171,6 +1176,7 @@ impl RelayCoordinator {
                 mut other_targets,
                 reply_text,
                 pull_routing,
+                pull_pushed_audio,
                 mut pull_result_tx,
             } = fetched;
 
@@ -1421,6 +1427,7 @@ impl RelayCoordinator {
                     (self.sink)(RelayEvent::PostAdded {
                         post,
                         participant: recipient.clone(),
+                        pushed_audio: pull_pushed_audio,
                     });
 
                     if (turn_idx + 1) % turns_per_round == 0 {
@@ -1708,6 +1715,7 @@ impl RelayCoordinator {
                     (self.sink)(RelayEvent::PostAdded {
                         post,
                         participant: recipient.clone(),
+                        pushed_audio: pull_pushed_audio,
                     });
                     if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
@@ -1774,6 +1782,7 @@ impl RelayCoordinator {
                     (self.sink)(RelayEvent::PostAdded {
                         post,
                         participant: recipient.clone(),
+                        pushed_audio: pull_pushed_audio,
                     });
                     if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
@@ -1832,6 +1841,7 @@ struct FetchedTurn {
     other_targets: Vec<(String, String)>,
     reply_text: String,
     pull_routing: TurnRoutingDirective,
+    pull_pushed_audio: Option<Vec<PushedAudioSegment>>,
     pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<TurnCommitOutcome, String>>>,
 }
 

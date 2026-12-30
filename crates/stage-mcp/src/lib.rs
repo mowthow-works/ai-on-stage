@@ -4,10 +4,11 @@ pub mod bridge;
 pub mod server;
 
 use serde::{Deserialize, Serialize};
+use stage_core::pushed_audio::PushedAudioSegment;
 use stage_participants::{
-    check_protocol_version, ClientKind, Participant, ParticipantManifest, ParticipantPermissions,
-    ParticipantRegistry, DEFAULT_PRESENCE_TTL_SECS, PERSONAL_AI_STAGE_EXTENSION_VERSION,
-    STAGE_PROTOCOL_VERSION,
+    avatar_cache::AvatarSpriteInput, check_protocol_version, ClientKind, Participant,
+    ParticipantManifest, ParticipantPermissions, ParticipantRegistry, DEFAULT_PRESENCE_TTL_SECS,
+    PERSONAL_AI_STAGE_EXTENSION_VERSION, STAGE_PROTOCOL_VERSION,
 };
 
 pub const DEFAULT_MCP_PORT: u16 = 18870;
@@ -25,6 +26,7 @@ pub const ERR_RATE_LIMITED: &str = "RATE_LIMITED";
 pub const ERR_SESSION_NOT_FOUND: &str = "SESSION_NOT_FOUND";
 pub const ERR_NOT_FOUND: &str = "NOT_FOUND";
 pub const ERR_TURN_CANCELLED: &str = "TURN_CANCELLED";
+pub const ERR_CONFLICT: &str = "CONFLICT";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardHelloRequest {
@@ -40,6 +42,9 @@ pub struct BoardHelloRequest {
     pub voice_hint: Option<String>,
     #[serde(default)]
     pub avatar_base64: Option<String>,
+    /// Push 型（personal_ai_stage/0.2）用：クライアント側アバター立ち絵セットのリビジョン識別子
+    #[serde(default)]
+    pub avatar_revision: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -74,7 +79,18 @@ pub struct BoardHelloResponse {
     pub permissions: ParticipantPermissions,
     pub presence_ttl_secs: i64,
     pub has_avatar_sprites: bool,
+    /// `avatar_revision` 指定時に AI on Stage 側が未キャッシュなら true（承認後に `board_upload_avatar` で送信）
+    #[serde(default)]
+    pub avatar_needed: bool,
     pub security_notice: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardUploadAvatarRequest {
+    pub stage_protocol_version: String,
+    pub session_id: String,
+    pub revision: String,
+    pub sprites: Vec<AvatarSpriteInput>,
 }
 
 pub type BoardJoinResponse = BoardHelloResponse;
@@ -189,6 +205,9 @@ pub struct BoardPostRequest {
     /// 次の発言指名先（participant_id）。司会の continue では必須、close では指定不可。
     #[serde(default)]
     pub next_speaker: Option<String>,
+    /// Push 型（personal_ai_stage/0.2）用：発言に添付する合成済み WAV 音声セグメント（任意）
+    #[serde(default)]
+    pub audio_segments: Option<Vec<PushedAudioSegment>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +328,7 @@ pub fn handle_board_hello(
         permissions: p.permissions,
         presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
         has_avatar_sprites: p.manifest.has_avatar_sprites,
+        avatar_needed: false,
         security_notice: STAGE_UNTRUSTED_DATA_NOTICE.to_string(),
     };
     Ok((resp, p))
@@ -404,6 +424,7 @@ mod tests {
                 identity_key: Some("agy-1".to_string()),
                 voice_hint: Some("yamato".to_string()),
                 avatar_base64: None,
+                avatar_revision: None,
                 capabilities: vec!["read".to_string(), "post".to_string()],
                 manifest: ParticipantManifest::default(),
                 include_history: false,
@@ -429,6 +450,7 @@ mod tests {
             turn_id: None,
             action: None,
             next_speaker: None,
+            audio_segments: None,
         };
         let err = authorize_board_post(&reg, &post_req).unwrap_err();
         assert_eq!(err.code, ERR_POST_APPROVAL_REQUIRED);

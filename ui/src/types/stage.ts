@@ -359,6 +359,7 @@ export interface SpeechSegment {
   index: number;
   emotion: string;
   text: string;
+  audio_base64?: string;
 }
 
 export interface SpeechDispatchPayload {

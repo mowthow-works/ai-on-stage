@@ -10,6 +10,7 @@
 
 use crate::adapter::AdapterSendFailure;
 use serde::{Deserialize, Serialize};
+use stage_core::pushed_audio::PushedAudioSegment;
 use stage_core::stop_reason::StopReason;
 use stage_core::store::PostRecord;
 use std::collections::{HashMap, VecDeque};
@@ -117,6 +118,7 @@ pub enum TurnCommitOutcome {
 pub struct TurnSubmission {
     pub raw_text: String,
     pub routing: TurnRoutingDirective,
+    pub pushed_audio: Option<Vec<PushedAudioSegment>>,
     pub result_tx: oneshot::Sender<Result<TurnCommitOutcome, String>>,
 }
 
@@ -295,6 +297,7 @@ impl PullTurnHub {
         (
             String,
             TurnRoutingDirective,
+            Option<Vec<PushedAudioSegment>>,
             oneshot::Sender<Result<TurnCommitOutcome, String>>,
         ),
         AdapterSendFailure,
@@ -370,7 +373,12 @@ impl PullTurnHub {
                             }
                             g.record_consumed_turn(turn_id);
                         }
-                        Ok((submission.raw_text, submission.routing, submission.result_tx))
+                        Ok((
+                            submission.raw_text,
+                            submission.routing,
+                            submission.pushed_audio,
+                            submission.result_tx,
+                        ))
                     }
                     Ok(Err(_)) => {
                         let was_dispatched = self.cleanup_turn_and_notify_stopped(
@@ -434,6 +442,7 @@ impl PullTurnHub {
             stop_rx,
         )
         .await
+        .map(|(raw, routing, _audio, tx)| (raw, routing, tx))
     }
 
     /// `board_post` 受付前にアクティブなターンの司会権限・スレッド・有効候補を検査する（消費しない）。
@@ -485,13 +494,14 @@ impl PullTurnHub {
         })
     }
 
-    /// `board_post` で `turn_id` が指定された際に使い捨て検証してリレー調停コアへ引き渡す（構造化ルーティング対応）。
-    pub fn submit_turn_reply_with_routing(
+    /// `board_post` で `turn_id` が指定された際に使い捨て検証してリレー調停コアへ引き渡す（構造化ルーティング＋持ち込み音声対応）。
+    pub fn submit_turn_reply_with_routing_and_audio(
         &self,
         participant_id: &str,
         turn_id: &str,
         raw_text: String,
         routing: TurnRoutingDirective,
+        pushed_audio: Option<Vec<PushedAudioSegment>>,
     ) -> Result<oneshot::Receiver<Result<TurnCommitOutcome, String>>, TurnSubmitError> {
         let trimmed_tid = turn_id.trim();
         if trimmed_tid.is_empty() {
@@ -538,12 +548,30 @@ impl PullTurnHub {
             .send(TurnSubmission {
                 raw_text,
                 routing,
+                pushed_audio,
                 result_tx,
             })
             .map_err(|_| {
                 TurnSubmitError::CancelledOrExpired("ターン受付側が既に終了しています".to_string())
             })?;
         Ok(result_rx)
+    }
+
+    /// `board_post` で `turn_id` が指定された際に使い捨て検証してリレー調停コアへ引き渡す（構造化ルーティング対応）。
+    pub fn submit_turn_reply_with_routing(
+        &self,
+        participant_id: &str,
+        turn_id: &str,
+        raw_text: String,
+        routing: TurnRoutingDirective,
+    ) -> Result<oneshot::Receiver<Result<TurnCommitOutcome, String>>, TurnSubmitError> {
+        self.submit_turn_reply_with_routing_and_audio(
+            participant_id,
+            turn_id,
+            raw_text,
+            routing,
+            None,
+        )
     }
 
     /// `board_post` で `turn_id` が指定された際に使い捨て検証してリレー調停コアへ引き渡す（後方互換）。

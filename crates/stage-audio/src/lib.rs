@@ -1,6 +1,7 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use stage_core::emotion::{split_speech_segments, SpeechSegment};
+use stage_core::pushed_audio::PushedAudioSegment;
 use stage_core::store::{ConversationStore, NewSpeechResultInput, SpeechResultRecord};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -142,6 +143,7 @@ pub struct SpeechEnqueueRequest {
     pub voice_id: String,
     pub raw_body: String,
     pub speech_enabled: bool,
+    pub pushed_audio: Option<Vec<PushedAudioSegment>>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,14 +254,33 @@ impl SpeechOrchestrator {
             return Ok(None);
         }
 
-        let segments = split_speech_segments(&req.raw_body);
+        let (effective_engine, segments) = match req.pushed_audio {
+            Some(pushed) if !pushed.is_empty() => {
+                let segs: Vec<SpeechSegment> = pushed
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, seg)| SpeechSegment {
+                        index,
+                        emotion: seg.emotion,
+                        text: if seg.text.is_empty() {
+                            req.raw_body.clone()
+                        } else {
+                            seg.text
+                        },
+                        audio_base64: Some(seg.wav_base64),
+                    })
+                    .collect();
+                ("pushed_audio".to_string(), segs)
+            }
+            _ => (req.engine.clone(), split_speech_segments(&req.raw_body)),
+        };
         if segments.is_empty() {
             let rec = self.store.append_speech_result(NewSpeechResultInput {
                 thread_id: req.thread_id,
                 post_id: req.post_id,
                 res_no: req.res_no,
                 speaker: req.speaker,
-                engine: req.engine,
+                engine: effective_engine,
                 voice_id: req.voice_id,
                 speech_started_at: None,
                 speech_ended_at: None,
@@ -286,7 +307,7 @@ impl SpeechOrchestrator {
             res_no: req.res_no,
             speaker: req.speaker.clone(),
             speaker_name: req.speaker_name,
-            engine: req.engine.clone(),
+            engine: effective_engine.clone(),
             voice_id: req.voice_id.clone(),
             emotion: first_emotion,
             speech_text: cleaned,
@@ -752,6 +773,7 @@ mod tests {
                 voice_id: "mio".to_string(),
                 raw_body: p1.body.clone(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap()
             .unwrap();
@@ -766,6 +788,7 @@ mod tests {
                 voice_id: "yamato".to_string(),
                 raw_body: p2.body.clone(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap()
             .unwrap();
@@ -849,6 +872,7 @@ mod tests {
             voice_id: "mio".to_string(),
             raw_body: p1.body.clone(),
             speech_enabled: true,
+            pushed_audio: None,
         });
         let _ = orch.enqueue(SpeechEnqueueRequest {
             thread_id: meta.thread_id.clone(),
@@ -860,6 +884,7 @@ mod tests {
             voice_id: "yamato".to_string(),
             raw_body: p2.body.clone(),
             speech_enabled: true,
+            pushed_audio: None,
         });
 
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -929,6 +954,7 @@ mod tests {
                 voice_id: "mio".to_string(),
                 raw_body: posts[0].body.clone(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap();
         assert!(r1.is_some());
@@ -946,6 +972,7 @@ mod tests {
                 voice_id: "mio".to_string(),
                 raw_body: posts[1].body.clone(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap();
         assert!(r2.is_some());
@@ -962,6 +989,7 @@ mod tests {
                 voice_id: "mio".to_string(),
                 raw_body: posts[2].body.clone(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap();
         assert!(r3.is_none());
@@ -1025,6 +1053,7 @@ mod tests {
                 voice_id: "mio".to_string(),
                 raw_body: body.to_string(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap()
             .unwrap();
@@ -1108,6 +1137,7 @@ mod tests {
                 voice_id: "mio".to_string(),
                 raw_body: "こんにちは。".to_string(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap()
             .unwrap();
@@ -1137,6 +1167,7 @@ mod tests {
                 voice_id: "mio".to_string(),
                 raw_body: "もう一度。".to_string(),
                 speech_enabled: true,
+                pushed_audio: None,
             })
             .unwrap()
             .unwrap();

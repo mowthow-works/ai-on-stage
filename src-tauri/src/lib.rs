@@ -1555,6 +1555,7 @@ fn enqueue_post_speech(
     audio: &Arc<SpeechOrchestrator>,
     post: &PostRecord,
     participant: &Participant,
+    pushed_audio: Option<Vec<stage_core::pushed_audio::PushedAudioSegment>>,
 ) {
     let speech_enabled = speech_config
         .lock()
@@ -1601,6 +1602,7 @@ fn enqueue_post_speech(
         voice_id: effective_voice_id,
         raw_body: post.body.clone(),
         speech_enabled,
+        pushed_audio,
     });
 }
 
@@ -1664,7 +1666,7 @@ fn post_and_enqueue(
     })?;
 
     let _ = app.emit("stage:post_added", &post);
-    enqueue_post_speech(speech_config, voice_prefs, audio, &post, &participant);
+    enqueue_post_speech(speech_config, voice_prefs, audio, &post, &participant, None);
     Ok(post)
 }
 
@@ -3989,19 +3991,6 @@ fn sanitize_recording_ext(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-fn sanitize_recording_tag(raw: &str, max_len: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(max_len)
-        .collect();
-    if cleaned.is_empty() {
-        "stage".to_string()
-    } else {
-        cleaned
-    }
-}
-
 /// 前回クラッシュ等で未確定のまま残留した `*.part` 録画ファイルを起動時に自動掃除する（Muse レビュー要件）。
 fn cleanup_stale_recording_parts(dir: &std::path::Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -5245,7 +5234,11 @@ pub fn run() {
                     RelayEvent::Status(s) => {
                         let _ = relay_app.emit("stage:relay_status", &s);
                     }
-                    RelayEvent::PostAdded { post, participant } => {
+                    RelayEvent::PostAdded {
+                        post,
+                        participant,
+                        pushed_audio,
+                    } => {
                         let _ = relay_app.emit("stage:post_added", &post);
                         enqueue_post_speech(
                             &relay_speech_cfg,
@@ -5253,6 +5246,7 @@ pub fn run() {
                             &relay_audio,
                             &post,
                             &participant,
+                            pushed_audio,
                         );
                     }
                     RelayEvent::Stopped(rec) => {
@@ -5309,7 +5303,11 @@ pub fn run() {
                             }),
                         );
                     }
-                    McpServerEvent::PostAdded { post, participant } => {
+                    McpServerEvent::PostAdded {
+                        post,
+                        participant,
+                        pushed_audio,
+                    } => {
                         let _ = mcp_app.emit("stage:post_added", &post);
                         enqueue_post_speech(
                             &mcp_speech_cfg,
@@ -5317,6 +5315,7 @@ pub fn run() {
                             &mcp_audio,
                             &post,
                             &participant,
+                            pushed_audio,
                         );
                     }
                     McpServerEvent::PostApprovalRequested(req) => {

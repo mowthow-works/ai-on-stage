@@ -2,10 +2,11 @@ use crate::{
     authorize_board_post, authorize_board_read, handle_board_join,
     BoardDeclareCapabilitiesRequest, BoardHeartbeatRequest, BoardJoinRequest, BoardLeaveRequest,
     BoardPostRequest, BoardReadPostRequest, BoardReadThreadRequest, BoardRetractPostRequest,
-    BoardSearchRequest, BoardWaitForTurnRequest, ProtocolError, DEFAULT_MCP_PORT, ERR_FORBIDDEN,
-    ERR_INVALID_REQUEST, ERR_NOT_FOUND, ERR_POST_APPROVAL_REQUIRED,
-    ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED, ERR_SESSION_NOT_FOUND, ERR_TURN_CANCELLED,
-    MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION, STAGE_UNTRUSTED_DATA_NOTICE,
+    BoardSearchRequest, BoardUploadAvatarRequest, BoardWaitForTurnRequest, ProtocolError,
+    DEFAULT_MCP_PORT, ERR_CONFLICT, ERR_FORBIDDEN, ERR_INVALID_REQUEST, ERR_NOT_FOUND,
+    ERR_POST_APPROVAL_REQUIRED, ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED,
+    ERR_SESSION_NOT_FOUND, ERR_TURN_CANCELLED, MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION,
+    STAGE_UNTRUSTED_DATA_NOTICE,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use stage_core::background_cache::{
     BackgroundCacheStore, MAX_BACKGROUND_BYTES, MAX_BACKGROUND_VIDEO_BYTES,
     MAX_BACKGROUND_VIDEO_DURATION_SECS, MAX_BACKGROUND_VIDEO_HEIGHT, MAX_BACKGROUND_VIDEO_WIDTH,
 };
+use stage_core::pushed_audio::{validate_pushed_audio_segments, PushedAudioSegment};
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::scene_layouts::{
     CastPlacement, LogPanelLayout, SavedSceneLayout, SceneLayoutStore,
@@ -59,7 +61,7 @@ const MODERATOR_LEAVE_WARNING: &str = "あなたは現在アクティブなリ�
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
-const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024; // board_join の静止画アバター(最大2MB PNGのBase64)許容上限
+const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024; // Push型音声WAV(最大10MBのBase64≈13.4MB)およびアバター一式許容上限
 const MAX_UI_UPLOAD_BODY_BYTES: usize = 8 * 1024 * 1024; // 5MB 画像の Base64 + JSON ラッパ上限
 const MAX_UI_VIDEO_UPLOAD_BODY_BYTES: usize = 26 * 1024 * 1024; // 25MB 動画 raw binary 上限
 
@@ -134,6 +136,7 @@ pub enum McpServerEvent {
     PostAdded {
         post: PostRecord,
         participant: Participant,
+        pushed_audio: Option<Vec<PushedAudioSegment>>,
     },
     /// 未承認投稿時の承認バナー用イベント（投稿本文は一切含めない）
     PostApprovalRequested(PostApprovalRequestEvent),
@@ -1842,6 +1845,44 @@ async fn dispatch_tool_call(
             let history_thread_id = req.history_thread_id.clone();
             let history_limit = req.history_limit.unwrap_or(20).clamp(1, 100);
             let history_since_res_no = req.history_since_res_no;
+            let requested_avatar_revision = req
+                .avatar_revision
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            // 移行期の二重参加防止（Muse レビュー要件）：同一マスコットが既に Pull 型（mascot_adapter）でオンライン参加中なら拒否
+            if req.client_kind == stage_participants::ClientKind::Mascot {
+                let norm_name = req.display_name.trim().to_ascii_lowercase();
+                let reg_guard = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let adp_guard = ctx.adapters.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "adapters poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let duplicate_pull = reg_guard.list().into_iter().any(|existing| {
+                    existing.presence != PresenceState::Offline
+                        && existing.display_name.trim().to_ascii_lowercase() == norm_name
+                        && matches!(
+                            adp_guard.get(&existing.participant_id),
+                            Some(ParticipantAdapter::MascotMcp(_))
+                        )
+                });
+                if duplicate_pull {
+                    return Err(ProtocolError {
+                        code: ERR_CONFLICT.to_string(),
+                        message: format!(
+                            "「{}」はすでに Pull 型マスコットとして参加中です（二重参加防止のため既存接続を解除してから再参加してください）",
+                            req.display_name.trim()
+                        ),
+                        retry_after_secs: None,
+                    });
+                }
+            }
 
             // 任意の静止画アバター（avatar_base64）は登録前にヘッダー先読み検証（fail-closed）
             let validated_avatar_b64 = if let Some(ref raw_b64) = req.avatar_base64 {
@@ -1903,6 +1944,28 @@ async fn dispatch_tool_call(
                         participant = u;
                         resp.has_avatar_sprites = true;
                     }
+                }
+            } else if let Some(ref req_rev) = requested_avatar_revision {
+                let cached_match = ctx
+                    .avatar_cache
+                    .load_manifest(&participant.participant_id)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.revision == *req_rev && !m.sprites.is_empty())
+                    .unwrap_or(false);
+                if cached_match {
+                    if let Ok(mut reg) = ctx.registry.lock() {
+                        if let Ok(u) = reg.update_manifest(&participant.participant_id, |m| {
+                            m.avatar_revision = Some(req_rev.clone());
+                            m.has_avatar_sprites = true;
+                        }) {
+                            participant = u;
+                            resp.has_avatar_sprites = true;
+                        }
+                    }
+                    resp.avatar_needed = false;
+                } else {
+                    resp.avatar_needed = true;
                 }
             }
 
@@ -1996,6 +2059,7 @@ async fn dispatch_tool_call(
                 "permissions": resp.permissions,
                 "presence_ttl_secs": resp.presence_ttl_secs,
                 "has_avatar_sprites": resp.has_avatar_sprites,
+                "avatar_needed": resp.avatar_needed,
                 "security_notice": resp.security_notice,
                 "active_threads": active_threads,
                 "relay_turn_notice": RELAY_TURN_NOTICE,
@@ -2620,6 +2684,110 @@ async fn dispatch_tool_call(
                 "has_pending_turn": ctx.turn_hub.has_pending_turn(&updated.participant_id),
             }))
         }
+        "board_upload_avatar" => {
+            let req: BoardUploadAvatarRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_upload_avatar args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            if let Err(msg) = stage_participants::check_protocol_version(&req.stage_protocol_version)
+            {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+            let trimmed_rev = req.revision.trim();
+            if trimmed_rev.is_empty() || trimmed_rev.len() > 64 {
+                return Err(ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "revision は 1〜64 文字で指定してください".to_string(),
+                    retry_after_secs: None,
+                });
+            }
+            if req.sprites.is_empty() {
+                return Err(ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "sprites が空です".to_string(),
+                    retry_after_secs: None,
+                });
+            }
+
+            let participant = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                let Some(p) = reg.get_by_session(&req.session_id).cloned() else {
+                    return Err(ProtocolError {
+                        code: ERR_SESSION_NOT_FOUND.to_string(),
+                        message: "session_id not found".to_string(),
+                        retry_after_secs: None,
+                    });
+                };
+                // セキュリティ要件（Muse レビュー）：observer（未承認）中はアバター送信を拒否
+                if !p.permissions.can_post && !p.permissions.can_relay {
+                    return Err(ProtocolError {
+                        code: ERR_FORBIDDEN.to_string(),
+                        message: "人間の承認（投稿またはリレー許可）後にのみアバター画像を送信できます（現在は observer）".to_string(),
+                        retry_after_secs: None,
+                    });
+                }
+                // セキュリティ要件：承認済みセッション中の無断差し替えを revision 固定で防止
+                if let Some(ref locked_rev) = p.manifest.avatar_revision {
+                    if !locked_rev.is_empty() && locked_rev != trimmed_rev {
+                        return Err(ProtocolError {
+                            code: ERR_FORBIDDEN.to_string(),
+                            message: format!(
+                                "承認済みセッション中のアバター無断差し替えはできません（現在の revision: {}）",
+                                locked_rev
+                            ),
+                            retry_after_secs: None,
+                        });
+                    }
+                }
+                p
+            };
+
+            let saved = ctx
+                .avatar_cache
+                .store_sprites(&participant.participant_id, Some(trimmed_rev), &req.sprites)
+                .map_err(|msg| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("avatar upload validation failed: {}", msg),
+                    retry_after_secs: None,
+                })?;
+
+            let updated = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                reg.update_manifest(&participant.participant_id, |m| {
+                    m.avatar_revision = Some(saved.revision.clone());
+                    m.has_avatar_sprites = true;
+                })
+                .map_err(|msg| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                })?
+            };
+            (ctx.sink)(McpServerEvent::ParticipantUpdated(updated));
+
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "participant_id": participant.participant_id,
+                "revision": saved.revision,
+                "sprite_count": saved.sprites.len(),
+                "has_avatar_sprites": true,
+            }))
+        }
         "board_post" => {
             let req: BoardPostRequest = serde_json::from_value(args).map_err(|e| ProtocolError {
                 code: ERR_INVALID_REQUEST.to_string(),
@@ -2655,6 +2823,21 @@ async fn dispatch_tool_call(
                         return Err(err);
                     }
                 }
+            };
+
+            // 持ち込み音声（Push型 WAV）がある場合は承認済み参加者のみ厳格検証する（fail-closed）
+            let validated_audio = match req.audio_segments {
+                Some(ref raw_segs) if !raw_segs.is_empty() => {
+                    let valid = validate_pushed_audio_segments(raw_segs).map_err(|msg| {
+                        ProtocolError {
+                            code: ERR_INVALID_REQUEST.to_string(),
+                            message: format!("audio_segments validation failed: {}", msg),
+                            retry_after_secs: None,
+                        }
+                    })?;
+                    Some(valid)
+                }
+                _ => None,
             };
 
             // 0. アクティブなリレーターンの返答（turn_id 指定時）は PullTurnHub 経由で RelayCoordinator の単一記録経路へ引き渡す
@@ -2787,7 +2970,7 @@ async fn dispatch_tool_call(
                         turn_meta.is_moderator && norm_action.as_deref() == Some("continue");
                     let result_rx = ctx
                         .turn_hub
-                        .submit_turn_reply_with_routing(
+                        .submit_turn_reply_with_routing_and_audio(
                             &participant.participant_id,
                             trimmed_turn,
                             req.body.clone(),
@@ -2795,6 +2978,7 @@ async fn dispatch_tool_call(
                                 action: norm_action,
                                 next_speaker: norm_next,
                             },
+                            validated_audio,
                         )
                         .map_err(|err| match err {
                             TurnSubmitError::CancelledOrExpired(msg) => ProtocolError {
@@ -2964,6 +3148,7 @@ async fn dispatch_tool_call(
                 (ctx.sink)(McpServerEvent::PostAdded {
                     post: post.clone(),
                     participant: participant.clone(),
+                    pushed_audio: validated_audio,
                 });
             }
 
@@ -3090,6 +3275,7 @@ fn mcp_tool_definitions() -> Value {
                     "identity_key": { "type": "string", "description": "クライアント識別補助キー（権限復元には使用しない）" },
                     "voice_hint": { "type": "string", "description": "chibi-tts 既定声ヒント（mio / yamato）" },
                     "avatar_base64": { "type": "string", "description": "任意の静止画立ち絵（PNG/WebP/JPEG, 最大2MB・2048px・4MP）" },
+                    "avatar_revision": { "type": "string", "description": "Push型アバターセットのリビジョン識別子（未キャッシュ時のみ応答で avatar_needed=true を返却）" },
                     "capabilities": { "type": "array", "items": { "type": "string" } },
                     "manifest": { "type": "object" },
                     "include_history": { "type": "boolean", "description": "途中参加時に過去ログ JSON と最新連番カーソルを取得する場合のみ true（既定 false）" },
@@ -3163,6 +3349,31 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "board_upload_avatar",
+            "description": "人間承認済みの参加者が感情×口パク差分の立ち絵アバターセットを Push 送信します（personal_ai_stage/0.2）。未承認（observer）中は拒否され、承認後の無断差し替えは revision 固定で防止されます。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "revision", "sprites"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "revision": { "type": "string", "description": "アバターセットのリビジョン識別子（1〜64文字）" },
+                    "sprites": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["emotion", "mouth", "data_base64"],
+                            "properties": {
+                                "emotion": { "type": "string" },
+                                "mouth": { "type": "string", "enum": ["closed", "open", "half"] },
+                                "data_base64": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        {
             "name": "board_post",
             "description": "人間承認（can_post=true）済みの参加者がスレッドへ投稿します。リレーターン返答時は board_wait_for_turn で受け取った使い捨て turn_id を指定し、外部MCP参加者は next_speaker（次に発言してほしい参加者の participant_id）の明示指定を推奨します。reply_to_post_id は誰の発言への返信か、next_speaker は次に誰が発言するか、body は実際に話す内容です。直前の発言者を機械的に指定せず、本文で質問・呼びかけをした相手と next_speaker（または1行目合図）を必ず一致させてください。",
             "inputSchema": {
@@ -3178,7 +3389,20 @@ fn mcp_tool_definitions() -> Value {
                     "idempotency_key": { "type": "string" },
                     "turn_id": { "type": "string" },
                     "action": { "type": "string", "enum": ["continue", "close"], "description": "司会制ルーティング指定（continue=次指名、close=司会による閉会）" },
-                    "next_speaker": { "type": "string", "description": "次に発言してほしい参加者の participant_id（直前の発言者ではなく、本文で呼びかけた相手と必ず一致させる。司会の continue では必須、close では指定不可）" }
+                    "next_speaker": { "type": "string", "description": "次に発言してほしい参加者の participant_id（直前の発言者ではなく、本文で呼びかけた相手と必ず一致させる。司会の continue では必須、close では指定不可）" },
+                    "audio_segments": {
+                        "type": "array",
+                        "description": "Push型（personal_ai_stage/0.2）用の持ち込み合成済み WAV 音声セグメント（任意・合計10MB/60秒以内・PCM/Float WAV）",
+                        "items": {
+                            "type": "object",
+                            "required": ["wav_base64"],
+                            "properties": {
+                                "emotion": { "type": "string" },
+                                "text": { "type": "string" },
+                                "wav_base64": { "type": "string" }
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -4473,8 +4697,9 @@ mod tests {
         .await;
         assert_eq!(c_tools, 200);
         let tools = tools_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         assert!(tools.iter().any(|t| t["name"] == "board_join"));
+        assert!(tools.iter().any(|t| t["name"] == "board_upload_avatar"));
         assert!(tools.iter().any(|t| t["name"] == "board_leave"));
 
         let (c_unk, unk_json) = raw_http_call(
@@ -5570,6 +5795,274 @@ mod tests {
         assert_eq!(diff_sc["posts"].as_array().unwrap().len(), 1);
         assert_eq!(diff_sc["posts"][0]["res_no"], 4);
         assert_eq!(diff_sc["latest_res_no"], 4);
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn push_protocol_avatar_upload_audio_segments_and_guards() {
+        let dir = std::env::temp_dir().join(format!("stage_mcp_push_v02_{}", Uuid::new_v4().simple()));
+        let store = ConversationStore::new(dir.join("threads"));
+        let meta = store
+            .create_thread("Push型プロトコルテスト", "dialogue", vec![], HashMap::new(), 5, json!({}))
+            .unwrap();
+        let registry = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let events = Arc::new(Mutex::new(Vec::<McpServerEvent>::new()));
+        let ev_sink = Arc::clone(&events);
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&registry),
+            McpServerConfig {
+                preferred_port: 0,
+                info_file_path: None,
+                background_cache_dir: None,
+                avatar_cache_dir: Some(dir.join("avatars")),
+                scene_layouts_path: None,
+                adapters: None,
+                turn_hub: None,
+                relay_status_provider: None,
+                presence_ttl_secs: 30,
+                pacer_config: RatePacerConfig::disabled_for_test(),
+                demo_mode: false,
+            },
+            Arc::new(move |ev| {
+                if let Ok(mut g) = ev_sink.lock() {
+                    g.push(ev);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let host = format!("127.0.0.1:{}", port);
+        let tok = handle.info.auth_token.clone();
+
+        // 1. avatar_revision 付き board_join -> observer 登録 & avatar_needed = true
+        let (_, join_res) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "Pushラッキー",
+                        "client_kind": "mascot",
+                        "avatar_revision": "rev_v1"
+                    }
+                }
+            })),
+        )
+        .await;
+        let join_sc = &join_res["result"]["structuredContent"];
+        let sid = join_sc["session_id"].as_str().unwrap().to_string();
+        let pid = join_sc["participant_id"].as_str().unwrap().to_string();
+        assert_eq!(join_sc["role"], "observer");
+        assert_eq!(join_sc["avatar_needed"], true);
+
+        // 最小限の有効 PNG (32x32 IHDR) を生成
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR length & type
+        ];
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let png_b64 = stage_participants::avatar_cache::encode_base64(&png);
+
+        // 2. observer（未承認）中の board_upload_avatar は ERR_FORBIDDEN で拒否
+        let (_, unapproved_up) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_upload_avatar",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "revision": "rev_v1",
+                        "sprites": [{ "emotion": "neutral", "mouth": "closed", "data_base64": png_b64 }]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(unapproved_up["result"]["isError"], true);
+        assert_eq!(unapproved_up["result"]["structuredContent"]["code"], ERR_FORBIDDEN);
+
+        // 3. 人間承認（can_post + can_relay + tts_enabled）
+        {
+            let mut reg = registry.lock().unwrap();
+            reg.update_permissions(
+                &pid,
+                stage_participants::ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: true,
+                    tts_enabled: true,
+                },
+            )
+            .unwrap();
+        }
+
+        // 4. 承認後の board_upload_avatar 成功
+        let (_, ok_up) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_upload_avatar",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "revision": "rev_v1",
+                        "sprites": [
+                            { "emotion": "neutral", "mouth": "closed", "data_base64": png_b64 },
+                            { "emotion": "happy", "mouth": "open", "data_base64": png_b64 }
+                        ]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(ok_up["result"]["isError"], false);
+        assert_eq!(ok_up["result"]["structuredContent"]["sprite_count"], 2);
+        assert_eq!(ok_up["result"]["structuredContent"]["has_avatar_sprites"], true);
+
+        // 5. 承認済みセッション中に別 revision への無断差し替えは ERR_FORBIDDEN で拒否
+        let (_, locked_up) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_upload_avatar",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "revision": "rev_v2_tamper",
+                        "sprites": [{ "emotion": "neutral", "mouth": "closed", "data_base64": png_b64 }]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(locked_up["result"]["isError"], true);
+        assert_eq!(locked_up["result"]["structuredContent"]["code"], ERR_FORBIDDEN);
+
+        // 6. 不正 WAV 添付 board_post は ERR_INVALID_REQUEST で拒否
+        let bad_wav_b64 = stage_participants::avatar_cache::encode_base64(b"NOT_A_WAV_HEADER_1234567890123456789012345678");
+        let (_, bad_post) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": meta.thread_id,
+                        "body": "[happy] 不正音声テスト",
+                        "audio_segments": [{ "emotion": "happy", "text": "テスト", "wav_base64": bad_wav_b64 }]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(bad_post["result"]["isError"], true);
+        assert_eq!(bad_post["result"]["structuredContent"]["code"], ERR_INVALID_REQUEST);
+
+        // 7. 正常な PCM WAV 添付 board_post 成功 & PostAdded イベントに pushed_audio が届く
+        let mut wav = Vec::with_capacity(44 + 4800);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 4800).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&24_000u32.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4800u32.to_le_bytes());
+        wav.resize(44 + 4800, 0);
+        let good_wav_b64 = stage_participants::avatar_cache::encode_base64(&wav);
+
+        let (_, ok_post) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": meta.thread_id,
+                        "body": "[happy] 持ち込み音声テスト成功！",
+                        "audio_segments": [{ "emotion": "happy", "text": "持ち込み音声テスト成功！", "wav_base64": good_wav_b64 }]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(ok_post["result"]["isError"], false);
+
+        let has_pushed_audio = events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                McpServerEvent::PostAdded {
+                    pushed_audio: Some(segs),
+                    ..
+                } if segs.len() == 1 && segs[0].emotion == "happy"
+            )
+        });
+        assert!(has_pushed_audio, "PostAdded should carry validated pushed_audio segments");
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);
