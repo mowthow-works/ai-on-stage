@@ -245,6 +245,18 @@ pub struct NewSceneChangeInput {
     pub actor: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ModeratorAssignedRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    pub moderator_id: String,
+    pub moderator_name: String,
+    /// この司会割当が記録された直前のレス連番（旧 JSONL でも読込順に自動算出）
+    #[serde(default)]
+    pub after_res_no: u32,
+    pub created_at: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ThreadDetail {
     pub meta: ThreadMeta,
@@ -255,6 +267,8 @@ pub struct ThreadDetail {
     pub scene_events: Vec<SceneChangedRecord>,
     #[serde(default)]
     pub retracted_events: Vec<PostRetractedRecord>,
+    #[serde(default)]
+    pub moderator_events: Vec<ModeratorAssignedRecord>,
     pub speech_results: Vec<SpeechResultRecord>,
     pub stopped: Option<StoppedRecord>,
     pub last_seq: u64,
@@ -474,6 +488,31 @@ impl ConversationStore {
         let ev = json!({
             "event_version": EVENT_VERSION,
             "type": "moderator_assigned",
+            "seq": seq,
+            "thread_id": thread_id,
+            "moderator_id": moderator_id,
+            "moderator_name": moderator_name,
+            "created_at": Local::now().to_rfc3339(),
+        });
+        self.append_event_locked(thread_id, &ev)
+    }
+
+    /// 停止中スレッドからのリレー再開を追記専用 JSONL イベントとして記録する（`res_no` 非消費）。
+    pub fn append_relay_resumed(
+        &self,
+        thread_id: &str,
+        moderator_id: &str,
+        moderator_name: &str,
+    ) -> Result<(), String> {
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let (last_seq, _) = self.scan_counters_locked(thread_id)?;
+        let seq = last_seq + 1;
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "relay_resumed",
             "seq": seq,
             "thread_id": thread_id,
             "moderator_id": moderator_id,
@@ -1254,6 +1293,7 @@ impl ConversationStore {
         let mut permission_events: Vec<PermissionChangeRecord> = Vec::new();
         let mut scene_events: Vec<SceneChangedRecord> = Vec::new();
         let mut retracted_events: Vec<PostRetractedRecord> = Vec::new();
+        let mut moderator_events: Vec<ModeratorAssignedRecord> = Vec::new();
         let mut speech_results: Vec<SpeechResultRecord> = Vec::new();
         let mut stopped: Option<StoppedRecord> = None;
         let mut last_seq: u64 = 0;
@@ -1284,16 +1324,46 @@ impl ConversationStore {
                         meta.as_mut(),
                         val.get("moderator_id").and_then(|v| v.as_str()),
                     ) {
-                        if !mod_id.trim().is_empty() {
-                            m.moderator_id = Some(mod_id.trim().to_string());
+                        let trimmed_id = mod_id.trim();
+                        if !trimmed_id.is_empty() {
+                            m.moderator_id = Some(trimmed_id.to_string());
+                            let mod_name = val
+                                .get("moderator_name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .or_else(|| m.display_names.get(trimmed_id).cloned())
+                                .unwrap_or_else(|| trimmed_id.to_string());
+                            m.display_names
+                                .insert(trimmed_id.to_string(), mod_name.clone());
+                            let after_res_no = posts.last().map(|p| p.res_no).unwrap_or(0);
+                            moderator_events.push(ModeratorAssignedRecord {
+                                seq: val.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                                thread_id: thread_id.to_string(),
+                                moderator_id: trimmed_id.to_string(),
+                                moderator_name: mod_name,
+                                after_res_no,
+                                created_at: val
+                                    .get("created_at")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            });
                         }
                     }
+                }
+                "relay_resumed" => {
+                    // 停止後に同一スレッドを再開したため、過去の停止状態を解除する
+                    stopped = None;
                 }
                 "post" => {
                     if let Ok(mut p) = serde_json::from_value::<PostRecord>(val.clone()) {
                         if p.post_id.is_empty() {
                             p.post_id = format!("post_{}_{}", p.thread_id, p.res_no);
                         }
+                        // 停止後に新規投稿が追記された場合も過去の停止状態を解除する（旧ログ互換）
+                        stopped = None;
                         posts.push(p);
                     }
                 }
@@ -1439,6 +1509,7 @@ impl ConversationStore {
             permission_events,
             scene_events,
             retracted_events,
+            moderator_events,
             speech_results,
             stopped,
             last_seq,
@@ -2554,6 +2625,85 @@ mod tests {
             ..Default::default()
         });
         assert!(res_future.items.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moderator_change_and_relay_resume_update_events_display_names_and_clear_stopped() {
+        let dir = temp_dir("mod_change_resume");
+        let store = ConversationStore::new(dir.clone());
+        let mut names = HashMap::new();
+        names.insert("p_alice".to_string(), "アリス".to_string());
+        let meta = store
+            .create_thread(
+                "司会交代テスト",
+                "stage_relay",
+                vec!["p_alice".to_string()],
+                names,
+                10,
+                json!({}),
+            )
+            .unwrap();
+
+        // 1. 初回司会（res_no 0）→ 投稿 1 → 人間停止
+        store
+            .append_moderator_assigned(&meta.thread_id, "p_alice", "アリス")
+            .unwrap();
+        store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_alice".to_string(),
+                speaker_name: "アリス".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "最初の発言です".to_string(),
+                raw_text: "最初の発言です".to_string(),
+                voice_snapshot: json!({}),
+                speech_enabled: true,
+                prefix_decision: "direct".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mcp_pull".to_string(),
+            })
+            .unwrap();
+        store
+            .append_stopped(
+                &meta.thread_id,
+                StopReason::HumanStop,
+                Some("user_stopped"),
+                false,
+                "停止しました",
+                1,
+            )
+            .unwrap();
+
+        // 2. 停止中に途中参加者（ボブ）へ司会変更
+        store
+            .append_moderator_assigned(&meta.thread_id, "p_bob", "ボブ")
+            .unwrap();
+        let d_stopped = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(d_stopped.meta.moderator_id.as_deref(), Some("p_bob"));
+        assert_eq!(
+            d_stopped.meta.display_names.get("p_bob").map(|s| s.as_str()),
+            Some("ボブ")
+        );
+        assert!(d_stopped.stopped.is_some());
+        assert_eq!(d_stopped.moderator_events.len(), 2);
+        assert_eq!(d_stopped.moderator_events[0].after_res_no, 0);
+        assert_eq!(d_stopped.moderator_events[1].after_res_no, 1);
+        assert_eq!(d_stopped.moderator_events[1].moderator_name, "ボブ");
+
+        // 3. リレー再開イベント追記で stopped が解除されること
+        store
+            .append_relay_resumed(&meta.thread_id, "p_bob", "ボブ")
+            .unwrap();
+        let d_resumed = store.load_thread(&meta.thread_id).unwrap();
+        assert!(d_resumed.stopped.is_none());
+        assert_eq!(d_resumed.meta.moderator_id.as_deref(), Some("p_bob"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -19,8 +19,9 @@ use crate::{ClientKind, Participant, ParticipantRegistry, PresenceState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stage_core::prefix::{
-    build_moderated_relay_prompt_with_style, parse_relay_reply, validate_unique_prefix_targets,
-    BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
+    build_moderated_relay_prompt_with_style, parse_relay_reply, trim_broadcast_snippets_for_prompt,
+    validate_unique_prefix_targets, BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
+    DEFAULT_BROADCAST_MAX_CHARS, DEFAULT_BROADCAST_MAX_POSTS,
 };
 use stage_core::pushed_audio::PushedAudioSegment;
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
@@ -295,11 +296,29 @@ impl RelayCoordinator {
                 "司会に指定された参加者はリレー可能（can_relay=true・オンライン・アダプタ接続済み）ではありません".to_string()
             })?;
 
-        let _ = self.store.append_moderator_assigned(
-            &thread_id,
-            &first_participant.participant_id,
-            &first_participant.display_name,
-        );
+        let existing_detail = self.store.load_thread(&thread_id).ok();
+        let prev_moderator_id = existing_detail
+            .as_ref()
+            .and_then(|d| d.meta.moderator_id.clone());
+        let is_resuming = existing_detail
+            .as_ref()
+            .map(|d| !d.posts.is_empty() || d.stopped.is_some())
+            .unwrap_or(false);
+
+        if prev_moderator_id.as_deref() != Some(first_participant.participant_id.as_str()) {
+            let _ = self.store.append_moderator_assigned(
+                &thread_id,
+                &first_participant.participant_id,
+                &first_participant.display_name,
+            );
+        }
+        if is_resuming {
+            let _ = self.store.append_relay_resumed(
+                &thread_id,
+                &first_participant.participant_id,
+                &first_participant.display_name,
+            );
+        }
 
         let (stop_tx, stop_rx) = watch::channel(false);
         {
@@ -686,7 +705,7 @@ impl RelayCoordinator {
             })
             .unwrap_or_default();
 
-        let unread_snippets: Vec<BroadcastPostSnippet> = unread_pull_posts
+        let raw_unread_snippets: Vec<BroadcastPostSnippet> = unread_pull_posts
             .iter()
             .map(|p| BroadcastPostSnippet {
                 res_no: p.res_no,
@@ -695,6 +714,11 @@ impl RelayCoordinator {
                 body: p.body.clone(),
             })
             .collect();
+        let unread_snippets = trim_broadcast_snippets_for_prompt(
+            &raw_unread_snippets,
+            DEFAULT_BROADCAST_MAX_POSTS,
+            DEFAULT_BROADCAST_MAX_CHARS,
+        );
 
         let custom_style = self
             .custom_style_prompt

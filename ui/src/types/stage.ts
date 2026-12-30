@@ -169,12 +169,22 @@ export interface ThreadSummary {
   created_at: string;
 }
 
+export interface ModeratorAssignedRecord {
+  seq: number;
+  thread_id: string;
+  moderator_id: string;
+  moderator_name: string;
+  after_res_no?: number;
+  created_at: string;
+}
+
 export interface ThreadDetail {
   meta: ThreadMeta;
   posts: PostRecord[];
   presence_events: PresenceRecord[];
   permission_events: unknown[];
   scene_events?: SceneChangedRecord[];
+  moderator_events?: ModeratorAssignedRecord[];
   speech_results: SpeechResultRecord[];
   stopped?: StoppedRecord | null;
   last_seq: number;
