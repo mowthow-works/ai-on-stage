@@ -1,0 +1,11 @@
+[package]
+name = "stage-selfhost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio.workspace = true
+uuid.workspace = true

@@ -1,0 +1,6 @@
+**
+!Cargo.toml
+!crates/*/Cargo.toml
+!crates/*/src/**
+!src-tauri/Cargo.toml
+!src-tauri/src/**
