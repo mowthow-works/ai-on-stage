@@ -2033,18 +2033,28 @@ fn post_and_enqueue(
 
 #[tauri::command]
 fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse, String> {
-    let active_tid = state
-        .relay
-        .status()
-        .thread_id
-        .or_else(|| state.active_demo_thread_id.lock().ok().and_then(|g| g.clone()));
+    let relay_status = state.relay.status();
+    let active_tid = if relay_status.running {
+        relay_status.thread_id.clone()
+    } else {
+        state
+            .active_demo_thread_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    };
     let demo_running = state
         .active_demo_thread_id
         .lock()
         .ok()
         .map(|g| g.is_some())
         .unwrap_or(false);
-    let threads = state.store.list_threads(active_tid.as_deref());
+    let mut threads = state.store.list_threads(active_tid.as_deref());
+    if let Ok(mem) = state.membership.lock() {
+        for t in &mut threads {
+            t.member_count = mem.snapshot_for_thread(&t.thread_id).member_ids.len();
+        }
+    }
     let participants = state
         .registry
         .lock()
@@ -2056,7 +2066,6 @@ fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse,
         .map_err(|_| "speech_config lock poisoned".to_string())?
         .clone();
     let speech_status = state.audio.status();
-    let relay_status = state.relay.status();
     let mcp_status = state
         .mcp_handle
         .lock()
@@ -3857,12 +3866,23 @@ async fn start_relay_conversation(
 
 #[tauri::command]
 fn list_threads(state: State<'_, AppState>) -> Vec<ThreadSummary> {
-    let active_tid = state
-        .relay
-        .status()
-        .thread_id
-        .or_else(|| state.active_demo_thread_id.lock().ok().and_then(|g| g.clone()));
-    state.store.list_threads(active_tid.as_deref())
+    let relay_status = state.relay.status();
+    let active_tid = if relay_status.running {
+        relay_status.thread_id
+    } else {
+        state
+            .active_demo_thread_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    };
+    let mut threads = state.store.list_threads(active_tid.as_deref());
+    if let Ok(mem) = state.membership.lock() {
+        for t in &mut threads {
+            t.member_count = mem.snapshot_for_thread(&t.thread_id).member_ids.len();
+        }
+    }
+    threads
 }
 
 #[tauri::command]

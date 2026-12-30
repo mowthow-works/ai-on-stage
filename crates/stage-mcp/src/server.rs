@@ -1295,6 +1295,7 @@ async fn handle_ui_api(
                 .get("participant_id")
                 .or_else(|| params.get("speaker"))
                 .cloned(),
+            speaker_name: params.get("speaker_name").cloned(),
             keyword: params.get("q").cloned(),
             emotion: params.get("emotion").cloned(),
             date_from: params.get("date_from").cloned(),
