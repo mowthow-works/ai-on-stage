@@ -180,6 +180,9 @@ pub struct ThreadSummary {
     pub moderator_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moderator_name: Option<String>,
+    /// Issue #57: 現在このスレッドへ登壇（参加）している人数（ランタイム側で補完）
+    #[serde(default)]
+    pub member_count: usize,
     pub created_at: String,
 }
 
@@ -317,6 +320,8 @@ pub struct SearchHit {
 #[derive(Clone, Debug, Default)]
 pub struct DiaryQuery {
     pub participant_id: Option<String>,
+    /// Issue #57: 閲覧絞り込み用の表示名完全一致フィルタ（撤回権限は引き続き participant_id で厳格判定）
+    pub speaker_name: Option<String>,
     pub keyword: Option<String>,
     pub emotion: Option<String>,
     pub date_from: Option<String>,
@@ -1632,6 +1637,7 @@ impl ConversationStore {
                     stop_reason: detail.stopped.map(|s| s.reason),
                     moderator_id,
                     moderator_name,
+                    member_count: 0,
                     created_at: detail.meta.created_at,
                 });
             }
@@ -1856,6 +1862,11 @@ impl ConversationStore {
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let filter_speaker_name = query
+            .speaker_name
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
         let filter_keyword = query
             .keyword
             .as_deref()
@@ -1914,9 +1925,19 @@ impl ConversationStore {
                     p_entry.active_post_count += 1;
                 }
 
-                // 参加者絞り込み
+                // 参加者絞り込み（ID厳格一致 または 閲覧用の表示名一致）
                 if let Some(pid) = filter_participant {
                     if p.speaker != pid {
+                        continue;
+                    }
+                }
+                if let Some(sname) = filter_speaker_name {
+                    let effective_name = if p.speaker_name.trim().is_empty() {
+                        p.speaker.as_str()
+                    } else {
+                        p.speaker_name.trim()
+                    };
+                    if effective_name != sname {
                         continue;
                     }
                 }

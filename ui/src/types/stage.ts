@@ -133,6 +133,7 @@ export interface SpeechResultRecord {
 }
 
 export interface StoppedRecord {
+  thread_id?: string;
   reason: string;
   sub_reason?: string | null;
   possible_sent: boolean;
@@ -166,6 +167,9 @@ export interface ThreadSummary {
   completed_rounds: number;
   running: boolean;
   stop_reason?: string | null;
+  moderator_id?: string | null;
+  moderator_name?: string | null;
+  member_count?: number;
   created_at: string;
 }
 
@@ -344,6 +348,7 @@ export interface DiaryParticipantSummary {
 
 export interface DiaryQueryParams {
   participant_id?: string;
+  speaker_name?: string;
   q?: string;
   emotion?: string;
   date_from?: string;

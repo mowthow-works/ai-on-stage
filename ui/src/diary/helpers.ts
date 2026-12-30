@@ -1,7 +1,48 @@
-import type { DiaryPostItem, DiarySearchResponse } from "../types/stage";
+import type {
+  DiaryParticipantSummary,
+  DiaryPostItem,
+  DiarySearchResponse,
+} from "../types/stage";
 
-export type DiaryViewMode = "mine" | "all";
+export type DiaryViewMode = "mine" | "all" | "threads";
 export type DiaryDatePreset = "all" | "today" | "7d" | "30d" | "custom";
+
+export interface GroupedDiaryParticipant {
+  display_name: string;
+  active_count: number;
+  retracted_count: number;
+  total_count: number;
+}
+
+/**
+ * Issue #57: 観察日記の閲覧用「参加者」フィルタ向けに表示名単位でセッション別件数を合算する。
+ * （撤回操作の権限判定には使用せず、表示・閲覧絞り込みのみに使用する）
+ */
+export function groupDiaryParticipantsByName(
+  summaries: DiaryParticipantSummary[],
+): GroupedDiaryParticipant[] {
+  const map = new Map<string, GroupedDiaryParticipant>();
+  for (const s of summaries) {
+    const name = (s.display_name || s.participant_id || "").trim();
+    if (!name) continue;
+    const prev = map.get(name);
+    if (prev) {
+      prev.active_count += s.active_post_count;
+      prev.retracted_count += s.retracted_post_count;
+      prev.total_count += s.active_post_count + s.retracted_post_count;
+    } else {
+      map.set(name, {
+        display_name: name,
+        active_count: s.active_post_count,
+        retracted_count: s.retracted_post_count,
+        total_count: s.active_post_count + s.retracted_post_count,
+      });
+    }
+  }
+  return [...map.values()].sort(
+    (a, b) => b.total_count - a.total_count || a.display_name.localeCompare(b.display_name, "ja"),
+  );
+}
 
 function formatLocalYmd(date: Date): string {
   const y = date.getFullYear();

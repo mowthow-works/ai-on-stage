@@ -462,6 +462,9 @@ export class StageClient {
     if (params.participant_id && params.participant_id !== "all") {
       qs.set("participant_id", params.participant_id);
     }
+    if (params.speaker_name && params.speaker_name !== "all") {
+      qs.set("speaker_name", params.speaker_name);
+    }
     if (params.q && params.q.trim()) {
       qs.set("q", params.q.trim());
     }

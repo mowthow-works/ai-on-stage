@@ -4466,3 +4466,260 @@ textarea.post-input {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.65; }
 }
+
+/* Issue #57: 会場ロビー・スレッド状況バッジ・進行中スレッド復帰導線 */
+.list-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.diary-thread-history-item .diary-item-head {
+  align-items: center;
+}
+
+.diary-thread-history-title {
+  font-weight: 700;
+  color: var(--text-main);
+  font-size: 13px;
+  flex: 1;
+  min-width: 0;
+}
+
+.thread-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.thread-item-head .thread-item-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.thread-status-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  line-height: 1.4;
+}
+
+.thread-status-badge.running {
+  background: #dcfce7;
+  color: #166534;
+  border-color: #86efac;
+}
+
+.thread-status-badge.stopped {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+.thread-status-badge.open {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #7dd3fc;
+}
+
+.thread-status-badge.closed {
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
+.btn-return-running {
+  background: #16a34a;
+  border-color: #15803d;
+  color: #ffffff;
+}
+
+.btn-return-running:hover {
+  background: #15803d;
+}
+
+.btn-back-lobby {
+  border-color: #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.btn-back-lobby:hover {
+  border-color: #3b82f6;
+  background: #dbeafe;
+}
+
+.lobby-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 2px 12px;
+}
+
+.lobby-running-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+  color: #14532d;
+}
+
+.lobby-running-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.lobby-return-running-btn {
+  align-self: flex-start;
+}
+
+.lobby-intro-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+}
+
+.lobby-intro-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-main);
+  margin-bottom: 4px;
+}
+
+.lobby-intro-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-sub);
+}
+
+.lobby-section-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-sub);
+  letter-spacing: 0.02em;
+}
+
+.lobby-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.lobby-thread-card {
+  text-align: left;
+  width: 100%;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.lobby-thread-card:hover {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+
+.lobby-thread-card.running {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.lobby-thread-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lobby-thread-card-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  min-width: 0;
+}
+
+.lobby-thread-card-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+/* Issue #57: 背景上の現在地プレート（会場ロビー／舞台の明確な識別） */
+.stage-location-plate {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  max-width: min(92%, 680px);
+  padding: 9px 20px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.58);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+  color: #f8fafc;
+  text-align: center;
+}
+
+.stage-location-plate.is-lobby {
+  border-color: rgba(125, 211, 252, 0.6);
+  background: rgba(15, 23, 42, 0.52);
+}
+
+.stage-location-plate.is-stage {
+  border-color: rgba(167, 139, 250, 0.65);
+  background: rgba(15, 23, 42, 0.62);
+}
+
+.stage-location-badge {
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1.25;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+.stage-location-sub {
+  font-size: 12px;
+  font-weight: 500;
+  color: #e2e8f0;
+  line-height: 1.4;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.immersive-mode .stage-location-plate {
+  display: none;
+}
