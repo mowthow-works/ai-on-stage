@@ -27,6 +27,7 @@ pub const ERR_SESSION_NOT_FOUND: &str = "SESSION_NOT_FOUND";
 pub const ERR_NOT_FOUND: &str = "NOT_FOUND";
 pub const ERR_TURN_CANCELLED: &str = "TURN_CANCELLED";
 pub const ERR_CONFLICT: &str = "CONFLICT";
+pub const ERR_NOT_THREAD_MEMBER: &str = "NOT_THREAD_MEMBER";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardHelloRequest {
@@ -111,6 +112,22 @@ pub struct BoardLeaveRequest {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub confirm_leave_as_moderator: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardJoinThreadRequest {
+    pub stage_protocol_version: String,
+    pub session_id: String,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardLeaveThreadRequest {
+    pub stage_protocol_version: String,
+    pub session_id: String,
+    pub thread_id: String,
     #[serde(default)]
     pub confirm_leave_as_moderator: bool,
 }

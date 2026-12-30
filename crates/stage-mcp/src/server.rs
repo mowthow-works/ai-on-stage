@@ -1,9 +1,10 @@
 use crate::{
     authorize_board_post, authorize_board_read, handle_board_join,
-    BoardDeclareCapabilitiesRequest, BoardHeartbeatRequest, BoardJoinRequest, BoardLeaveRequest,
-    BoardPostRequest, BoardReadPostRequest, BoardReadThreadRequest, BoardRetractPostRequest,
-    BoardSearchRequest, BoardUploadAvatarRequest, BoardWaitForTurnRequest, ProtocolError,
-    DEFAULT_MCP_PORT, ERR_CONFLICT, ERR_FORBIDDEN, ERR_INVALID_REQUEST, ERR_NOT_FOUND,
+    BoardDeclareCapabilitiesRequest, BoardHeartbeatRequest, BoardJoinRequest,
+    BoardJoinThreadRequest, BoardLeaveRequest, BoardLeaveThreadRequest, BoardPostRequest,
+    BoardReadPostRequest, BoardReadThreadRequest, BoardRetractPostRequest, BoardSearchRequest,
+    BoardUploadAvatarRequest, BoardWaitForTurnRequest, ProtocolError, DEFAULT_MCP_PORT,
+    ERR_CONFLICT, ERR_FORBIDDEN, ERR_INVALID_REQUEST, ERR_NOT_FOUND, ERR_NOT_THREAD_MEMBER,
     ERR_POST_APPROVAL_REQUIRED, ERR_PROTOCOL_VERSION_UNSUPPORTED, ERR_RATE_LIMITED,
     ERR_SESSION_NOT_FOUND, ERR_TURN_CANCELLED, MCP_HEALTH_SERVICE_ID, MCP_PROTOCOL_VERSION,
     STAGE_UNTRUSTED_DATA_NOTICE,
@@ -38,8 +39,9 @@ use stage_participants::turn_hub::{
     DEFAULT_WAIT_FOR_TURN_SECS, MAX_WAIT_FOR_TURN_SECS,
 };
 use stage_participants::{
-    check_protocol_version, DeclaredCapabilitiesRecord, DeclaredMascotEndpoint, Participant,
-    ParticipantRegistry, PresenceState, DEFAULT_PRESENCE_TTL_SECS,
+    check_protocol_version, AutoJoinPolicy, DeclaredCapabilitiesRecord, DeclaredMascotEndpoint,
+    Participant, ParticipantRegistry, PresenceState, ThreadJoinOutcome, ThreadLeaveOutcome,
+    ThreadMembershipSnapshot, ThreadMembershipStore, DEFAULT_PRESENCE_TTL_SECS,
     PERSONAL_AI_STAGE_EXTENSION_VERSION, STAGE_PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
@@ -155,10 +157,14 @@ pub enum McpServerEvent {
         bridge_version: String,
         server_version: String,
     },
+    /// Issue #56: スレッド単位の参加状態が更新されたイベント
+    ThreadMembershipChanged(ThreadMembershipSnapshot),
 }
 
 pub type McpEventSink = Arc<dyn Fn(McpServerEvent) + Send + Sync>;
 pub type RelayStatusProvider = Arc<dyn Fn() -> Option<RelayRuntimeStatus> + Send + Sync>;
+pub type SelectedThreadProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type ThreadStopHandler = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct McpServerConfig {
@@ -168,8 +174,11 @@ pub struct McpServerConfig {
     pub avatar_cache_dir: Option<PathBuf>,
     pub scene_layouts_path: Option<PathBuf>,
     pub adapters: Option<Arc<Mutex<AdapterStore>>>,
+    pub membership: Option<Arc<Mutex<ThreadMembershipStore>>>,
     pub turn_hub: Option<PullTurnHub>,
     pub relay_status_provider: Option<RelayStatusProvider>,
+    pub selected_thread_provider: Option<SelectedThreadProvider>,
+    pub thread_stop_handler: Option<ThreadStopHandler>,
     pub presence_ttl_secs: i64,
     pub pacer_config: RatePacerConfig,
     pub demo_mode: bool,
@@ -184,8 +193,11 @@ impl Default for McpServerConfig {
             avatar_cache_dir: None,
             scene_layouts_path: None,
             adapters: None,
+            membership: None,
             turn_hub: None,
             relay_status_provider: None,
+            selected_thread_provider: None,
+            thread_stop_handler: None,
             presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
             pacer_config: RatePacerConfig::production(),
             demo_mode: false,
@@ -266,8 +278,11 @@ struct ServerContext {
     scene_layouts: SceneLayoutStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
     adapters: Arc<Mutex<AdapterStore>>,
+    membership: Arc<Mutex<ThreadMembershipStore>>,
     turn_hub: PullTurnHub,
     relay_status_provider: Option<RelayStatusProvider>,
+    selected_thread_provider: Option<SelectedThreadProvider>,
+    thread_stop_handler: Option<ThreadStopHandler>,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
     demo_mode: bool,
@@ -359,6 +374,11 @@ pub async fn start_mcp_http_server(
     let adapters = config
         .adapters
         .unwrap_or_else(|| Arc::new(Mutex::new(AdapterStore::new())));
+    let membership = config.membership.unwrap_or_else(|| {
+        Arc::new(Mutex::new(ThreadMembershipStore::new(
+            AutoJoinPolicy::LocalAutoJoin,
+        )))
+    });
     let turn_hub = config.turn_hub.unwrap_or_else(PullTurnHub::new);
     let info = McpServerInfo {
         pid: std::process::id(),
@@ -384,8 +404,11 @@ pub async fn start_mcp_http_server(
         scene_layouts,
         registry: Arc::clone(&registry),
         adapters,
+        membership,
         turn_hub,
         relay_status_provider: config.relay_status_provider.clone(),
+        selected_thread_provider: config.selected_thread_provider.clone(),
+        thread_stop_handler: config.thread_stop_handler.clone(),
         pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
         pacer_config: config.pacer_config,
         demo_mode: config.demo_mode,
@@ -1986,16 +2009,78 @@ async fn dispatch_tool_call(
             }
 
             let threads = ctx.store.list_threads(None);
-            if let Some(latest) = threads.first() {
+            let is_closed_thread = |tid: &str| -> bool {
+                ctx.store
+                    .load_thread(tid)
+                    .ok()
+                    .and_then(|d| d.stopped)
+                    .map(|s| s.reason == stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED)
+                    .unwrap_or(false)
+            };
+            let running_target: Option<(String, bool)> = ctx
+                .relay_status_provider
+                .as_ref()
+                .and_then(|p| p())
+                .filter(|st| st.running)
+                .and_then(|st| st.thread_id)
+                .map(|tid| {
+                    let closed = is_closed_thread(&tid);
+                    (tid, closed)
+                });
+            let selected_target: Option<(String, bool)> = ctx
+                .selected_thread_provider
+                .as_ref()
+                .and_then(|p| p())
+                .map(|tid| {
+                    let closed = is_closed_thread(&tid);
+                    (tid, closed)
+                });
+
+            let mut auto_joined_tid: Option<String> = None;
+            let mut auto_joined_snapshot: Option<ThreadMembershipSnapshot> = None;
+            if let Ok(mut mem) = ctx.membership.lock() {
+                let outcome = mem.auto_join_on_venue_enter(
+                    &participant.participant_id,
+                    running_target.as_ref().map(|(id, c)| (id.as_str(), *c)),
+                    selected_target.as_ref().map(|(id, c)| (id.as_str(), *c)),
+                );
+                if let Some((tid, ThreadJoinOutcome::Joined)) = outcome {
+                    auto_joined_snapshot = Some(mem.snapshot_for_thread(&tid));
+                    auto_joined_tid = Some(tid);
+                }
+            }
+            if let Some(ref tid) = auto_joined_tid {
+                let _ = ctx.store.append_thread_membership(
+                    tid,
+                    &participant.participant_id,
+                    &participant.display_name,
+                    "joined",
+                    "auto_join",
+                );
                 let _ = ctx.store.append_presence(
-                    &latest.thread_id,
+                    tid,
                     &participant.participant_id,
                     &participant.display_name,
                     "joined",
                     "online",
                 );
+            } else if let Some(latest) = threads.first() {
+                if latest.stop_reason.as_deref()
+                    != Some(stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED)
+                {
+                    let _ = ctx.store.append_presence(
+                        &latest.thread_id,
+                        &participant.participant_id,
+                        &participant.display_name,
+                        "joined",
+                        "online",
+                    );
+                }
             }
             (ctx.sink)(McpServerEvent::ParticipantUpdated(participant));
+            if let Some(snap) = auto_joined_snapshot {
+                (ctx.sink)(McpServerEvent::ThreadMembershipChanged(snap));
+            }
 
             // 途中参加キャッチアップ：参加者が include_history=true を希望した場合のみ過去ログ JSON と最新連番カーソルを同梱
             let history_val = if include_history {
@@ -2071,6 +2156,11 @@ async fn dispatch_tool_call(
             if let Some(hist) = history_val {
                 if let Some(obj) = out.as_object_mut() {
                     obj.insert("history".to_string(), hist);
+                }
+            }
+            if let Some(tid) = auto_joined_tid {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("joined_thread_id".to_string(), json!(tid));
                 }
             }
             Ok(out)
@@ -2517,6 +2607,46 @@ async fn dispatch_tool_call(
                 adp.remove(&departed.participant_id);
             }
 
+            // 会場退出に伴い、所属していた全スレッドから参加状態を除去して JSONL と UI へ反映する（Issue #56）
+            let affected_threads: Vec<(String, usize, ThreadMembershipSnapshot)> =
+                if let Ok(mut mem) = ctx.membership.lock() {
+                    mem.remove_from_venue(&departed.participant_id)
+                        .into_iter()
+                        .map(|(tid, rem)| {
+                            let snap = mem.snapshot_for_thread(&tid);
+                            (tid, rem, snap)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            for (tid, rem, snap) in &affected_threads {
+                let _ = ctx.store.append_thread_membership(
+                    tid,
+                    &departed.participant_id,
+                    &departed.display_name,
+                    "left",
+                    "venue_leave",
+                );
+                let _ = ctx.store.append_presence(
+                    tid,
+                    &departed.participant_id,
+                    &departed.display_name,
+                    "left",
+                    "offline",
+                );
+                (ctx.sink)(McpServerEvent::ThreadMembershipChanged(snap.clone()));
+                if *rem == 0 {
+                    if let Some(ref stop_fn) = ctx.thread_stop_handler {
+                        stop_fn(
+                            tid,
+                            "thread_empty",
+                            "このスレッドの参加者が0名になったため進行を停止しました（履歴は保持され再開可能です）",
+                        );
+                    }
+                }
+            }
+
             // 対象スレッド（未指定時は最新スレッド）の JSONL へ left イベントを追記（res_no 非消費・外部任意 reason 非露出）
             let target_thread_id = req
                 .thread_id
@@ -2531,13 +2661,15 @@ async fn dispatch_tool_call(
                         .map(|t| t.thread_id.clone())
                 });
             if let Some(tid) = target_thread_id.as_deref() {
-                let _ = ctx.store.append_presence(
-                    tid,
-                    &departed.participant_id,
-                    &departed.display_name,
-                    "left",
-                    "offline",
-                );
+                if !affected_threads.iter().any(|(a, _, _)| a == tid) {
+                    let _ = ctx.store.append_presence(
+                        tid,
+                        &departed.participant_id,
+                        &departed.display_name,
+                        "left",
+                        "offline",
+                    );
+                }
             }
 
             (ctx.sink)(McpServerEvent::ParticipantLeft {
@@ -2552,6 +2684,187 @@ async fn dispatch_tool_call(
                 "left": true,
                 "left_at": Local::now().to_rfc3339(),
                 "thread_id": target_thread_id,
+            }))
+        }
+        "board_join_thread" => {
+            let req: BoardJoinThreadRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_join_thread args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            if let Err(msg) = check_protocol_version(&req.stage_protocol_version) {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+            let participant = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                reg.get_by_session(&req.session_id)
+                    .cloned()
+                    .ok_or_else(|| ProtocolError {
+                        code: ERR_SESSION_NOT_FOUND.to_string(),
+                        message: "unknown or expired session_id".to_string(),
+                        retry_after_secs: None,
+                    })?
+            };
+            let detail = ctx.store.load_thread(&req.thread_id).map_err(|e| ProtocolError {
+                code: ERR_NOT_FOUND.to_string(),
+                message: e,
+                retry_after_secs: None,
+            })?;
+            let is_closed = detail
+                .stopped
+                .as_ref()
+                .map(|s| s.reason == stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED)
+                .unwrap_or(false);
+            if is_closed {
+                return Err(ProtocolError {
+                    code: ERR_CONFLICT.to_string(),
+                    message: "すでに閉会済みのスレッドには参加できません".to_string(),
+                    retry_after_secs: None,
+                });
+            }
+            let (outcome, snap) = {
+                let mut mem = ctx.membership.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "membership poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let o = mem.join_thread_explicit(&req.thread_id, &participant.participant_id, false);
+                let s = mem.snapshot_for_thread(&req.thread_id);
+                (o, s)
+            };
+            if outcome == ThreadJoinOutcome::Joined {
+                let _ = ctx.store.append_thread_membership(
+                    &req.thread_id,
+                    &participant.participant_id,
+                    &participant.display_name,
+                    "joined",
+                    "self",
+                );
+                (ctx.sink)(McpServerEvent::ThreadMembershipChanged(snap.clone()));
+            }
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "thread_id": req.thread_id,
+                "participant_id": participant.participant_id,
+                "outcome": outcome,
+                "members": snap.member_ids,
+            }))
+        }
+        "board_leave_thread" => {
+            let req: BoardLeaveThreadRequest =
+                serde_json::from_value(args).map_err(|e| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: format!("invalid board_leave_thread args: {}", e),
+                    retry_after_secs: None,
+                })?;
+            if let Err(msg) = check_protocol_version(&req.stage_protocol_version) {
+                return Err(ProtocolError {
+                    code: ERR_PROTOCOL_VERSION_UNSUPPORTED.to_string(),
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+            let participant = {
+                let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "registry poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let _ = reg.touch_session(&req.session_id);
+                reg.get_by_session(&req.session_id)
+                    .cloned()
+                    .ok_or_else(|| ProtocolError {
+                        code: ERR_SESSION_NOT_FOUND.to_string(),
+                        message: "unknown or expired session_id".to_string(),
+                        retry_after_secs: None,
+                    })?
+            };
+            let is_running_moderator_here = ctx
+                .relay_status_provider
+                .as_ref()
+                .and_then(|provider| provider())
+                .map(|st| {
+                    st.running
+                        && st.thread_id.as_deref() == Some(req.thread_id.as_str())
+                        && st.moderator_id.as_deref() == Some(participant.participant_id.as_str())
+                })
+                .unwrap_or(false);
+            if !req.confirm_leave_as_moderator && is_running_moderator_here {
+                return Err(ProtocolError {
+                    code: ERR_MODERATOR_LEAVE_CONFIRMATION_REQUIRED.to_string(),
+                    message: MODERATOR_LEAVE_WARNING.to_string(),
+                    retry_after_secs: None,
+                });
+            }
+
+            let (leave_outcome, snap) = {
+                let mut mem = ctx.membership.lock().map_err(|_| ProtocolError {
+                    code: ERR_INVALID_REQUEST.to_string(),
+                    message: "membership poisoned".to_string(),
+                    retry_after_secs: None,
+                })?;
+                let o = mem.leave_thread_explicit(&req.thread_id, &participant.participant_id);
+                let s = mem.snapshot_for_thread(&req.thread_id);
+                (o, s)
+            };
+
+            let (left, remaining_members) = match leave_outcome {
+                ThreadLeaveOutcome::Left { remaining_members } => {
+                    let _ = ctx.store.append_thread_membership(
+                        &req.thread_id,
+                        &participant.participant_id,
+                        &participant.display_name,
+                        "left",
+                        "self",
+                    );
+                    (ctx.sink)(McpServerEvent::ThreadMembershipChanged(snap));
+                    if remaining_members == 0 {
+                        if let Some(ref stop_fn) = ctx.thread_stop_handler {
+                            stop_fn(
+                                &req.thread_id,
+                                "thread_empty",
+                                "このスレッドの参加者が0名になったため進行を停止しました（履歴は保持され再開可能です）",
+                            );
+                        }
+                    } else if is_running_moderator_here {
+                        if let Some(ref stop_fn) = ctx.thread_stop_handler {
+                            stop_fn(
+                                &req.thread_id,
+                                "moderator_left_thread",
+                                "司会がこのスレッドから退出したため進行を停止しました（別の司会を選んで再開可能です）",
+                            );
+                        }
+                    }
+                    (true, remaining_members)
+                }
+                ThreadLeaveOutcome::NotMember => (false, snap.member_ids.len()),
+            };
+
+            // stop_override 設定後に当該スレッドに紐づく待機ターンだけ解除（会場セッションや別スレッドは維持）
+            ctx.turn_hub.cancel_participant_in_thread(
+                &participant.participant_id,
+                &req.thread_id,
+                "participant_left_thread",
+                "参加者がこのスレッドから退出しました",
+            );
+
+            Ok(json!({
+                "stage_protocol_version": STAGE_PROTOCOL_VERSION,
+                "thread_id": req.thread_id,
+                "participant_id": participant.participant_id,
+                "left": left,
+                "remaining_members": remaining_members,
+                "venue_session_kept": true,
             }))
         }
         "board_retract_post" => {
@@ -3081,6 +3394,19 @@ async fn dispatch_tool_call(
                 result
             };
 
+            // 0. 通常投稿（リレー外）でも追跡済みスレッドの未参加者（観覧のみ）は自動参加させず明示エラーで弾く（Issue #56）
+            if let Ok(mem) = ctx.membership.lock() {
+                if mem.is_thread_tracked(&req.thread_id)
+                    && !mem.is_member(&req.thread_id, &participant.participant_id)
+                {
+                    return Err(ProtocolError {
+                        code: ERR_NOT_THREAD_MEMBER.to_string(),
+                        message: "このスレッドに参加していません（観覧のみ）。発言するには先に board_join_thread でスレッドに参加してください。".to_string(),
+                        retry_after_secs: None,
+                    });
+                }
+            }
+
             // 1. 同一 (thread_id, speaker, idempotency_key) の再送はレート消費前に冪等返却する
             if let Some(ref raw_key) = req.idempotency_key {
                 let trimmed_key = raw_key.trim();
@@ -3178,15 +3504,16 @@ async fn dispatch_tool_call(
                     message: format!("invalid board_read_thread args: {}", e),
                     retry_after_secs: None,
                 })?;
-            {
+            let reader_pid = {
                 let mut reg = ctx.registry.lock().map_err(|_| ProtocolError {
                     code: ERR_INVALID_REQUEST.to_string(),
                     message: "registry poisoned".to_string(),
                     retry_after_secs: None,
                 })?;
                 let _ = reg.touch_session(&req.session_id);
-                let _ = authorize_board_read(&reg, &req.stage_protocol_version, &req.session_id)?;
-            }
+                let p = authorize_board_read(&reg, &req.stage_protocol_version, &req.session_id)?;
+                p.participant_id.clone()
+            };
             let page = ctx
                 .store
                 .read_thread_page_filtered(
@@ -3201,12 +3528,24 @@ async fn dispatch_tool_call(
                     message: e,
                     retry_after_secs: None,
                 })?;
+            let max_seen_res = page
+                .posts
+                .iter()
+                .map(|p| p.res_no)
+                .max()
+                .unwrap_or(page.latest_res_no);
+            let read_cursor = ctx
+                .membership
+                .lock()
+                .map(|mut mem| mem.advance_read_cursor(&reader_pid, &req.thread_id, max_seen_res))
+                .unwrap_or(max_seen_res);
             Ok(json!({
                 "stage_protocol_version": STAGE_PROTOCOL_VERSION,
                 "meta": page.meta,
                 "posts": page.posts,
                 "has_more": page.has_more,
                 "next_cursor": page.next_cursor,
+                "read_cursor": read_cursor,
                 "latest_res_no": page.latest_res_no,
                 "latest_seq": page.latest_seq,
                 "thread_state": page.thread_state,
@@ -3425,7 +3764,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "board_leave",
-            "description": "本人のセッション（session_id）を明示的に退出させ、待機中ターンを即時解除し JSONL に left を記録します（他者の退出は不可・再参加時は board_join と人間再承認が必要）。",
+            "description": "本人のセッション（session_id）を会場全体から明示退出させ、待機中ターンを即時解除し JSONL に left を記録します（他者の退出は不可・再参加時は board_join と人間再承認が必要）。",
             "inputSchema": {
                 "type": "object",
                 "required": ["stage_protocol_version", "session_id"],
@@ -3435,6 +3774,33 @@ fn mcp_tool_definitions() -> Value {
                     "thread_id": { "type": "string", "description": "任意の退出記録先スレッドID（省略時は最新スレッド）" },
                     "reason": { "type": "string", "description": "任意の退出理由（最大120文字・UIには直接表示されません）" },
                     "confirm_leave_as_moderator": { "type": "boolean", "description": "アクティブなリレーの司会本人が退出する場合、必ず人間に確認したうえで true を指定" }
+                }
+            }
+        },
+        {
+            "name": "board_join_thread",
+            "description": "会場に参加済みのセッション（session_id）を指定した未閉会スレッドへ参加させます（明示退出済みスレッドへの再参加にも使用）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "thread_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "board_leave_thread",
+            "description": "会場セッションや別スレッドの参加状態を維持したまま、指定したスレッドからだけ退出します。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["stage_protocol_version", "session_id", "thread_id"],
+                "properties": {
+                    "stage_protocol_version": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "confirm_leave_as_moderator": { "type": "boolean", "description": "進行中スレッドの司会本人が退出する場合、人間に確認のうえ true を指定" }
                 }
             }
         },
@@ -3597,6 +3963,7 @@ mod tests {
                     max_per_window: 2,
                 },
                 demo_mode: false,
+                ..Default::default()
             },
             Arc::new(move |ev| {
                 ev_clone.lock().unwrap().push(ev);
@@ -4270,6 +4637,7 @@ mod tests {
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
                 demo_mode: false,
+                ..Default::default()
             },
             Arc::new(move |ev| {
                 ev_clone.lock().unwrap().push(ev);
@@ -4714,9 +5082,11 @@ mod tests {
         .await;
         assert_eq!(c_tools, 200);
         let tools = tools_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
         assert!(tools.iter().any(|t| t["name"] == "board_join"));
         assert!(tools.iter().any(|t| t["name"] == "board_upload_avatar"));
+        assert!(tools.iter().any(|t| t["name"] == "board_join_thread"));
+        assert!(tools.iter().any(|t| t["name"] == "board_leave_thread"));
         assert!(tools.iter().any(|t| t["name"] == "board_leave"));
 
         let (c_unk, unk_json) = raw_http_call(
@@ -5070,6 +5440,7 @@ mod tests {
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
                 demo_mode: true,
+                ..Default::default()
             },
             Arc::new(move |ev| {
                 events_c.lock().unwrap().push(ev);
@@ -5367,6 +5738,7 @@ mod tests {
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
                 demo_mode: false,
+                ..Default::default()
             },
             Arc::new(|_| {}),
         )
@@ -5843,6 +6215,7 @@ mod tests {
                 presence_ttl_secs: 30,
                 pacer_config: RatePacerConfig::disabled_for_test(),
                 demo_mode: false,
+                ..Default::default()
             },
             Arc::new(move |ev| {
                 if let Ok(mut g) = ev_sink.lock() {
@@ -6082,6 +6455,290 @@ mod tests {
             )
         });
         assert!(has_pushed_audio, "PostAdded should carry validated pushed_audio segments");
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn issue56_multi_thread_membership_read_cursors_leave_thread_and_zero_member_stop() {
+        let dir = temp_dir("mcp_issue56");
+        let store = ConversationStore::new(dir.clone());
+        let t1 = store
+            .create_thread("スレッド1", "stage_relay", vec![], HashMap::new(), 6, json!({}))
+            .unwrap();
+        let t2 = store
+            .create_thread("スレッド2", "stage_relay", vec![], HashMap::new(), 6, json!({}))
+            .unwrap();
+        for i in 1..=2 {
+            store
+                .append_post(NewPostInput {
+                    thread_id: t1.thread_id.clone(),
+                    speaker: "p_seed".to_string(),
+                    speaker_name: "シード".to_string(),
+                    target: None,
+                    reply_to_post_id: None,
+                    mentions: vec![],
+                    body: format!("t1 post {}", i),
+                    raw_text: format!("t1 post {}", i),
+                    voice_snapshot: json!({}),
+                    speech_enabled: false,
+                    prefix_decision: "direct".to_string(),
+                    detected_first_line: String::new(),
+                    round: 1,
+                    idempotency_key: None,
+                    is_demo: false,
+                    source_kind: "direct".to_string(),
+                })
+                .unwrap();
+        }
+
+        let reg = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let membership = Arc::new(Mutex::new(ThreadMembershipStore::new(
+            AutoJoinPolicy::LocalAutoJoin,
+        )));
+        membership.lock().unwrap().ensure_thread_tracked(&t1.thread_id);
+        membership.lock().unwrap().ensure_thread_tracked(&t2.thread_id);
+
+        let stopped_threads: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let stopped_clone = Arc::clone(&stopped_threads);
+        let t1_sel = t1.thread_id.clone();
+
+        let handle = start_mcp_http_server(
+            store.clone(),
+            Arc::clone(&reg),
+            McpServerConfig {
+                preferred_port: 0,
+                membership: Some(Arc::clone(&membership)),
+                selected_thread_provider: Some(Arc::new(move || Some(t1_sel.clone()))),
+                thread_stop_handler: Some(Arc::new(move |tid, reason, _detail| {
+                    stopped_clone
+                        .lock()
+                        .unwrap()
+                        .push((tid.to_string(), reason.to_string()));
+                })),
+                pacer_config: RatePacerConfig {
+                    min_interval: Duration::ZERO,
+                    window: Duration::from_secs(60),
+                    max_per_window: 100,
+                },
+                ..Default::default()
+            },
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let host = format!("127.0.0.1:{}", port);
+        let tok = handle.auth_token().to_string();
+
+        // 1. A が会場入場 → 選択中の未閉会スレッド t1 へ自動参加（t2 には未参加）
+        let (_, join_resp) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "display_name": "エージェントA"
+                    }
+                }
+            })),
+        )
+        .await;
+        let join_data = &join_resp["result"]["structuredContent"];
+        let sid = join_data["session_id"].as_str().unwrap().to_string();
+        let pid = join_data["participant_id"].as_str().unwrap().to_string();
+        assert_eq!(join_data["joined_thread_id"].as_str(), Some(t1.thread_id.as_str()));
+
+        // 投稿権限を承認
+        reg.lock()
+            .unwrap()
+            .update_permissions(
+                &pid,
+                stage_participants::ParticipantPermissions {
+                    can_read: true,
+                    can_post: true,
+                    can_relay: true,
+                    tts_enabled: true,
+                },
+            )
+            .unwrap();
+
+        // 2. t2 未参加のまま自由投稿しようとすると NOT_THREAD_MEMBER で拒否（自動参加しない）
+        let (_, bad_post) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": t2.thread_id,
+                        "body": "未参加投稿"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(bad_post["result"]["isError"], true);
+        assert_eq!(bad_post["result"]["structuredContent"]["code"], ERR_NOT_THREAD_MEMBER);
+        assert!(!membership.lock().unwrap().is_member(&t2.thread_id, &pid));
+
+        // 3. board_join_thread で t2 にも参加 → A は t1 と t2 の両方に所属
+        let (_, join_t2) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_join_thread",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": t2.thread_id
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(join_t2["result"]["isError"], false);
+        assert!(membership.lock().unwrap().is_member(&t1.thread_id, &pid));
+        assert!(membership.lock().unwrap().is_member(&t2.thread_id, &pid));
+
+        // 4. t1 を読んでも t2 の既読位置は変わらない
+        let (_, read_t1) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_read_thread",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": t1.thread_id
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(read_t1["result"]["structuredContent"]["read_cursor"], 2);
+        assert_eq!(membership.lock().unwrap().read_cursor(&pid, &t1.thread_id), 2);
+        assert_eq!(membership.lock().unwrap().read_cursor(&pid, &t2.thread_id), 0);
+
+        // 5. t1 から board_leave_thread で退出（A が最後の1人）→ t1 だけ停止通知され、会場セッションと t2 所属は維持
+        let (_, leave_t1) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_leave_thread",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": t1.thread_id
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(leave_t1["result"]["isError"], false);
+        assert!(reg.lock().unwrap().get_by_session(&sid).is_some(), "venue session must stay alive");
+        assert!(!membership.lock().unwrap().is_member(&t1.thread_id, &pid));
+        assert!(membership.lock().unwrap().is_member(&t2.thread_id, &pid));
+        assert_eq!(
+            stopped_threads.lock().unwrap().as_slice(),
+            &[(t1.thread_id.clone(), "thread_empty".to_string())]
+        );
+
+        // 6. t2 へはそのまま投稿できる
+        let (_, ok_t2_post) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_post",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid,
+                        "thread_id": t2.thread_id,
+                        "body": "スレッド2にはそのまま発言できる"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(ok_t2_post["result"]["isError"], false);
+
+        // 7. 会場全体の board_leave でセッションと t2 の所属も解除される
+        let (_, leave_venue) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &host,
+            None,
+            Some(&tok),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "board_leave",
+                    "arguments": {
+                        "stage_protocol_version": "0.2",
+                        "session_id": sid
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(leave_venue["result"]["isError"], false);
+        assert!(reg.lock().unwrap().get_by_session(&sid).is_none());
+        assert!(!membership.lock().unwrap().is_member(&t2.thread_id, &pid));
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);

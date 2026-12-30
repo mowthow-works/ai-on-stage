@@ -140,6 +140,7 @@ import type {
   StageCapabilitiesResponse,
   StoppedRecord,
   ThreadDetail,
+  ThreadMembershipUiState,
   ThreadSummary,
   TimelineCue,
   UiBridgeInfo,
@@ -198,6 +199,7 @@ interface UiState {
   dataDir: string;
   threads: ThreadSummary[];
   currentThread: ThreadDetail | null;
+  threadMembershipByThread: Record<string, ThreadMembershipUiState>;
   participants: Participant[];
   speechConfig: SpeechConfig;
   speechStatus: SpeechRuntimeStatus;
@@ -381,6 +383,7 @@ const state: UiState = {
   dataDir: "",
   threads: [],
   currentThread: null,
+  threadMembershipByThread: {},
   participants: [],
   speechConfig: { enabled: true, participants: {} },
   speechStatus: { queue_len: 0, max_queue_len: 8 },
@@ -2693,12 +2696,28 @@ function renderParticipantsSidebar(): void {
         + (openingMascotSessions.has(p.participant_id) ? 'disabled' : '')
         + '>セッション画面を開く</button>'
       : "";
+    const currentTid = state.currentThread?.meta.thread_id ?? null;
+    const isClosedThread = state.currentThread?.stopped?.reason === "moderator_closed";
+    const inCurrentThread = isParticipantInCurrentThread(p.participant_id);
+    const threadMembershipBadgeHtml =
+      currentTid && !isClosedThread
+        ? inCurrentThread
+          ? `<span class="perm-badge approved" title="このスレッドの舞台表示と司会指名候補に参加中です">📌 参加中</span>`
+          : `<span class="perm-badge observer" title="会場に接続中ですが、このスレッドは観覧のみ（舞台・指名対象外）です">👁 観覧のみ</span>`
+        : "";
+    const threadToggleBtnHtml =
+      currentTid && !isClosedThread
+        ? inCurrentThread
+          ? `<button type="button" class="btn-mini btn-thread-leave" data-leave-thread="${escapeHtml(p.participant_id)}" title="会場セッションや別スレッドを維持したまま、このスレッドからだけ退出させます">スレッド退出</button>`
+          : `<button type="button" class="btn-mini btn-thread-join" data-join-thread="${escapeHtml(p.participant_id)}" title="このスレッドへ参加させて舞台表示と指名候補に加えます">＋ スレッド参加</button>`
+        : "";
     const kickBtnHtml = `<div class="participant-row-actions">
+      ${threadToggleBtnHtml}
       ${customAvatarBtnsHtml}
       ${wakeButtonHtml}
       ${
         canKick
-          ? `<button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を舞台から強制退出させます（確認あり）">🚪 退出</button>`
+          ? `<button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を会場全体から強制退出させます（確認あり）">🚪 会場退出</button>`
           : ""
       }
     </div>`;
@@ -2719,6 +2738,7 @@ function renderParticipantsSidebar(): void {
           <span class="participant-name" style="color:${escapeHtml(p.manifest.accent_color || "#1e293b")}">${escapeHtml(p.display_name)}</span>
           <span class="voice-chip">${escapeHtml(p.manifest.voice_id || "mio")}</span>
           ${ownerHtml}
+          ${threadMembershipBadgeHtml}
           ${badgeHtml}
         </div>
         ${kickBtnHtml}
@@ -2765,37 +2785,68 @@ function renderParticipantsSidebar(): void {
   renderParticipantHeaderGuides();
 }
 
+function isCurrentThreadClosed(): boolean {
+  return state.currentThread?.stopped?.reason === "moderator_closed";
+}
+
+function getCurrentThreadMembership(): ThreadMembershipUiState | null {
+  const tid = state.currentThread?.meta.thread_id;
+  if (!tid) return null;
+  return state.threadMembershipByThread[tid] ?? null;
+}
+
+function isParticipantInCurrentThread(participantId: string): boolean {
+  if (!state.currentThread) return true;
+  const ms = getCurrentThreadMembership();
+  if (ms) {
+    return ms.tracked ? ms.member_ids.includes(participantId) : false;
+  }
+  return state.currentThread.meta.participants.includes(participantId);
+}
+
 function syncModeratorSelects(preferredId?: string | null): void {
   const prevValue = els.relayFirstSelect.value;
-  const eligible = state.participants.filter(
+  const venueEligible = state.participants.filter(
     (p) => p.permissions.can_relay && p.permissions.can_post && p.presence !== "offline",
   );
+  const hasOpenThread = Boolean(state.currentThread && !isCurrentThreadClosed());
+  const threadEligible = hasOpenThread
+    ? venueEligible.filter((p) => isParticipantInCurrentThread(p.participant_id))
+    : venueEligible;
+  const sidebarEligible =
+    hasOpenThread && !els.topicInput.value.trim() ? threadEligible : venueEligible;
 
-  for (const sel of [els.relayFirstSelect, els.stopBannerModeratorSelect]) {
+  const populateSelect = (sel: HTMLSelectElement, list: Participant[]) => {
     sel.innerHTML = "";
-    for (const p of eligible) {
+    for (const p of list) {
       const opt = document.createElement("option");
       opt.value = p.participant_id;
       opt.textContent = p.display_name;
       sel.appendChild(opt);
     }
-  }
+  };
+  populateSelect(els.relayFirstSelect, sidebarEligible);
+  populateSelect(els.stopBannerModeratorSelect, threadEligible);
 
   const candidates = [
     preferredId ?? null,
     state.currentThread?.meta.moderator_id ?? null,
     prevValue || null,
   ];
-  const resolved =
-    candidates.find((id) => id && eligible.some((p) => p.participant_id === id)) ??
-    eligible[0]?.participant_id ??
+  const resolvedSidebar =
+    candidates.find((id) => id && sidebarEligible.some((p) => p.participant_id === id)) ??
+    sidebarEligible[0]?.participant_id ??
+    "";
+  const resolvedBanner =
+    candidates.find((id) => id && threadEligible.some((p) => p.participant_id === id)) ??
+    threadEligible[0]?.participant_id ??
     "";
 
-  els.relayFirstSelect.value = resolved;
-  els.stopBannerModeratorSelect.value = resolved;
+  els.relayFirstSelect.value = resolvedSidebar;
+  els.stopBannerModeratorSelect.value = resolvedBanner;
   els.relayFirstSelect.disabled = state.moderatorChangeBusy;
-  els.stopBannerModeratorSelect.disabled = state.moderatorChangeBusy || eligible.length === 0;
-  els.btnResumeWithModerator.disabled = state.moderatorChangeBusy || eligible.length === 0;
+  els.stopBannerModeratorSelect.disabled = state.moderatorChangeBusy || threadEligible.length === 0;
+  els.btnResumeWithModerator.disabled = state.moderatorChangeBusy || threadEligible.length === 0;
 }
 
 async function applyModeratorChangeForCurrentThread(nextModeratorId: string): Promise<boolean> {
@@ -3069,7 +3120,12 @@ function syncCardVisualState(card: HTMLElement, p: Participant): void {
 function getEffectiveStageParticipants(): Participant[] {
   if (!state.replay.active || !state.replay.timeline) {
     // D&D 承認待ち中の Push マスコットは承認ボタン押下まで舞台に先行表示しない（旧 Pull 型 D&D と同じ体験）
-    return state.participants.filter((p) => !isPendingPushDndMascot(p));
+    const venueVisible = state.participants.filter((p) => !isPendingPushDndMascot(p));
+    if (!state.currentThread) {
+      return venueVisible;
+    }
+    // Issue #56: スレッド選択時は発言有無を問わず「そのスレッドの参加者」だけを舞台に表示する
+    return venueVisible.filter((p) => isParticipantInCurrentThread(p.participant_id));
   }
   const existing = new Map(state.participants.map((p) => [p.participant_id, p]));
   const list: Participant[] = [];
@@ -3635,22 +3691,44 @@ function renderStage(): void {
     effective.push(p);
   }
   if (effective.length === 0) {
-    if (state.renderedStageKey !== "__empty_onboarding__") {
-      state.renderedStageKey = "__empty_onboarding__";
-      els.stageGrid.innerHTML = `
-        <div class="stage-empty-guide" id="stage-empty-guide" role="status">
-          <div class="stage-empty-title">🎭 舞台へ AI を迎えましょう</div>
-          <div class="stage-empty-step primary">
-            <span class="stage-empty-badge">おすすめ</span>
-            <div>
-              <strong>左の「＋ AI を舞台へ招待する」</strong>（または上部の<strong>「⚙ 設定」→「🔌 AIを招待」</strong>）から参加指示文をコピーして、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
+    const isThreadEmptyWithVenueMembers =
+      state.currentThread !== null && state.participants.length > 0;
+    const emptyKey = isThreadEmptyWithVenueMembers
+      ? "__empty_thread_members__"
+      : "__empty_onboarding__";
+    if (state.renderedStageKey !== emptyKey) {
+      state.renderedStageKey = emptyKey;
+      if (isThreadEmptyWithVenueMembers) {
+        els.stageGrid.innerHTML = `
+          <div class="stage-empty-guide" id="stage-empty-guide" role="status">
+            <div class="stage-empty-title">🎭 このスレッドにはまだ参加者がいません</div>
+            <div class="stage-empty-step primary">
+              <span class="stage-empty-badge">操作ガイド</span>
+              <div>
+                左の参加者カード（<strong>👁 観覧のみ</strong>）から<strong>「＋ スレッド参加」</strong>を押すと、このスレッドの舞台表示と司会・指名候補へ迎えられます。
+              </div>
+            </div>
+            <div class="stage-empty-step secondary">
+              補足：閉会済み・過去のスレッドでは、会場に入室した AI は自動参加せず観覧のみのまま保持されます。
             </div>
           </div>
-          <div class="stage-empty-step secondary">
-            補足：すでに起動している Desktop Mascot を画面へドラッグ＆ドロップするか、上部の<strong>「⚙ 設定」→「🎭 マスコット・MCP」</strong>から接続してください。
+        `;
+      } else {
+        els.stageGrid.innerHTML = `
+          <div class="stage-empty-guide" id="stage-empty-guide" role="status">
+            <div class="stage-empty-title">🎭 舞台へ AI を迎えましょう</div>
+            <div class="stage-empty-step primary">
+              <span class="stage-empty-badge">おすすめ</span>
+              <div>
+                <strong>左の「＋ AI を舞台へ招待する」</strong>（または上部の<strong>「⚙ 設定」→「🔌 AIを招待」</strong>）から参加指示文をコピーして、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
+              </div>
+            </div>
+            <div class="stage-empty-step secondary">
+              補足：すでに起動している Desktop Mascot を画面へドラッグ＆ドロップするか、上部の<strong>「⚙ 設定」→「🎭 マスコット・MCP」</strong>から接続してください。
+            </div>
           </div>
-        </div>
-      `;
+        `;
+      }
     }
     renderSpeechDisplay();
     return;
@@ -4315,7 +4393,16 @@ async function selectThread(threadId: string): Promise<void> {
   }
   showNotice(null);
   showSceneEditError(null);
-  state.currentThread = await invoke<ThreadDetail>("load_thread", { threadId });
+  // Issue #56: 表示スレッドの切替は参加状態を変更せず、参照と選択中スレッド同期のみ行う
+  void invoke("set_selected_thread", { threadId }).catch(() => {});
+  const [detail, membership] = await Promise.all([
+    invoke<ThreadDetail>("load_thread", { threadId }),
+    invoke<ThreadMembershipUiState>("get_thread_membership", { threadId }).catch(() => null),
+  ]);
+  state.currentThread = detail;
+  if (membership) {
+    state.threadMembershipByThread[threadId] = membership;
+  }
   state.logDrawer.autoFollow = true;
   els.btnJumpLatest.classList.add("hidden");
   state.activeSpeechDisplay = null;
@@ -4324,6 +4411,8 @@ async function selectThread(threadId: string): Promise<void> {
   renderSpeechDisplay();
   renderThreadList();
   renderThreadDetail();
+  renderParticipantsSidebar();
+  renderStage();
   syncModeratorSelects(state.currentThread.meta.moderator_id ?? null);
   void refreshCurrentThreadRecordings();
   renderTopbarStatus();
@@ -5469,12 +5558,22 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
     els.topicPremiseInput.value = "";
     els.topicPremiseDetails.open = false;
     state.currentThread = detail;
+    try {
+      const ms = await invoke<ThreadMembershipUiState>("get_thread_membership", {
+        threadId: detail.meta.thread_id,
+      });
+      state.threadMembershipByThread[detail.meta.thread_id] = ms;
+    } catch {
+      // イベント通知でも同期される
+    }
     state.logDrawer.autoFollow = true;
     els.btnJumpLatest.classList.add("hidden");
     state.activeSpeechDisplay = null;
     renderSpeechDisplay();
     await refreshThreads();
     renderThreadDetail();
+    renderParticipantsSidebar();
+    renderStage();
     renderTopbarStatus();
     if (andRelay) {
       await startRelayForCurrentThread();
@@ -5521,6 +5620,10 @@ function bindEvents(): void {
     } catch {
       els.mcpHint.textContent = "クリップボードへのコピーに失敗しました";
     }
+  });
+
+  els.topicInput.addEventListener("input", () => {
+    syncModeratorSelects();
   });
 
   els.btnCopyMcpToken.addEventListener("click", async () => {
@@ -6024,6 +6127,52 @@ function bindEvents(): void {
 
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const joinThreadBtn = target.closest<HTMLButtonElement>("[data-join-thread]");
+    if (joinThreadBtn) {
+      const pid = joinThreadBtn.dataset.joinThread;
+      const tid = state.currentThread?.meta.thread_id;
+      if (!pid || !tid) return;
+      joinThreadBtn.disabled = true;
+      try {
+        const ms = await invoke<ThreadMembershipUiState>("join_thread_participant", {
+          threadId: tid,
+          participantId: pid,
+        });
+        state.threadMembershipByThread[tid] = ms;
+        renderParticipantsSidebar();
+        renderStage();
+        syncModeratorSelects();
+        renderTopbarStatus();
+      } catch (err) {
+        showNotice(`スレッド参加エラー: ${String(err)}`);
+      } finally {
+        joinThreadBtn.disabled = false;
+      }
+      return;
+    }
+    const leaveThreadBtn = target.closest<HTMLButtonElement>("[data-leave-thread]");
+    if (leaveThreadBtn) {
+      const pid = leaveThreadBtn.dataset.leaveThread;
+      const tid = state.currentThread?.meta.thread_id;
+      if (!pid || !tid) return;
+      leaveThreadBtn.disabled = true;
+      try {
+        const ms = await invoke<ThreadMembershipUiState>("leave_thread_participant", {
+          threadId: tid,
+          participantId: pid,
+        });
+        state.threadMembershipByThread[tid] = ms;
+        renderParticipantsSidebar();
+        renderStage();
+        syncModeratorSelects();
+        renderTopbarStatus();
+      } catch (err) {
+        showNotice(`スレッド退出エラー: ${String(err)}`);
+      } finally {
+        leaveThreadBtn.disabled = false;
+      }
+      return;
+    }
     const wakeButton = target.closest<HTMLButtonElement>("[data-open-stalled-session]");
     if (wakeButton) {
       const { participantId, jobId } = wakeButton.dataset;
@@ -8433,6 +8582,18 @@ async function subscribeTauriEvents(): Promise<void> {
       }
     },
   );
+
+  await listen<ThreadMembershipUiState>("stage:thread_membership_changed", (ev) => {
+    const ms = ev.payload;
+    if (!ms || !ms.thread_id) return;
+    state.threadMembershipByThread[ms.thread_id] = ms;
+    if (state.currentThread?.meta.thread_id === ms.thread_id) {
+      renderParticipantsSidebar();
+      renderStage();
+      syncModeratorSelects();
+      renderTopbarStatus();
+    }
+  });
 
   await listen<PostApprovalRequestEvent>("stage:post_approval_requested", (ev) => {
     const req = ev.payload;

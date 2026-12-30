@@ -4,8 +4,14 @@ pub mod discovery;
 pub mod irodori_cpu;
 pub mod irodori_voice_registry;
 pub mod manifest_import;
+pub mod membership;
 pub mod relay;
 pub mod turn_hub;
+
+pub use membership::{
+    AutoJoinPolicy, ThreadJoinOutcome, ThreadLeaveOutcome, ThreadMembershipSnapshot,
+    ThreadMembershipStore,
+};
 
 use chrono::{DateTime, Duration as ChronoDuration, Local};
 use serde::{Deserialize, Serialize};
