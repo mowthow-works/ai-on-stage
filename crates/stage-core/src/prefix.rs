@@ -140,6 +140,39 @@ pub fn normalize_custom_relay_style_prompt(raw: &str) -> Result<Option<String>, 
     Ok(Some(trimmed.to_string()))
 }
 
+pub const DEFAULT_BROADCAST_MAX_POSTS: usize = 20;
+pub const DEFAULT_BROADCAST_MAX_CHARS: usize = 3000;
+pub const MIN_BROADCAST_GUARANTEED_POSTS: usize = 3;
+
+/// ブロードキャスト未読発言を「直近最大 `max_posts` 件 かつ 総文字数 `max_chars` 以内」へ調整する。
+/// 長文発言が続いてトークンが膨張するのを防ぎつつ、最新発言を優先して最低 `MIN_BROADCAST_GUARANTEED_POSTS` 件は保持する。
+pub fn trim_broadcast_snippets_for_prompt(
+    snippets: &[BroadcastPostSnippet],
+    max_posts: usize,
+    max_chars: usize,
+) -> Vec<BroadcastPostSnippet> {
+    if snippets.is_empty() || max_posts == 0 {
+        return Vec::new();
+    }
+    let start_idx = snippets.len().saturating_sub(max_posts);
+    let recent = &snippets[start_idx..];
+    let mut kept_rev: Vec<BroadcastPostSnippet> = Vec::new();
+    let mut used_chars: usize = 0;
+
+    for item in recent.iter().rev() {
+        let item_chars = item.speaker_name.chars().count() + item.body.chars().count() + 16;
+        if kept_rev.len() >= MIN_BROADCAST_GUARANTEED_POSTS
+            && used_chars.saturating_add(item_chars) > max_chars
+        {
+            break;
+        }
+        used_chars = used_chars.saturating_add(item_chars);
+        kept_rev.push(item.clone());
+    }
+    kept_rev.reverse();
+    kept_rev
+}
+
 /// Issue #17（v0.2 Phase 2）司会制＋ブロードキャスト未読まとめ配信用プロンプト生成（既定スタイル版）。
 #[allow(clippy::too_many_arguments)]
 pub fn build_moderated_relay_prompt(
@@ -278,6 +311,9 @@ pub fn build_moderated_relay_prompt_with_style(
                 "\n#{} {}（{}）: {}",
                 p.res_no, p.speaker_name, p.speaker, p.body
             ));
+        }
+        if is_first_for_recipient && is_moderator {
+            s.push_str("\n\n【途中再開の進行ルール】これは途中停止からの再開です。お題を最初から言い直さず、これまでの発言を踏まえて新しい司会として会話の続きを進行してください。");
         }
     }
 
@@ -596,5 +632,41 @@ mod tests {
         assert!(prompt.contains("action: \"close\""));
         assert!(prompt.contains("【お題】\nテストお題"));
         assert!(!prompt.contains("1発言は2〜4文（目安150文字以内）"));
+    }
+
+    #[test]
+    fn resume_moderator_prompt_and_broadcast_char_budget_trimming() {
+        let mut snippets = Vec::new();
+        for i in 1..=10u32 {
+            snippets.push(BroadcastPostSnippet {
+                res_no: i,
+                speaker: format!("p_{}", i),
+                speaker_name: format!("話者{}", i),
+                body: "あ".repeat(1200),
+            });
+        }
+        // 総文字数上限 3000 を超えても最新最低 3 件は必ず保持される
+        let trimmed = trim_broadcast_snippets_for_prompt(&snippets, 20, 3000);
+        assert_eq!(trimmed.len(), MIN_BROADCAST_GUARANTEED_POSTS);
+        assert_eq!(trimmed[0].res_no, 8);
+        assert_eq!(trimmed[2].res_no, 10);
+
+        // 途中再開の司会プロンプトにはお題言い直し防止の案内が含まれる
+        let resume_prompt = build_moderated_relay_prompt_with_style(
+            "ボブ",
+            true,
+            "ボブ",
+            &[("p_alice".to_string(), "アリス".to_string())],
+            "テストお題",
+            &trimmed,
+            true,
+            1,
+            10,
+            20,
+            false,
+            None,
+        );
+        assert!(resume_prompt.contains("【途中再開の進行ルール】"));
+        assert!(resume_prompt.contains("お題を最初から言い直さず"));
     }
 }

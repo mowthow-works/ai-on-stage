@@ -225,6 +225,7 @@ interface UiState {
   pendingKickParticipantId: string | null;
   bulkLeaveConfirmSource: "sidebar" | "banner" | null;
   bulkLeaveBusy: boolean;
+  moderatorChangeBusy: boolean;
   settingsModalOpen: boolean;
   settingsTab: "invite" | "voice" | "advanced" | "prompt" | "recording";
   recordingQuality: RecordingQualityPreset;
@@ -403,6 +404,7 @@ const state: UiState = {
   pendingKickParticipantId: null,
   bulkLeaveConfirmSource: null,
   bulkLeaveBusy: false,
+  moderatorChangeBusy: false,
   settingsModalOpen: false,
   settingsTab: "invite",
   recordingQuality: "standard",
@@ -788,6 +790,9 @@ const els = {
   stopBannerText: document.getElementById("stop-banner-text") as HTMLElement,
   stopBannerCode: document.getElementById("stop-banner-code") as HTMLElement,
   btnCloseStoppedThread: document.getElementById("btn-close-stopped-thread") as HTMLButtonElement,
+  stopBannerResume: document.getElementById("stop-banner-resume") as HTMLElement,
+  stopBannerModeratorSelect: document.getElementById("stop-banner-moderator-select") as HTMLSelectElement,
+  btnResumeWithModerator: document.getElementById("btn-resume-with-moderator") as HTMLButtonElement,
   bulkLeaveSidebarArea: document.getElementById("bulk-leave-sidebar-area") as HTMLElement,
   btnBulkLeaveSidebar: document.getElementById("btn-bulk-leave-sidebar") as HTMLButtonElement,
   bulkLeaveConfirmSidebar: document.getElementById("bulk-leave-confirm-sidebar") as HTMLElement,
@@ -2753,26 +2758,93 @@ function renderParticipantsSidebar(): void {
     els.speakerSelect.value = HUMAN_HOST_PARTICIPANT_ID;
   }
 
-  // 司会（Moderator）セレクト同期（offline の離脱済み司会を除外し、再開時の司会交代をスムーズにする）
-  const prevFirst = els.relayFirstSelect.value;
-  els.relayFirstSelect.innerHTML = "";
-  for (const p of state.participants) {
-    if (!p.permissions.can_relay || !p.permissions.can_post) continue;
-    if (p.presence === "offline") continue;
-    const opt = document.createElement("option");
-    opt.value = p.participant_id;
-    opt.textContent = p.display_name;
-    els.relayFirstSelect.appendChild(opt);
-  }
-  if (
-    prevFirst &&
-    Array.from(els.relayFirstSelect.options).some((o) => o.value === prevFirst)
-  ) {
-    els.relayFirstSelect.value = prevFirst;
-  }
+  // 司会（Moderator）セレクト一元同期（左サイドバー＆停止バナーの両方を常に一致させる）
+  syncModeratorSelects();
   updateStageStatusOnly();
   renderBulkLeaveControls();
   renderParticipantHeaderGuides();
+}
+
+function syncModeratorSelects(preferredId?: string | null): void {
+  const prevValue = els.relayFirstSelect.value;
+  const eligible = state.participants.filter(
+    (p) => p.permissions.can_relay && p.permissions.can_post && p.presence !== "offline",
+  );
+
+  for (const sel of [els.relayFirstSelect, els.stopBannerModeratorSelect]) {
+    sel.innerHTML = "";
+    for (const p of eligible) {
+      const opt = document.createElement("option");
+      opt.value = p.participant_id;
+      opt.textContent = p.display_name;
+      sel.appendChild(opt);
+    }
+  }
+
+  const candidates = [
+    preferredId ?? null,
+    state.currentThread?.meta.moderator_id ?? null,
+    prevValue || null,
+  ];
+  const resolved =
+    candidates.find((id) => id && eligible.some((p) => p.participant_id === id)) ??
+    eligible[0]?.participant_id ??
+    "";
+
+  els.relayFirstSelect.value = resolved;
+  els.stopBannerModeratorSelect.value = resolved;
+  els.relayFirstSelect.disabled = state.moderatorChangeBusy;
+  els.stopBannerModeratorSelect.disabled = state.moderatorChangeBusy || eligible.length === 0;
+  els.btnResumeWithModerator.disabled = state.moderatorChangeBusy || eligible.length === 0;
+}
+
+async function applyModeratorChangeForCurrentThread(nextModeratorId: string): Promise<boolean> {
+  if (!nextModeratorId) return false;
+  // まず両セレクトの表示値を即座に一致させる
+  syncModeratorSelects(nextModeratorId);
+
+  const thread = state.currentThread;
+  const isClosed = thread?.stopped?.reason === "moderator_closed";
+  if (!thread || state.relayStatus.running || isClosed) {
+    updateStageStatusOnly();
+    renderTopbarStatus();
+    return true;
+  }
+  if (thread.meta.moderator_id === nextModeratorId) {
+    updateStageStatusOnly();
+    renderTopbarStatus();
+    return true;
+  }
+  if (state.moderatorChangeBusy) return false;
+
+  state.moderatorChangeBusy = true;
+  syncModeratorSelects(nextModeratorId);
+  try {
+    const updatedDetail = await invoke<ThreadDetail>("change_thread_moderator", {
+      threadId: thread.meta.thread_id,
+      moderatorId: nextModeratorId,
+    });
+    if (state.currentThread?.meta.thread_id === updatedDetail.meta.thread_id) {
+      state.currentThread = updatedDetail;
+    }
+    const modName =
+      updatedDetail.meta.display_names[nextModeratorId] ??
+      state.participants.find((p) => p.participant_id === nextModeratorId)?.display_name ??
+      nextModeratorId;
+    showNotice(`🎙 司会を「${modName}」に変更しました。そのまま「▶ リレー再開」で続きから進行できます。`);
+    renderThreadDetail();
+    renderTopbarStatus();
+    await refreshThreads();
+    return true;
+  } catch (err) {
+    showNotice(`司会を変更できませんでした: ${String(err)}`);
+    syncModeratorSelects(state.currentThread?.meta.moderator_id ?? null);
+    return false;
+  } finally {
+    state.moderatorChangeBusy = false;
+    syncModeratorSelects(state.currentThread?.meta.moderator_id ?? nextModeratorId);
+    updateStageStatusOnly();
+  }
 }
 
 function getBulkLeaveTargetParticipants(): Participant[] {
@@ -3483,9 +3555,17 @@ async function syncCustomAvatarForParticipant(p: Participant): Promise<void> {
   }
 }
 
+function isJoinPreviewRev(rev?: string | null): boolean {
+  return Boolean(rev && (rev === "join_png" || rev.startsWith("join_png#")));
+}
+
 async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
   void syncCustomAvatarForParticipant(p);
   void syncVoicePrefForParticipant(p);
+  // セキュリティ要件（Muse レビュー）：未承認（observer）中はプレビュー画像を含め UI へロード・表示しない
+  if (!p.permissions.can_post && !p.permissions.can_relay) {
+    return;
+  }
   if (!p.manifest.has_avatar_sprites) {
     avatarCutoutManager.clearParticipant(p.participant_id);
     if (state.avatarSprites.delete(p.participant_id)) {
@@ -3507,7 +3587,8 @@ async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
     state.avatarSprites.set(p.participant_id, { revision: rev, sprites });
     state.renderedStageKey = "";
     renderStage();
-    if (activePushDropSummonPid === p.participant_id) {
+    // プレビュー（join_png / join_png#<hash>）到着時は竜巻召喚を継続し、正式セット到着時に 100% 実体化フィニッシュする
+    if (activePushDropSummonPid === p.participant_id && !isJoinPreviewRev(rev)) {
       completePushDropSummonFn?.(p);
     }
     if (sprites.length > 0) {
@@ -3916,6 +3997,28 @@ function renderThreadDetail(): void {
   els.resList.innerHTML = "";
   const participantMap = new Map(state.participants.map((p) => [p.participant_id, p]));
   const speakingPostId = state.speechStatus.speaking_post_id;
+  // 2回目以降の moderator_assigned（途中交代）を after_res_no ごとにマップ化してログへ区切り表示
+  const modEvents = detail.moderator_events ?? [];
+  const modChangesByAfterRes = new Map<number, typeof modEvents>();
+  for (let i = 1; i < modEvents.length; i += 1) {
+    const ev = modEvents[i];
+    const key = ev.after_res_no ?? 0;
+    const list = modChangesByAfterRes.get(key) ?? [];
+    list.push(ev);
+    modChangesByAfterRes.set(key, list);
+  }
+  const appendModDividers = (afterResNo: number) => {
+    const list = modChangesByAfterRes.get(afterResNo);
+    if (!list) return;
+    for (const ev of list) {
+      const div = document.createElement("div");
+      div.className = "moderator-change-divider";
+      const t = ev.created_at ? `（${formatShortTime(ev.created_at)}）` : "";
+      div.textContent = `🎙 司会が「${ev.moderator_name}」に交代しました${t}`;
+      els.resList.appendChild(div);
+    }
+  };
+  appendModDividers(0);
 
   for (const post of detail.posts) {
     const item = document.createElement("article");
@@ -3960,6 +4063,7 @@ function renderThreadDetail(): void {
       ${footHtml}
     `;
     els.resList.appendChild(item);
+    appendModDividers(post.res_no);
   }
 
   renderStopBanner();
@@ -3971,44 +4075,53 @@ function renderThreadDetail(): void {
 
 function renderStopBanner(): void {
   const stopped = state.currentThread?.stopped ?? null;
-  if (!stopped) {
-    const isClosingSpeech =
-      state.relayStatus.running &&
-      (state.relayStatus.phase === "closing_speech" ||
-        state.relayStatus.phase === "closing_grace") &&
-      (!state.relayStatus.thread_id ||
-        state.relayStatus.thread_id === state.currentThread?.meta.thread_id);
-    if (isClosingSpeech) {
-      els.stopBanner.classList.remove("hidden");
-      els.stopBanner.classList.add("moderator-closed");
-      els.btnCloseStoppedThread.classList.add("hidden");
-      if (state.relayStatus.phase === "closing_grace") {
-        els.stopBannerText.textContent = "⏳ 閉会中（まもなく終了します）…";
-        els.stopBannerCode.textContent = "closing_grace";
-        return;
-      }
-      const remaining =
-        (state.speechStatus.speaking_speech_id ? 1 : 0) +
-        Math.max(0, state.speechStatus.queue_len || 0);
-      els.stopBannerText.textContent =
-        remaining > 0
-          ? `⏳ 閉会中（読み上げ完了待ち・残り ${remaining} 件）…`
-          : "⏳ 閉会中（読み上げ完了待ち）…";
-      els.stopBannerCode.textContent = "closing_speech";
+  const isClosingPhase =
+    state.relayStatus.running &&
+    (state.relayStatus.phase === "closing_speech" ||
+      state.relayStatus.phase === "closing_grace") &&
+    (!state.relayStatus.thread_id ||
+      state.relayStatus.thread_id === state.currentThread?.meta.thread_id);
+  if (isClosingPhase) {
+    els.stopBanner.classList.remove("hidden");
+    els.stopBanner.classList.add("moderator-closed");
+    els.stopBannerResume.classList.add("hidden");
+    els.btnCloseStoppedThread.classList.add("hidden");
+    if (state.relayStatus.phase === "closing_grace") {
+      els.stopBannerText.textContent = "⏳ 閉会中（まもなく終了します）…";
+      els.stopBannerCode.textContent = "closing_grace";
       return;
     }
+    const remaining =
+      (state.speechStatus.speaking_speech_id ? 1 : 0) +
+      Math.max(0, state.speechStatus.queue_len || 0);
+    els.stopBannerText.textContent =
+      remaining > 0
+        ? `⏳ 閉会中（読み上げ完了待ち・残り ${remaining} 件）…`
+        : "⏳ 閉会中（読み上げ完了待ち）…";
+    els.stopBannerCode.textContent = "closing_speech";
+    return;
+  }
+  if (!stopped || state.relayStatus.running) {
     els.stopBanner.classList.remove("moderator-closed");
     els.stopBanner.classList.add("hidden");
+    els.stopBannerResume.classList.add("hidden");
     els.btnCloseStoppedThread.classList.add("hidden");
     return;
   }
   els.stopBanner.classList.remove("hidden");
   const isModeratorClosed = stopped.reason === "moderator_closed";
   els.stopBanner.classList.toggle("moderator-closed", isModeratorClosed);
+  els.stopBannerResume.classList.toggle(
+    "hidden",
+    isModeratorClosed || Boolean(state.relayStatus.running),
+  );
   els.btnCloseStoppedThread.classList.toggle(
     "hidden",
     isModeratorClosed || Boolean(state.relayStatus.running)
   );
+  if (!isModeratorClosed) {
+    syncModeratorSelects(state.currentThread?.meta.moderator_id ?? null);
+  }
   if (isModeratorClosed) {
     const remaining =
       (state.speechStatus.speaking_speech_id ? 1 : 0) +
@@ -4211,6 +4324,7 @@ async function selectThread(threadId: string): Promise<void> {
   renderSpeechDisplay();
   renderThreadList();
   renderThreadDetail();
+  syncModeratorSelects(state.currentThread.meta.moderator_id ?? null);
   void refreshCurrentThreadRecordings();
   renderTopbarStatus();
 }
@@ -5311,6 +5425,10 @@ async function startRelayForCurrentThread(): Promise<void> {
           els.relayWaitSpeechCheckbox.checked && els.relayPrefetchCheckbox.checked,
       },
     });
+    if (state.currentThread) {
+      state.currentThread.stopped = null;
+      renderStopBanner();
+    }
     renderTopbarStatus();
   } catch (err) {
     if (stageRecorder.currentMode() === "live") {
@@ -6365,7 +6483,19 @@ function bindEvents(): void {
   });
 
   els.relayFirstSelect.addEventListener("change", () => {
-    updateStageStatusOnly();
+    void applyModeratorChangeForCurrentThread(els.relayFirstSelect.value);
+  });
+
+  els.stopBannerModeratorSelect.addEventListener("change", () => {
+    void applyModeratorChangeForCurrentThread(els.stopBannerModeratorSelect.value);
+  });
+
+  els.btnResumeWithModerator.addEventListener("click", async () => {
+    const nextModId = els.stopBannerModeratorSelect.value || els.relayFirstSelect.value;
+    if (!nextModId || els.btnResumeWithModerator.disabled) return;
+    const ok = await applyModeratorChangeForCurrentThread(nextModId);
+    if (!ok) return;
+    await startRelayForCurrentThread();
   });
 
   els.relayMaxRounds.addEventListener("input", () => {
@@ -7157,17 +7287,19 @@ function bindEvents(): void {
         const existing = state.participants.find(
           (p) => p.participant_id === req.participant_id,
         );
-        if (
-          existing?.manifest.has_avatar_sprites ||
-          state.avatarSprites.has(req.participant_id)
-        ) {
-          // 既に立ち絵キャッシュ済みなら短い演出後に 100% 実体化で完了
+        const existingRev = existing?.manifest.avatar_revision ?? null;
+        const cachedEntry = state.avatarSprites.get(req.participant_id);
+        const hasFullSprites =
+          (Boolean(existing?.manifest.has_avatar_sprites) && !isJoinPreviewRev(existingRev)) ||
+          (Boolean(cachedEntry) && !isJoinPreviewRev(cachedEntry!.revision));
+        if (hasFullSprites) {
+          // 既に正式立ち絵セットがキャッシュ済みなら短い演出後に 100% 実体化で完了
           const remain = Math.max(200, 900 - (Date.now() - activePushDropSummonStartedAt));
           pushDropSummonSafetyTimer = window.setTimeout(() => {
             finishPushDropSummon(req.display_name, req.participant_id);
           }, remain);
         } else {
-          // 立ち絵アップロード完了イベント待ち（最大 20 秒の安全フォールバック）
+          // プレビュー表示＋竜巻演出を続けながら正式 18 枚アップロード完了を待機（最大 20 秒）
           pushDropSummonSafetyTimer = window.setTimeout(() => {
             finishPushDropSummon(req.display_name, req.participant_id);
           }, 20_000);

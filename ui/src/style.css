@@ -1532,6 +1532,35 @@ body.edit-mode .log-drawer-head {
   background: #fef2f2;
   border: 1px solid #fecaca;
   color: #991b1b;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.stop-banner-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stop-banner-header #stop-banner-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.stop-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stop-banner-actions button {
+  white-space: nowrap;
 }
 
 .notice-banner {
@@ -3524,6 +3553,43 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 .stop-banner .kick-confirm-bar {
   width: 100%;
   margin-top: 6px;
+}
+
+.stop-banner-resume {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stop-banner-mod-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.stop-banner-mod-label select {
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+}
+
+.moderator-change-divider {
+  margin: 8px 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #3730a3;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
 }
 
 /* 右下非破壊入室ポップアップ（権限プリセット＋詳細トグル・設定モーダルより前面に表示） */

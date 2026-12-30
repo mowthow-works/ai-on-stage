@@ -1919,6 +1919,7 @@ async fn dispatch_tool_call(
             };
 
             // 検証済み静止画アバターを neutral/closed スプライトとして安全キャッシュへ保存
+            // （avatar_revision も併用された場合はプレビュー表示用 join_png を先行保存しつつ正式セット送信を要求）
             if let Some(b64) = validated_avatar_b64 {
                 let saved = ctx
                     .avatar_cache
@@ -1944,6 +1945,9 @@ async fn dispatch_tool_call(
                         participant = u;
                         resp.has_avatar_sprites = true;
                     }
+                }
+                if requested_avatar_revision.is_some() {
+                    resp.avatar_needed = true;
                 }
             } else if let Some(ref req_rev) = requested_avatar_revision {
                 let cached_match = ctx
@@ -2737,18 +2741,31 @@ async fn dispatch_tool_call(
                         retry_after_secs: None,
                     });
                 }
-                // セキュリティ要件：承認済みセッション中の無断差し替えを revision 固定で防止
+                // セキュリティ要件：承認済みセッション中の無断差し替えを revision 固定で防止。
+                // ただし初回プレビュー（"join_png" / "join_png#<hash>"）から正式セットへのアップグレードは
+                // レジストリロック内で原子的に 1 回のみ許可し、直ちに新 revision で固定する（同時二重呼び出し防止）。
+                let is_join_preview = |rev: &str| rev == "join_png" || rev.starts_with("join_png#");
                 if let Some(ref locked_rev) = p.manifest.avatar_revision {
                     if !locked_rev.is_empty() && locked_rev != trimmed_rev {
-                        return Err(ProtocolError {
-                            code: ERR_FORBIDDEN.to_string(),
-                            message: format!(
-                                "承認済みセッション中のアバター無断差し替えはできません（現在の revision: {}）",
-                                locked_rev
-                            ),
-                            retry_after_secs: None,
-                        });
+                        if is_join_preview(locked_rev) && !is_join_preview(trimmed_rev) {
+                            let _ = reg.update_manifest(&p.participant_id, |m| {
+                                m.avatar_revision = Some(trimmed_rev.to_string());
+                            });
+                        } else {
+                            return Err(ProtocolError {
+                                code: ERR_FORBIDDEN.to_string(),
+                                message: format!(
+                                    "承認済みセッション中のアバター無断差し替えはできません（現在の revision: {}）",
+                                    locked_rev
+                                ),
+                                retry_after_secs: None,
+                            });
+                        }
                     }
+                } else {
+                    let _ = reg.update_manifest(&p.participant_id, |m| {
+                        m.avatar_revision = Some(trimmed_rev.to_string());
+                    });
                 }
                 p
             };
@@ -5840,7 +5857,17 @@ mod tests {
         let host = format!("127.0.0.1:{}", port);
         let tok = handle.info.auth_token.clone();
 
-        // 1. avatar_revision 付き board_join -> observer 登録 & avatar_needed = true
+        // 最小限の有効 PNG (32x32 IHDR) を生成
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR length & type
+        ];
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let png_b64 = stage_participants::avatar_cache::encode_base64(&png);
+
+        // 1. プレビュー avatar_base64（join_png#<hash>）＋ avatar_revision 付き board_join -> observer 登録 & avatar_needed = true
         let (_, join_res) = raw_http_call(
             port,
             "POST",
@@ -5858,6 +5885,7 @@ mod tests {
                         "stage_protocol_version": "0.2",
                         "display_name": "Pushラッキー",
                         "client_kind": "mascot",
+                        "avatar_base64": png_b64,
                         "avatar_revision": "rev_v1"
                     }
                 }
@@ -5868,17 +5896,8 @@ mod tests {
         let sid = join_sc["session_id"].as_str().unwrap().to_string();
         let pid = join_sc["participant_id"].as_str().unwrap().to_string();
         assert_eq!(join_sc["role"], "observer");
+        assert_eq!(join_sc["has_avatar_sprites"], true);
         assert_eq!(join_sc["avatar_needed"], true);
-
-        // 最小限の有効 PNG (32x32 IHDR) を生成
-        let mut png = vec![
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
-            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR length & type
-        ];
-        png.extend_from_slice(&32u32.to_be_bytes());
-        png.extend_from_slice(&32u32.to_be_bytes());
-        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        let png_b64 = stage_participants::avatar_cache::encode_base64(&png);
 
         // 2. observer（未承認）中の board_upload_avatar は ERR_FORBIDDEN で拒否
         let (_, unapproved_up) = raw_http_call(

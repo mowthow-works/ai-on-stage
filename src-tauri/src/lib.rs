@@ -732,6 +732,71 @@ async fn accept_drop_join(
     .await
 }
 
+fn change_thread_moderator_inner(
+    relay_running: bool,
+    store: &ConversationStore,
+    registry: &Arc<Mutex<ParticipantRegistry>>,
+    adapters: &Arc<Mutex<AdapterStore>>,
+    thread_id: &str,
+    moderator_id: &str,
+) -> Result<ThreadDetail, String> {
+    if relay_running {
+        return Err("リレー会話の進行中は司会を変更できません。先に停止してください。".to_string());
+    }
+    let detail = store.load_thread(thread_id)?;
+    if detail
+        .stopped
+        .as_ref()
+        .map(|s| s.reason.as_str() == stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED)
+        .unwrap_or(false)
+    {
+        return Err("すでに閉会済みのスレッドでは司会を変更できません。".to_string());
+    }
+    let target = {
+        let reg = registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let adp = adapters
+            .lock()
+            .map_err(|_| "adapters lock poisoned".to_string())?;
+        let p = reg
+            .get(moderator_id)
+            .cloned()
+            .ok_or_else(|| "指定された参加者が舞台に見つかりません。".to_string())?;
+        if !p.permissions.can_relay
+            || !p.permissions.can_post
+            || p.presence == PresenceState::Offline
+            || !adp.has_adapter(&p.participant_id)
+        {
+            return Err(format!(
+                "「{}」は現在司会に設定できません（オンライン・投稿/リレー許可・接続済みが必要です）。",
+                p.display_name
+            ));
+        }
+        p
+    };
+    if detail.meta.moderator_id.as_deref() != Some(target.participant_id.as_str()) {
+        store.append_moderator_assigned(thread_id, &target.participant_id, &target.display_name)?;
+    }
+    store.load_thread(thread_id)
+}
+
+#[tauri::command]
+fn change_thread_moderator(
+    state: State<'_, AppState>,
+    thread_id: String,
+    moderator_id: String,
+) -> Result<ThreadDetail, String> {
+    change_thread_moderator_inner(
+        state.relay.is_running(),
+        &state.store,
+        &state.registry,
+        &state.adapters,
+        &thread_id,
+        &moderator_id,
+    )
+}
+
 #[tauri::command]
 fn close_stopped_thread(
     state: State<'_, AppState>,
@@ -5435,6 +5500,7 @@ pub fn run() {
             stalled_mascot_sessions,
             open_stalled_mascot_session,
             accept_drop_join,
+            change_thread_moderator,
             close_stopped_thread,
             get_initial_state,
             get_bridge_setup_info,
@@ -5932,6 +5998,94 @@ mod tests {
         assert_eq!(filtered[0].recording_id, "rec_ok");
         assert!(filtered[0].stream_url.ends_with("/video/rec_ok"));
         assert!(filter_thread_recordings(&loaded, "th_other").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_thread_moderator_enforces_guards_and_appends_without_duplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_mod_chg_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = ConversationStore::new(dir.clone());
+        let reg = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let adp = Arc::new(Mutex::new(AdapterStore::new()));
+
+        let (alice_id, bob_id, off_id) = {
+            let mut r = reg.lock().unwrap();
+            let mut a = adp.lock().unwrap();
+            let alice = r.register_local_participant("p_alice", "アリス", ParticipantManifest::default());
+            let bob = r.register_local_participant("p_bob", "ボブ", ParticipantManifest::default());
+            let off = r.register_local_participant("p_off", "オフライン", ParticipantManifest::default());
+            let _ = r.update_presence(&off.participant_id, PresenceState::Offline);
+            a.insert(
+                alice.participant_id.clone(),
+                ParticipantAdapter::PullTurn(stage_participants::adapter::PullTurnAdapter {
+                    participant_id: alice.participant_id.clone(),
+                    display_name: alice.display_name.clone(),
+                    mascot_enhancement: None,
+                }),
+            );
+            a.insert(
+                bob.participant_id.clone(),
+                ParticipantAdapter::PullTurn(stage_participants::adapter::PullTurnAdapter {
+                    participant_id: bob.participant_id.clone(),
+                    display_name: bob.display_name.clone(),
+                    mascot_enhancement: None,
+                }),
+            );
+            a.insert(
+                off.participant_id.clone(),
+                ParticipantAdapter::PullTurn(stage_participants::adapter::PullTurnAdapter {
+                    participant_id: off.participant_id.clone(),
+                    display_name: off.display_name.clone(),
+                    mascot_enhancement: None,
+                }),
+            );
+            (alice.participant_id, bob.participant_id, off.participant_id)
+        };
+
+        let meta = store
+            .create_thread("司会変更テスト", "stage_relay", vec![alice_id.clone()], HashMap::new(), 10, json!({}))
+            .unwrap();
+        store.append_moderator_assigned(&meta.thread_id, &alice_id, "アリス").unwrap();
+        store
+            .append_stopped(
+                &meta.thread_id,
+                stage_core::stop_reason::StopReason::HumanStop,
+                Some("user_stopped"),
+                false,
+                "停止",
+                1,
+            )
+            .unwrap();
+
+        // 1. 進行中は拒否
+        assert!(change_thread_moderator_inner(true, &store, &reg, &adp, &meta.thread_id, &bob_id).is_err());
+
+        // 2. オフライン参加者は拒否
+        assert!(change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &off_id).is_err());
+
+        // 3. 停止中にボブへ変更成功＆再実行しても重複記録しない
+        let d1 = change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &bob_id).unwrap();
+        assert_eq!(d1.meta.moderator_id.as_deref(), Some(bob_id.as_str()));
+        assert_eq!(d1.moderator_events.len(), 2);
+        let d2 = change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &bob_id).unwrap();
+        assert_eq!(d2.moderator_events.len(), 2);
+
+        // 4. 閉会済み（moderator_closed）は拒否
+        store
+            .append_stopped(
+                &meta.thread_id,
+                stage_core::stop_reason::StopReason::ModeratorClosed,
+                Some("human_closed_after_stop"),
+                false,
+                "閉会",
+                1,
+            )
+            .unwrap();
+        assert!(change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &alice_id).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
