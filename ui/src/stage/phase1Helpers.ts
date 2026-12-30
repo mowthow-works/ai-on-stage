@@ -1,4 +1,4 @@
-import type { Participant, ParticipantPermissions } from "../types/stage";
+import type { Participant, ParticipantPermissions, ThreadSummary } from "../types/stage";
 
 export const DEFAULT_RELAY_MAX_ROUNDS = 20;
 export const MIN_RELAY_MAX_ROUNDS = 1;
@@ -103,4 +103,76 @@ export function buildJoinPresetPermissions(
     can_relay: false,
     tts_enabled: true,
   };
+}
+
+export type LobbyThreadStatusKind = "running" | "stopped" | "open" | "closed";
+
+export interface LobbyThreadStatusBadge {
+  kind: LobbyThreadStatusKind;
+  label: string;
+  priority: number;
+}
+
+/**
+ * Issue #57: ロビーおよびスレッド一覧で表示する進行状態バッジを判定する。
+ */
+export function resolveLobbyThreadStatus(
+  thread: Pick<ThreadSummary, "thread_id" | "running" | "stop_reason">,
+  activeRelayThreadId: string | null,
+  relayRunning: boolean,
+): LobbyThreadStatusBadge {
+  const isRunning =
+    Boolean(thread.running) ||
+    (relayRunning && Boolean(activeRelayThreadId) && activeRelayThreadId === thread.thread_id);
+  if (isRunning) {
+    return { kind: "running", label: "🟢 進行中", priority: 0 };
+  }
+  if (thread.stop_reason === "moderator_closed") {
+    return { kind: "closed", label: "🏁 閉会済", priority: 3 };
+  }
+  if (thread.stop_reason) {
+    return { kind: "stopped", label: "⏸ 停止中", priority: 1 };
+  }
+  return { kind: "open", label: "💬 待機中", priority: 2 };
+}
+
+/**
+ * Issue #57: ロビーの状況カード用に、進行中→停止中→待機中→閉会済の順（同順位は新しい順）で並べる。
+ */
+export function sortThreadsForLobby(
+  threads: ThreadSummary[],
+  activeRelayThreadId: string | null,
+  relayRunning: boolean,
+): ThreadSummary[] {
+  return [...threads].sort((a, b) => {
+    const pa = resolveLobbyThreadStatus(a, activeRelayThreadId, relayRunning).priority;
+    const pb = resolveLobbyThreadStatus(b, activeRelayThreadId, relayRunning).priority;
+    if (pa !== pb) return pa - pb;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
+export interface ArrivalFxTriggerCheck {
+  isPendingPushDnd: boolean;
+  clientKind: string;
+  isOnCurrentStage: boolean;
+  alreadyPlayed: boolean;
+  isNewlyJoined: boolean;
+  canPost: boolean;
+  hasActiveDropSummon: boolean;
+}
+
+/**
+ * Issue #57: 登場シーケンス（竜巻＋実体化）の空振りを防ぐため、
+ * 現在表示中の舞台（ロビーまたは登壇中スレッド）に実際に表示される参加者のみ発火許可する。
+ */
+export function shouldTriggerArrivalFxOnCurrentStage(
+  input: ArrivalFxTriggerCheck,
+): boolean {
+  if (input.isPendingPushDnd) return false;
+  if (input.clientKind === "local_demo") return false;
+  if (!input.isOnCurrentStage) return false;
+  if (input.alreadyPlayed) return false;
+  if (input.hasActiveDropSummon) return false;
+  return input.isNewlyJoined || (input.clientKind === "mascot" && input.canPost);
 }

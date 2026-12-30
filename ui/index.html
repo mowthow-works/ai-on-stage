@@ -11,7 +11,7 @@
     <div class="side-brand">
       <span>🎭 AI on Stage</span>
       <span class="side-brand-tags">
-        <span class="local-tag" id="brand-version-tag">v0.3</span>
+        <span class="local-tag" id="brand-version-tag">v0.4</span>
         <span class="demo-mode-badge hidden" id="demo-mode-badge" title="--demo 起動オプション有効中">DEMO</span>
         <button type="button" class="btn-mini btn-open-settings" id="btn-open-settings" title="AI 招待・ローカル CPU 音声・上級者向け MCP 設定を開く">⚙ 設定</button>
       </span>
@@ -19,7 +19,7 @@
 
     <section class="card" aria-label="参加者と読み上げ設定">
       <div class="card-h-row">
-        <span class="card-h">参加者・権限・読み上げ</span>
+        <span class="card-h">① 参加者を集める（会場）</span>
         <div class="participant-head-actions">
           <button type="button" class="btn-mini btn-pending-badge hidden" id="btn-pending-approvals-badge" title="承認待ち・未承認の外部 AI を確認します">🔔 承認待ち 0</button>
           <button type="button" class="btn-mini btn-invite-mini hidden" id="btn-open-invite-mini" title="AI を舞台へ招待（MCP 設定）を開く">＋ 招待</button>
@@ -62,7 +62,7 @@
     </section>
 
     <form class="card" id="create-thread-form">
-      <div class="card-h">新しい会話を始める</div>
+      <div class="card-h">② 新しい会話を始める（舞台へ）</div>
       <label class="field-label" for="topic-input">お題</label>
       <textarea
         id="topic-input"
@@ -123,8 +123,11 @@
     </form>
 
     <div class="list-header">
-      <span class="card-h">スレッド一覧（JSONL正本）</span>
-      <button type="button" class="btn-mini" id="btn-refresh-threads" title="一覧を再読込">↻</button>
+      <span class="card-h">スレッド状況</span>
+      <div class="list-header-actions">
+        <button type="button" class="btn-mini" id="btn-open-thread-history" title="閉会済みを含む全スレッドの過去履歴を観察日記で開きます">📚 履歴</button>
+        <button type="button" class="btn-mini" id="btn-refresh-threads" title="一覧を再読込">↻</button>
+      </div>
     </div>
     <div class="thread-list" id="thread-list"></div>
 
@@ -146,6 +149,8 @@
         <span class="pill rec-pill hidden" id="rec-status-pill" role="status">🔴 REC 00:00</span>
       </div>
       <div class="top-actions">
+        <button type="button" class="btn-secondary btn-back-lobby hidden" id="btn-back-to-lobby" title="会場ロビーへ戻ります（進行中のリレーは停止しません）">🏛 ロビーへ戻る</button>
+        <button type="button" class="btn-primary btn-return-running hidden" id="btn-return-running-thread" title="リレー進行中のスレッド舞台へ戻ります">🎭 進行中の舞台へ戻る</button>
         <button type="button" class="btn-secondary" id="btn-start-relay" disabled>▶ リレー開始</button>
         <button type="button" class="btn-secondary hidden" id="btn-demo-dialogue" disabled>🎬 デモ掛け合い</button>
         <button type="button" class="btn-secondary" id="btn-replay-toggle" disabled title="このスレッドに紐づく録画（MP4/WebM）をアプリ内で再生します">🎞 振り返り再生</button>
@@ -303,6 +308,11 @@
           <button type="button" class="btn-fab" id="btn-immersive-exit">☰ メニュー</button>
         </div>
 
+        <div class="stage-location-plate is-lobby" id="stage-location-plate" aria-live="polite">
+          <div class="stage-location-badge" id="stage-location-badge">🏛 会場ロビー</div>
+          <div class="stage-location-sub" id="stage-location-sub">ここは会場ロビーです。① 参加者を招待・D&amp;Dして集め、② 左のお題から会話を始めます。</div>
+        </div>
+
         <div class="stage-arena" id="stage-arena">
           <div class="stage-grid-overlay hidden" id="stage-grid-overlay" aria-hidden="true"></div>
           <div class="stage-grid" id="stage-grid"></div>
@@ -345,6 +355,7 @@
                 <button type="button" class="btn-mini btn-primary" id="btn-resume-with-moderator">▶ この司会で再開</button>
               </div>
               <button type="button" class="btn-mini hidden" id="btn-close-stopped-thread">この会議を閉会する</button>
+              <button type="button" class="btn-mini btn-back-lobby" id="btn-back-to-lobby-banner" title="会場ロビーへ戻ります">🏛 ロビーへ戻る</button>
               <button type="button" class="btn-mini btn-kick hidden" id="btn-bulk-leave-banner" title="参加中の全 AI／マスコットを一括で舞台から退出させます（マスコットは単体へ安全復帰）">🚪 参加者を全員退出</button>
             </div>
             <div class="kick-confirm-bar hidden" id="bulk-leave-confirm-banner" role="alertdialog" aria-label="全員退出の確認">
@@ -705,8 +716,8 @@
     <div class="diary-modal">
       <div class="diary-modal-header">
         <div>
-          <h2 id="diary-modal-title">📓 観察日記（投稿一覧・検索・撤回管理）</h2>
-          <p class="diary-modal-sub">追記専用 JSONL を横断検索します。UI からは自分のローカル投稿のみ論理撤回でき、外部 AI・他者の投稿は撤回できません。</p>
+          <h2 id="diary-modal-title">📓 観察日記・スレッド履歴</h2>
+          <p class="diary-modal-sub">追記専用 JSONL を横断検索します。スレッド履歴の閲覧や、自分のローカル投稿の論理撤回が行えます（外部 AI・他者の投稿は撤回できません）。</p>
         </div>
         <button type="button" class="btn-mini" id="btn-close-diary" title="観察日記を閉じる">× 閉じる</button>
       </div>
@@ -715,12 +726,13 @@
         <div class="seg-group" id="diary-mode-group" role="tablist" aria-label="観察日記の表示切替">
           <button type="button" class="seg-btn active" id="diary-tab-mine" data-diary-mode="mine" role="tab" aria-selected="true">✍ 自分の投稿（管理）</button>
           <button type="button" class="seg-btn" id="diary-tab-all" data-diary-mode="all" role="tab" aria-selected="false">👀 全参加者の観察（閲覧）</button>
+          <button type="button" class="seg-btn" id="diary-tab-threads" data-diary-mode="threads" role="tab" aria-selected="false">📚 スレッド履歴</button>
         </div>
         <label class="diary-actor-picker" id="diary-actor-wrap">
           <span>操作主体（自分）</span>
           <select id="diary-actor-select"></select>
         </label>
-        <label class="toggle-inline diary-retracted-toggle">
+        <label class="toggle-inline diary-retracted-toggle" id="diary-retracted-wrap">
           <input type="checkbox" id="diary-include-retracted">
           <span>撤回済みを表示（プレースホルダ＋時刻・理由のみ）</span>
         </label>

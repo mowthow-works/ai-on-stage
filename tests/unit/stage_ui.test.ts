@@ -5,6 +5,7 @@ import {
   canRetractDiaryItem,
   computeDiaryDateRange,
   formatDiarySummaryText,
+  groupDiaryParticipantsByName,
 } from "../../ui/src/diary/helpers";
 import {
   computeVoiceWaveHeights,
@@ -21,7 +22,10 @@ import {
   DEFAULT_RELAY_MAX_ROUNDS,
   MAX_RELAY_MAX_ROUNDS,
   resolveCreateThreadActionState,
+  resolveLobbyThreadStatus,
   resolveParticipantVisualState,
+  shouldTriggerArrivalFxOnCurrentStage,
+  sortThreadsForLobby,
 } from "../../ui/src/stage/phase1Helpers";
 import {
   filterManualComposerParticipants,
@@ -1159,5 +1163,150 @@ describe("normalizeDispatchSegments (pushed_audio)", () => {
     expect(normalized[0].text).toBe("やっほー！");
     expect(normalized[0].audio_base64).toBe("UklGRiQAAABXQVZFZm10IBAAAAABAAEA");
     expect(normalized[1].audio_base64).toBeUndefined();
+  });
+});
+
+describe("Issue #57 Venue Lobby helpers and arrival FX guard", () => {
+  it("classifies and sorts threads for lobby cards: running -> stopped -> open -> closed", () => {
+    const base = {
+      mode: "moderated",
+      topic: "t",
+      max_rounds: 20,
+      post_count: 2,
+      completed_rounds: 1,
+      running: false,
+      member_count: 2,
+    };
+    const closed = {
+      ...base,
+      thread_id: "t_closed",
+      title: "閉会済",
+      stop_reason: "moderator_closed",
+      created_at: "2026-12-30T16:50:00+09:00",
+    };
+    const open = {
+      ...base,
+      thread_id: "t_open",
+      title: "待機中",
+      stop_reason: null,
+      created_at: "2026-12-30T16:40:00+09:00",
+    };
+    const stopped = {
+      ...base,
+      thread_id: "t_stopped",
+      title: "停止中",
+      stop_reason: "human_stop",
+      created_at: "2026-12-30T16:30:00+09:00",
+    };
+    const running = {
+      ...base,
+      thread_id: "t_running",
+      title: "進行中",
+      stop_reason: null,
+      created_at: "2026-12-30T16:20:00+09:00",
+    };
+
+    expect(resolveLobbyThreadStatus(running, "t_running", true).kind).toBe("running");
+    expect(resolveLobbyThreadStatus(stopped, "t_running", true).kind).toBe("stopped");
+    expect(resolveLobbyThreadStatus(open, "t_running", true).kind).toBe("open");
+    expect(resolveLobbyThreadStatus(closed, "t_running", true).kind).toBe("closed");
+
+    const sorted = sortThreadsForLobby([closed, open, stopped, running], "t_running", true);
+    expect(sorted.map((t) => t.thread_id)).toEqual([
+      "t_running",
+      "t_stopped",
+      "t_open",
+      "t_closed",
+    ]);
+  });
+
+  it("blocks arrival FX when participant is not visible on the current stage (prevents empty-fire on closed threads)", () => {
+    // 閉会済み過去スレッド閲覧中の入室は舞台非表示のため演出を発火しない
+    expect(
+      shouldTriggerArrivalFxOnCurrentStage({
+        isPendingPushDnd: false,
+        clientKind: "mascot",
+        isOnCurrentStage: false,
+        alreadyPlayed: false,
+        isNewlyJoined: true,
+        canPost: true,
+        hasActiveDropSummon: false,
+      }),
+    ).toBe(false);
+
+    // ロビーまたは登壇中スレッドに表示される場合は発火する
+    expect(
+      shouldTriggerArrivalFxOnCurrentStage({
+        isPendingPushDnd: false,
+        clientKind: "mascot",
+        isOnCurrentStage: true,
+        alreadyPlayed: false,
+        isNewlyJoined: false,
+        canPost: true,
+        hasActiveDropSummon: false,
+      }),
+    ).toBe(true);
+
+    // 既に再生済みまたは D&D 召喚中は二重発火しない
+    expect(
+      shouldTriggerArrivalFxOnCurrentStage({
+        isPendingPushDnd: false,
+        clientKind: "agent",
+        isOnCurrentStage: true,
+        alreadyPlayed: true,
+        isNewlyJoined: true,
+        canPost: true,
+        hasActiveDropSummon: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldTriggerArrivalFxOnCurrentStage({
+        isPendingPushDnd: false,
+        clientKind: "mascot",
+        isOnCurrentStage: true,
+        alreadyPlayed: false,
+        isNewlyJoined: true,
+        canPost: true,
+        hasActiveDropSummon: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("groups duplicate session participant_ids by display_name for diary viewer filter", () => {
+    const grouped = groupDiaryParticipantsByName([
+      {
+        participant_id: "p_lucky_1",
+        display_name: "ラッキー",
+        active_post_count: 11,
+        retracted_post_count: 1,
+        can_retract_from_ui: false,
+      },
+      {
+        participant_id: "p_lucky_2",
+        display_name: "ラッキー",
+        active_post_count: 10,
+        retracted_post_count: 0,
+        can_retract_from_ui: false,
+      },
+      {
+        participant_id: "p_human",
+        display_name: "あなた",
+        active_post_count: 18,
+        retracted_post_count: 0,
+        can_retract_from_ui: true,
+      },
+      {
+        participant_id: "p_megane_1",
+        display_name: "メガネ秘書",
+        active_post_count: 9,
+        retracted_post_count: 0,
+        can_retract_from_ui: false,
+      },
+    ]);
+    expect(grouped).toEqual([
+      { display_name: "ラッキー", active_count: 21, retracted_count: 1, total_count: 22 },
+      { display_name: "あなた", active_count: 18, retracted_count: 0, total_count: 18 },
+      { display_name: "メガネ秘書", active_count: 9, retracted_count: 0, total_count: 9 },
+    ]);
   });
 });

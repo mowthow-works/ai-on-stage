@@ -10,6 +10,7 @@ import {
   formatDiaryDateTime,
   formatDiarySourceLabel,
   formatDiarySummaryText,
+  groupDiaryParticipantsByName,
   type DiaryDatePreset,
   type DiaryViewMode,
 } from "./diary/helpers";
@@ -24,7 +25,10 @@ import {
   clampRelayMaxRounds,
   DEFAULT_RELAY_MAX_ROUNDS,
   resolveCreateThreadActionState,
+  resolveLobbyThreadStatus,
   resolveParticipantVisualState,
+  shouldTriggerArrivalFxOnCurrentStage,
+  sortThreadsForLobby,
   type AvatarVisualState,
 } from "./stage/phase1Helpers";
 import {
@@ -140,6 +144,7 @@ import type {
   StageCapabilitiesResponse,
   StoppedRecord,
   ThreadDetail,
+  ThreadMembershipUiState,
   ThreadSummary,
   TimelineCue,
   UiBridgeInfo,
@@ -198,6 +203,7 @@ interface UiState {
   dataDir: string;
   threads: ThreadSummary[];
   currentThread: ThreadDetail | null;
+  threadMembershipByThread: Record<string, ThreadMembershipUiState>;
   participants: Participant[];
   speechConfig: SpeechConfig;
   speechStatus: SpeechRuntimeStatus;
@@ -381,6 +387,7 @@ const state: UiState = {
   dataDir: "",
   threads: [],
   currentThread: null,
+  threadMembershipByThread: {},
   participants: [],
   speechConfig: { enabled: true, participants: {} },
   speechStatus: { queue_len: 0, max_queue_len: 8 },
@@ -455,13 +462,15 @@ const state: UiState = {
   savedSceneLayouts: {},
   liveScene: {
     ...DEFAULT_SCENE_STATE,
+    background_id: "preset_pop_room_video",
     cast_placements: [],
-    log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT },
+    log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT, open: false },
   },
   activeScene: {
     ...DEFAULT_SCENE_STATE,
+    background_id: "preset_pop_room_video",
     cast_placements: [],
-    log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT },
+    log_layout: { ...DEFAULT_LOG_PANEL_LAYOUT, open: false },
   },
   appliedBgUrl: "",
   appliedBgKind: "preset",
@@ -688,6 +697,7 @@ const els = {
   formError: document.getElementById("form-error") as HTMLElement,
   joinToastStack: document.getElementById("join-toast-stack") as HTMLElement,
   exportToastHost: document.getElementById("export-toast-host") as HTMLElement,
+  btnOpenThreadHistory: document.getElementById("btn-open-thread-history") as HTMLButtonElement,
   btnRefreshThreads: document.getElementById("btn-refresh-threads") as HTMLButtonElement,
   threadList: document.getElementById("thread-list") as HTMLElement,
   dataDirNote: document.getElementById("data-dir-note") as HTMLElement,
@@ -697,6 +707,8 @@ const els = {
   ttsEnginePill: document.getElementById("tts-engine-pill") as HTMLElement,
   queuePill: document.getElementById("queue-pill") as HTMLElement,
   recStatusPill: document.getElementById("rec-status-pill") as HTMLElement,
+  btnBackToLobby: document.getElementById("btn-back-to-lobby") as HTMLButtonElement,
+  btnReturnRunningThread: document.getElementById("btn-return-running-thread") as HTMLButtonElement,
   btnStartRelay: document.getElementById("btn-start-relay") as HTMLButtonElement,
   btnDemoDialogue: document.getElementById("btn-demo-dialogue") as HTMLButtonElement,
   btnReplayToggle: document.getElementById("btn-replay-toggle") as HTMLButtonElement,
@@ -750,6 +762,9 @@ const els = {
   stageBgVideo: document.getElementById("stage-bg-video") as HTMLVideoElement,
   stageBgOverlay: document.getElementById("stage-bg-overlay") as HTMLElement,
   stageBgMissing: document.getElementById("stage-bg-missing") as HTMLElement,
+  stageLocationPlate: document.getElementById("stage-location-plate") as HTMLElement,
+  stageLocationBadge: document.getElementById("stage-location-badge") as HTMLElement,
+  stageLocationSub: document.getElementById("stage-location-sub") as HTMLElement,
   stageArena: document.getElementById("stage-arena") as HTMLElement,
   stageGridOverlay: document.getElementById("stage-grid-overlay") as HTMLElement,
   immersiveFab: document.getElementById("immersive-fab") as HTMLElement,
@@ -790,6 +805,7 @@ const els = {
   stopBannerText: document.getElementById("stop-banner-text") as HTMLElement,
   stopBannerCode: document.getElementById("stop-banner-code") as HTMLElement,
   btnCloseStoppedThread: document.getElementById("btn-close-stopped-thread") as HTMLButtonElement,
+  btnBackToLobbyBanner: document.getElementById("btn-back-to-lobby-banner") as HTMLButtonElement,
   stopBannerResume: document.getElementById("stop-banner-resume") as HTMLElement,
   stopBannerModeratorSelect: document.getElementById("stop-banner-moderator-select") as HTMLSelectElement,
   btnResumeWithModerator: document.getElementById("btn-resume-with-moderator") as HTMLButtonElement,
@@ -876,6 +892,7 @@ const els = {
   diaryModeGroup: document.getElementById("diary-mode-group") as HTMLElement,
   diaryActorWrap: document.getElementById("diary-actor-wrap") as HTMLElement,
   diaryActorSelect: document.getElementById("diary-actor-select") as HTMLSelectElement,
+  diaryRetractedWrap: document.getElementById("diary-retracted-wrap") as HTMLElement,
   diaryIncludeRetracted: document.getElementById("diary-include-retracted") as HTMLInputElement,
   diarySearchInput: document.getElementById("diary-search-input") as HTMLInputElement,
   diaryParticipantSelect: document.getElementById("diary-participant-select") as HTMLSelectElement,
@@ -1076,6 +1093,54 @@ function scenesEqual(a: SceneState, b: SceneState): boolean {
     JSON.stringify(a.cast_placements) === JSON.stringify(b.cast_placements) &&
     JSON.stringify(a.log_layout) === JSON.stringify(b.log_layout)
   );
+}
+
+const LOBBY_SCENE_STORAGE_KEY = "ai_on_stage_lobby_scene_v2";
+const DEFAULT_LOBBY_SCENE_STATE: SceneState = {
+  ...DEFAULT_SCENE_STATE,
+  background_kind: "preset",
+  background_id: "preset_pop_room_video",
+};
+
+function loadSavedLobbyScene(): SceneState {
+  try {
+    const raw = window.localStorage.getItem(LOBBY_SCENE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SceneState>;
+      const normalized = normalizeSceneState(parsed);
+      if (parsed && typeof parsed.background_id === "string" && parsed.background_id.trim()) {
+        return normalized;
+      }
+    }
+  } catch {
+    // localStorage 読込失敗時は既定ロビー背景へフォールバック
+  }
+  const fallback = normalizeSceneState(DEFAULT_LOBBY_SCENE_STATE);
+  const key = sceneKeyFromState(fallback);
+  const savedLayout = state.savedSceneLayouts[key];
+  if (savedLayout) {
+    return normalizeSceneState({
+      ...fallback,
+      dim_override: savedLayout.dim_override,
+      blur_override: savedLayout.blur_override,
+      speech_display_mode: savedLayout.speech_display_mode,
+      layout_preset: savedLayout.layout_preset,
+      cast_placements: savedLayout.cast_placements,
+      log_layout: savedLayout.log_layout,
+    });
+  }
+  return fallback;
+}
+
+function saveLobbyScene(scene: SceneState): void {
+  try {
+    window.localStorage.setItem(
+      LOBBY_SCENE_STORAGE_KEY,
+      JSON.stringify(normalizeSceneState(scene)),
+    );
+  } catch {
+    // localStorage 書き込み失敗時は無視
+  }
 }
 
 function extractLatestThreadScene(detail: ThreadDetail | null): SceneState {
@@ -1592,7 +1657,11 @@ async function applySceneVisual(rawScene: SceneState): Promise<void> {
 
 function updateLiveScene(
   patch: Partial<SceneState>,
-  options?: { persistSceneLayout?: boolean; restoreSavedForBgSwitch?: boolean },
+  options?: {
+    persistSceneLayout?: boolean;
+    restoreSavedForBgSwitch?: boolean;
+    skipLobbySave?: boolean;
+  },
 ): void {
   if (state.replay.active) {
     showSceneEditError(
@@ -1654,6 +1723,11 @@ function updateLiveScene(
   const snapshot: SceneState = normalizeSceneState(merged);
   const shouldSaveLayout = options?.persistSceneLayout !== false;
   const sceneKey = sceneKeyFromState(snapshot);
+
+  // Issue #57: ロビー表示中（threadId なし）の場面編集はロビー専用設定として永続保存する
+  if (!threadId && !options?.skipLobbySave) {
+    saveLobbyScene(snapshot);
+  }
 
   state.scenePersistTimer = window.setTimeout(() => {
     state.scenePersistTimer = null;
@@ -1772,9 +1846,12 @@ function syncLogDrawerLayout(): void {
 function setLogDrawerOpen(open: boolean): void {
   state.logDrawer.open = open;
   if (!state.replay.active) {
-    updateLiveScene({
-      log_layout: { ...state.liveScene.log_layout, open },
-    });
+    updateLiveScene(
+      {
+        log_layout: { ...state.liveScene.log_layout, open },
+      },
+      { skipLobbySave: !state.currentThread },
+    );
   } else {
     els.workspace.dataset.drawerOpen = String(open);
     syncLogDrawerLayout();
@@ -1838,10 +1915,13 @@ function setImmersiveMode(active: boolean, auto = false): void {
 }
 
 function syncAutoImmersiveState(): void {
+  // Issue #57: 会場ロビー表示中（スレッド未選択）は自動没入へ切り替えない
   const sessionStarted =
-    state.relayStatus.running || state.demoRunning || state.replay.active;
+    Boolean(state.currentThread) &&
+    (state.relayStatus.running || state.demoRunning || state.replay.active);
   const speechStillActive =
-    Boolean(state.speechStatus.speaking_speech_id) || state.speechStatus.queue_len > 0;
+    Boolean(state.currentThread) &&
+    (Boolean(state.speechStatus.speaking_speech_id) || state.speechStatus.queue_len > 0);
   const decision = computeAutoImmersiveTransition({
     immersiveMode: state.immersiveMode,
     immersiveAutoEntered: state.immersiveAutoEntered,
@@ -2693,12 +2773,28 @@ function renderParticipantsSidebar(): void {
         + (openingMascotSessions.has(p.participant_id) ? 'disabled' : '')
         + '>セッション画面を開く</button>'
       : "";
+    const currentTid = state.currentThread?.meta.thread_id ?? null;
+    const isClosedThread = state.currentThread?.stopped?.reason === "moderator_closed";
+    const inCurrentThread = isParticipantInCurrentThread(p.participant_id);
+    const threadMembershipBadgeHtml =
+      currentTid && !isClosedThread
+        ? inCurrentThread
+          ? `<span class="perm-badge approved" title="このスレッドの舞台表示と司会指名候補に登壇中です">📌 登壇中</span>`
+          : `<span class="perm-badge observer" title="会場に接続中ですが、このスレッドは観覧のみ（舞台・指名対象外）です">👁 観覧のみ</span>`
+        : "";
+    const threadToggleBtnHtml =
+      currentTid && !isClosedThread
+        ? inCurrentThread
+          ? `<button type="button" class="btn-mini btn-thread-leave" data-leave-thread="${escapeHtml(p.participant_id)}" title="会場セッションや別スレッドを維持したまま、このスレッドの客席へ戻ります">客席へ戻る</button>`
+          : `<button type="button" class="btn-mini btn-thread-join" data-join-thread="${escapeHtml(p.participant_id)}" title="このスレッドの舞台へ登壇し、舞台表示と指名候補に加えます">＋ 登壇</button>`
+        : "";
     const kickBtnHtml = `<div class="participant-row-actions">
+      ${threadToggleBtnHtml}
       ${customAvatarBtnsHtml}
       ${wakeButtonHtml}
       ${
         canKick
-          ? `<button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を舞台から強制退出させます（確認あり）">🚪 退出</button>`
+          ? `<button type="button" class="btn-mini btn-kick" data-kick-request="${escapeHtml(p.participant_id)}" title="この参加者を会場全体から強制退出させます（確認あり）">🚪 会場退出</button>`
           : ""
       }
     </div>`;
@@ -2719,6 +2815,7 @@ function renderParticipantsSidebar(): void {
           <span class="participant-name" style="color:${escapeHtml(p.manifest.accent_color || "#1e293b")}">${escapeHtml(p.display_name)}</span>
           <span class="voice-chip">${escapeHtml(p.manifest.voice_id || "mio")}</span>
           ${ownerHtml}
+          ${threadMembershipBadgeHtml}
           ${badgeHtml}
         </div>
         ${kickBtnHtml}
@@ -2765,37 +2862,68 @@ function renderParticipantsSidebar(): void {
   renderParticipantHeaderGuides();
 }
 
+function isCurrentThreadClosed(): boolean {
+  return state.currentThread?.stopped?.reason === "moderator_closed";
+}
+
+function getCurrentThreadMembership(): ThreadMembershipUiState | null {
+  const tid = state.currentThread?.meta.thread_id;
+  if (!tid) return null;
+  return state.threadMembershipByThread[tid] ?? null;
+}
+
+function isParticipantInCurrentThread(participantId: string): boolean {
+  if (!state.currentThread) return true;
+  const ms = getCurrentThreadMembership();
+  if (ms) {
+    return ms.tracked ? ms.member_ids.includes(participantId) : false;
+  }
+  return state.currentThread.meta.participants.includes(participantId);
+}
+
 function syncModeratorSelects(preferredId?: string | null): void {
   const prevValue = els.relayFirstSelect.value;
-  const eligible = state.participants.filter(
+  const venueEligible = state.participants.filter(
     (p) => p.permissions.can_relay && p.permissions.can_post && p.presence !== "offline",
   );
+  const hasOpenThread = Boolean(state.currentThread && !isCurrentThreadClosed());
+  const threadEligible = hasOpenThread
+    ? venueEligible.filter((p) => isParticipantInCurrentThread(p.participant_id))
+    : venueEligible;
+  const sidebarEligible =
+    hasOpenThread && !els.topicInput.value.trim() ? threadEligible : venueEligible;
 
-  for (const sel of [els.relayFirstSelect, els.stopBannerModeratorSelect]) {
+  const populateSelect = (sel: HTMLSelectElement, list: Participant[]) => {
     sel.innerHTML = "";
-    for (const p of eligible) {
+    for (const p of list) {
       const opt = document.createElement("option");
       opt.value = p.participant_id;
       opt.textContent = p.display_name;
       sel.appendChild(opt);
     }
-  }
+  };
+  populateSelect(els.relayFirstSelect, sidebarEligible);
+  populateSelect(els.stopBannerModeratorSelect, threadEligible);
 
   const candidates = [
     preferredId ?? null,
     state.currentThread?.meta.moderator_id ?? null,
     prevValue || null,
   ];
-  const resolved =
-    candidates.find((id) => id && eligible.some((p) => p.participant_id === id)) ??
-    eligible[0]?.participant_id ??
+  const resolvedSidebar =
+    candidates.find((id) => id && sidebarEligible.some((p) => p.participant_id === id)) ??
+    sidebarEligible[0]?.participant_id ??
+    "";
+  const resolvedBanner =
+    candidates.find((id) => id && threadEligible.some((p) => p.participant_id === id)) ??
+    threadEligible[0]?.participant_id ??
     "";
 
-  els.relayFirstSelect.value = resolved;
-  els.stopBannerModeratorSelect.value = resolved;
+  els.relayFirstSelect.value = resolvedSidebar;
+  els.stopBannerModeratorSelect.value = resolvedBanner;
   els.relayFirstSelect.disabled = state.moderatorChangeBusy;
-  els.stopBannerModeratorSelect.disabled = state.moderatorChangeBusy || eligible.length === 0;
-  els.btnResumeWithModerator.disabled = state.moderatorChangeBusy || eligible.length === 0;
+  els.stopBannerModeratorSelect.disabled = state.moderatorChangeBusy || threadEligible.length === 0;
+  els.btnResumeWithModerator.disabled = state.moderatorChangeBusy || threadEligible.length === 0;
 }
 
 async function applyModeratorChangeForCurrentThread(nextModeratorId: string): Promise<boolean> {
@@ -3069,7 +3197,12 @@ function syncCardVisualState(card: HTMLElement, p: Participant): void {
 function getEffectiveStageParticipants(): Participant[] {
   if (!state.replay.active || !state.replay.timeline) {
     // D&D 承認待ち中の Push マスコットは承認ボタン押下まで舞台に先行表示しない（旧 Pull 型 D&D と同じ体験）
-    return state.participants.filter((p) => !isPendingPushDndMascot(p));
+    const venueVisible = state.participants.filter((p) => !isPendingPushDndMascot(p));
+    if (!state.currentThread) {
+      return venueVisible;
+    }
+    // Issue #56: スレッド選択時は発言有無を問わず「そのスレッドの参加者」だけを舞台に表示する
+    return venueVisible.filter((p) => isParticipantInCurrentThread(p.participant_id));
   }
   const existing = new Map(state.participants.map((p) => [p.participant_id, p]));
   const list: Participant[] = [];
@@ -3624,7 +3757,47 @@ async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
   }
 }
 
+function renderStageLocationPlate(): void {
+  if (!els.stageLocationPlate) return;
+  const detail = state.currentThread;
+  if (!detail) {
+    els.stageLocationPlate.classList.add("is-lobby");
+    els.stageLocationPlate.classList.remove("is-stage");
+    els.stageLocationBadge.textContent = "🏛 会場ロビー";
+    const venueCount = state.participants.length;
+    const actionState = resolveCreateThreadActionState(state.participants);
+    if (venueCount === 0) {
+      els.stageLocationSub.textContent =
+        "① 左の「＋ AI を招待」やマスコットの D&D で参加者を集めましょう";
+    } else if (!actionState.canStartRelay) {
+      els.stageLocationSub.textContent =
+        `会場在席 ${venueCount}名 ・ あと ${actionState.missingCount}名が投稿・リレー許可で参加すると、② 左のお題から自動会話を始められます`;
+    } else {
+      els.stageLocationSub.textContent =
+        `会場在席 ${venueCount}名 ・ ② 左の「新しい会話を始める」にお題を入れて舞台へ進みましょう`;
+    }
+    return;
+  }
+
+  els.stageLocationPlate.classList.remove("is-lobby");
+  els.stageLocationPlate.classList.add("is-stage");
+  const activeRelayTid = state.relayStatus.running ? state.relayStatus.thread_id ?? null : null;
+  const st = resolveLobbyThreadStatus(
+    {
+      thread_id: detail.meta.thread_id,
+      running: activeRelayTid === detail.meta.thread_id || state.demoRunning,
+      stop_reason: detail.stopped?.reason ?? null,
+    },
+    activeRelayTid,
+    state.relayStatus.running,
+  );
+  const stageMembers = getEffectiveStageParticipants().length;
+  els.stageLocationBadge.textContent = `🎭 舞台（${st.label}）`;
+  els.stageLocationSub.textContent = `「${detail.meta.title}」 ・ 登壇 ${stageMembers}名`;
+}
+
 function renderStage(): void {
+  renderStageLocationPlate();
   const rawEffective = getEffectiveStageParticipants();
   // 参加者は舞台上にちょうど1回だけ表示する
   const seenIds = new Set<string>();
@@ -3635,22 +3808,79 @@ function renderStage(): void {
     effective.push(p);
   }
   if (effective.length === 0) {
-    if (state.renderedStageKey !== "__empty_onboarding__") {
-      state.renderedStageKey = "__empty_onboarding__";
-      els.stageGrid.innerHTML = `
-        <div class="stage-empty-guide" id="stage-empty-guide" role="status">
-          <div class="stage-empty-title">🎭 舞台へ AI を迎えましょう</div>
-          <div class="stage-empty-step primary">
-            <span class="stage-empty-badge">おすすめ</span>
-            <div>
-              <strong>左の「＋ AI を舞台へ招待する」</strong>（または上部の<strong>「⚙ 設定」→「🔌 AIを招待」</strong>）から参加指示文をコピーして、Claude / Codex / 対応 AI へ渡すとすぐ参加できます。
+    const isClosedThreadView = Boolean(state.currentThread && isCurrentThreadClosed());
+    const isOpenThreadEmpty = Boolean(state.currentThread && !isClosedThreadView);
+    const hasVenueMembers = state.participants.length > 0;
+    const emptyKey = isClosedThreadView
+      ? "__empty_closed_thread__"
+      : isOpenThreadEmpty
+        ? hasVenueMembers
+          ? "__empty_thread_members__"
+          : "__empty_thread_no_venue__"
+        : "__empty_lobby__";
+    if (state.renderedStageKey !== emptyKey) {
+      state.renderedStageKey = emptyKey;
+      if (isClosedThreadView) {
+        els.stageGrid.innerHTML = `
+          <div class="stage-empty-guide" id="stage-empty-guide" role="status">
+            <div class="stage-empty-title">🏁 この会議は閉会済みです</div>
+            <div class="stage-empty-step primary">
+              <span class="stage-empty-badge">振り返り</span>
+              <div>
+                会話ログで発言履歴を確認したり、上部の<strong>「🎞 振り返り再生」</strong>や<strong>「📄 HTML」</strong>で記録を見返せます。
+              </div>
+            </div>
+            <div class="stage-empty-step secondary">
+              新しい会話を始める場合は、上部の<strong>「🏛 ロビーへ戻る」</strong>から会場ロビーへ戻ってください。
             </div>
           </div>
-          <div class="stage-empty-step secondary">
-            補足：すでに起動している Desktop Mascot を画面へドラッグ＆ドロップするか、上部の<strong>「⚙ 設定」→「🎭 マスコット・MCP」</strong>から接続してください。
+        `;
+      } else if (isOpenThreadEmpty) {
+        els.stageGrid.innerHTML = hasVenueMembers
+          ? `
+            <div class="stage-empty-guide" id="stage-empty-guide" role="status">
+              <div class="stage-empty-title">🎭 このスレッドにはまだ登壇者がいません</div>
+              <div class="stage-empty-step primary">
+                <span class="stage-empty-badge">操作ガイド</span>
+                <div>
+                  左の参加者カード（<strong>👁 観覧のみ</strong>）から<strong>「＋ 登壇」</strong>を押すと、このスレッドの舞台表示と司会・指名候補へ迎えられます。
+                </div>
+              </div>
+              <div class="stage-empty-step secondary">
+                補足：閉会済み・過去のスレッドでは、会場に入室した AI は自動参加せず観覧のみのまま保持されます。
+              </div>
+            </div>
+          `
+          : `
+            <div class="stage-empty-guide" id="stage-empty-guide" role="status">
+              <div class="stage-empty-title">🎭 このスレッドにはまだ登壇者がいません</div>
+              <div class="stage-empty-step primary">
+                <span class="stage-empty-badge">操作ガイド</span>
+                <div>
+                  左の<strong>「① 参加者を集める（会場）」</strong>から AI を招待するか、Desktop Mascot を画面へドラッグ＆ドロップして参加者を呼んでください。
+                </div>
+              </div>
+            </div>
+          `;
+      } else {
+        els.stageGrid.innerHTML = `
+          <div class="stage-empty-guide" id="stage-empty-guide" role="status">
+            <div class="stage-empty-title">🏛 ここは会場ロビーです</div>
+            <div class="stage-empty-step primary">
+              <span class="stage-empty-badge">ステップ①</span>
+              <div>
+                <strong>参加者を招待して集める</strong>：左の<strong>「＋ AI を舞台へ招待する」</strong>、または起動中の Desktop Mascot を画面へドラッグ＆ドロップしてください。
+              </div>
+            </div>
+            <div class="stage-empty-step secondary">
+              <span class="stage-empty-badge">ステップ②</span>
+              <div>
+                <strong>スレッドを作成して舞台へ</strong>：メンバーが集まったら左の<strong>「② 新しい会話を始める」</strong>にお題を入れて会話を開始します。
+              </div>
+            </div>
           </div>
-        </div>
-      `;
+        `;
+      }
     }
     renderSpeechDisplay();
     return;
@@ -3905,26 +4135,55 @@ function updateMouthSvgs(): void {
   }
 }
 
+function resolveThreadMemberCount(t: ThreadSummary): number {
+  const cached = state.threadMembershipByThread[t.thread_id];
+  if (cached) return cached.member_ids.length;
+  return t.member_count ?? 0;
+}
+
 function renderThreadList(): void {
   els.threadList.innerHTML = "";
-  if (state.threads.length === 0) {
+  const activeRelayTid = state.relayStatus.running ? state.relayStatus.thread_id ?? null : null;
+  if (els.btnOpenThreadHistory) {
+    els.btnOpenThreadHistory.textContent = `📚 履歴 (${state.threads.length})`;
+  }
+
+  // Issue #57: 左サイドバー「スレッド状況」は進行中・停止中・待機中のみを表示し、
+  // 閉会済みの過去履歴は観察日記の「📚 スレッド履歴」タブへ集約する
+  const activeThreads = sortThreadsForLobby(
+    state.threads,
+    activeRelayTid,
+    state.relayStatus.running,
+  ).filter(
+    (t) => resolveLobbyThreadStatus(t, activeRelayTid, state.relayStatus.running).kind !== "closed",
+  );
+
+  if (activeThreads.length === 0) {
     const empty = document.createElement("div");
     empty.className = "field-label";
-    empty.textContent = "まだスレッドがありません";
+    empty.textContent =
+      state.threads.length > 0
+        ? "進行中・待機中のスレッドはありません（過去ログは「📚 履歴」へ）"
+        : "まだスレッドがありません";
     els.threadList.appendChild(empty);
     return;
   }
 
-  for (const t of state.threads) {
+  for (const t of activeThreads) {
     const btn = document.createElement("button");
     btn.type = "button";
     const isActive = state.currentThread?.meta.thread_id === t.thread_id;
+    const st = resolveLobbyThreadStatus(t, activeRelayTid, state.relayStatus.running);
+    const memberCount = resolveThreadMemberCount(t);
     btn.className = `thread-item${isActive ? " active" : ""}`;
     btn.dataset.threadId = t.thread_id;
     btn.innerHTML = `
-      <div class="thread-item-title">${escapeHtml(t.title)}</div>
+      <div class="thread-item-head">
+        <span class="thread-item-title">${escapeHtml(t.title)}</span>
+        <span class="thread-status-badge ${st.kind}">${escapeHtml(st.label)}</span>
+      </div>
       <div class="thread-item-meta">
-        <span>レス ${t.post_count}件</span>
+        <span>レス ${t.post_count}件 ・ 登壇 ${memberCount}名</span>
         <span>${escapeHtml(formatShortTime(t.created_at))}</span>
       </div>
     `;
@@ -3972,13 +4231,52 @@ function renderThreadDetail(): void {
   els.btnExportHtml.disabled = !hasThread;
 
   if (!detail) {
-    els.threadTitle.textContent =
-      "スレッドを選択するか、左のフォームから新しいスレッドを立ててください";
-    els.threadMetaLine.textContent = "";
-    els.threadMetaLine.title = "";
-    els.resList.innerHTML = "";
+    const activeRelayTid = state.relayStatus.running ? state.relayStatus.thread_id ?? null : null;
+    els.threadTitle.textContent = "🏛 会場ロビー";
+    els.threadMetaLine.textContent = `会場在席 ${state.participants.length}名 ・ 全スレッド ${state.threads.length}件`;
+    els.threadMetaLine.title = "会場全体の在席メンバーを確認し、新しい会話を始められます";
     els.footerThreadId.textContent = "";
     els.stopBanner.classList.add("hidden");
+    els.resList.innerHTML = "";
+
+    const panel = document.createElement("div");
+    panel.className = "lobby-panel";
+    panel.id = "lobby-overview-panel";
+
+    if (activeRelayTid) {
+      const runningSummary = state.threads.find((t) => t.thread_id === activeRelayTid);
+      const banner = document.createElement("div");
+      banner.className = "lobby-running-banner";
+      banner.setAttribute("role", "status");
+      const titleText = runningSummary?.title ?? "進行中のスレッド";
+      banner.innerHTML = `
+        <div class="lobby-running-banner-text">
+          <strong>🟢 リレー進行中</strong>
+          <span>「${escapeHtml(titleText)}」が裏で進行中です（ロビー移動中も停止しません）</span>
+        </div>
+        <button type="button" class="btn-primary btn-mini lobby-return-running-btn">🎭 進行中の舞台へ戻る</button>
+      `;
+      banner.querySelector(".lobby-return-running-btn")?.addEventListener("click", () => {
+        void selectThread(activeRelayTid);
+      });
+      panel.appendChild(banner);
+    }
+
+    const intro = document.createElement("div");
+    intro.className = "lobby-intro-card";
+    intro.innerHTML = `
+      <div class="lobby-intro-title">会場ロビー</div>
+      <p class="lobby-intro-desc">会場に在席中のメンバーが舞台に表示されます。左のフォームから新しい会話を始めるか、左の「スレッド状況」／観察日記の「📚 スレッド履歴」から各スレッドの舞台へ移動できます。</p>
+      <div style="margin-top:8px">
+        <button type="button" class="btn-mini lobby-open-history-btn">📚 スレッド履歴を開く (${state.threads.length}件)</button>
+      </div>
+    `;
+    intro.querySelector(".lobby-open-history-btn")?.addEventListener("click", () => {
+      openDiaryModal("threads");
+    });
+    panel.appendChild(intro);
+
+    els.resList.appendChild(panel);
     return;
   }
 
@@ -4225,6 +4523,10 @@ function renderTopbarStatus(): void {
     replayRunning ||
     stageRecorder.isRecording();
 
+  els.btnBackToLobby.classList.toggle("hidden", !state.currentThread);
+  const showReturnRunning =
+    !state.currentThread && relayRunning && Boolean(state.relayStatus.thread_id);
+  els.btnReturnRunningThread.classList.toggle("hidden", !showReturnRunning);
   els.btnStop.disabled = !active;
   els.btnImmersiveStop.disabled = !active;
   els.btnStartRelay.disabled = !state.currentThread || relayRunning || state.demoRunning || replayRunning;
@@ -4253,6 +4555,7 @@ function renderTopbarStatus(): void {
   }
 
   syncAutoImmersiveState();
+  renderStageLocationPlate();
   renderHumanTurnBar();
   renderStopBanner();
   renderBulkLeaveControls();
@@ -4298,6 +4601,9 @@ function renderTopbarStatus(): void {
   } else if (state.demoRunning) {
     els.stageStatePill.textContent = "▶ デモ掛け合い中";
     els.stageStatePill.className = "pill running";
+  } else if (!state.currentThread) {
+    els.stageStatePill.textContent = "🏛 会場ロビー";
+    els.stageStatePill.className = "pill idle";
   } else {
     els.stageStatePill.textContent = "待機中";
     els.stageStatePill.className = "pill idle";
@@ -4307,6 +4613,38 @@ function renderTopbarStatus(): void {
 async function refreshThreads(): Promise<void> {
   state.threads = await invoke<ThreadSummary[]>("list_threads");
   renderThreadList();
+  if (!state.currentThread) {
+    renderThreadDetail();
+  }
+}
+
+async function enterLobby(): Promise<void> {
+  if (state.replay.active) {
+    exitReplayMode();
+  }
+  if (state.immersiveMode) {
+    setImmersiveMode(false);
+  }
+  showNotice(null);
+  showSceneEditError(null);
+  void invoke("set_selected_thread", { threadId: null }).catch(() => {});
+  state.currentThread = null;
+  state.threadRecordings = [];
+  state.activeSpeechDisplay = null;
+  const lobbyScene = loadSavedLobbyScene();
+  // Issue #57: ロビー表示時は既定でログドロワーを閉じて舞台を広く見せる
+  state.liveScene = {
+    ...lobbyScene,
+    log_layout: { ...lobbyScene.log_layout, open: false },
+  };
+  void applySceneVisual(state.liveScene);
+  renderSpeechDisplay();
+  renderThreadList();
+  renderThreadDetail();
+  renderParticipantsSidebar();
+  renderStage();
+  syncModeratorSelects();
+  renderTopbarStatus();
 }
 
 async function selectThread(threadId: string): Promise<void> {
@@ -4315,15 +4653,31 @@ async function selectThread(threadId: string): Promise<void> {
   }
   showNotice(null);
   showSceneEditError(null);
-  state.currentThread = await invoke<ThreadDetail>("load_thread", { threadId });
+  // Issue #56: 表示スレッドの切替は参加状態を変更せず、参照と選択中スレッド同期のみ行う
+  void invoke("set_selected_thread", { threadId }).catch(() => {});
+  const [detail, membership] = await Promise.all([
+    invoke<ThreadDetail>("load_thread", { threadId }),
+    invoke<ThreadMembershipUiState>("get_thread_membership", { threadId }).catch(() => null),
+  ]);
+  state.currentThread = detail;
+  if (membership) {
+    state.threadMembershipByThread[threadId] = membership;
+  }
   state.logDrawer.autoFollow = true;
   els.btnJumpLatest.classList.add("hidden");
   state.activeSpeechDisplay = null;
-  state.liveScene = extractLatestThreadScene(state.currentThread);
+  const threadScene = extractLatestThreadScene(state.currentThread);
+  // Issue #57: スレッド選択時は会話ログドロワーを開いてログを確認できるようにする
+  state.liveScene = {
+    ...threadScene,
+    log_layout: { ...threadScene.log_layout, open: true },
+  };
   void applySceneVisual(state.liveScene);
   renderSpeechDisplay();
   renderThreadList();
   renderThreadDetail();
+  renderParticipantsSidebar();
+  renderStage();
   syncModeratorSelects(state.currentThread.meta.moderator_id ?? null);
   void refreshCurrentThreadRecordings();
   renderTopbarStatus();
@@ -5175,6 +5529,7 @@ function setDiaryPendingRetract(item: DiaryPostItem | null): void {
 
 function syncDiaryModeUi(): void {
   const isMine = state.diary.mode === "mine";
+  const isThreads = state.diary.mode === "threads";
   const tabBtns = els.diaryModeGroup.querySelectorAll<HTMLButtonElement>("[data-diary-mode]");
   for (const btn of tabBtns) {
     const active = btn.dataset.diaryMode === state.diary.mode;
@@ -5182,7 +5537,12 @@ function syncDiaryModeUi(): void {
     btn.setAttribute("aria-selected", String(active));
   }
   els.diaryActorWrap.classList.toggle("hidden", !isMine);
-  els.diaryParticipantSelect.classList.toggle("hidden", isMine);
+  els.diaryParticipantSelect.classList.toggle("hidden", isMine || isThreads);
+  els.diaryEmotionSelect.classList.toggle("hidden", isThreads);
+  els.diaryRetractedWrap?.classList.toggle("hidden", isThreads);
+  els.diarySearchInput.placeholder = isThreads
+    ? "スレッド名・お題で絞り込み…"
+    : "キーワードで検索（本文・スレッド名・発言者）…";
 
   const presetBtns = els.diaryDatePresetGroup.querySelectorAll<HTMLButtonElement>("[data-diary-date]");
   for (const btn of presetBtns) {
@@ -5223,22 +5583,22 @@ function populateDiaryParticipantSelectors(summaries: DiaryParticipantSummary[])
   }
 
   const prevFilter = state.diary.participantFilter;
+  const grouped = groupDiaryParticipantsByName(summaries);
   els.diaryParticipantSelect.innerHTML = "";
   const allOpt = document.createElement("option");
   allOpt.value = "all";
   allOpt.textContent = "参加者: すべて";
   els.diaryParticipantSelect.appendChild(allOpt);
-  for (const s of summaries) {
+  for (const g of grouped) {
     const opt = document.createElement("option");
-    opt.value = s.participant_id;
-    const total = s.active_post_count + s.retracted_post_count;
-    opt.textContent = `${s.display_name} (${total}件)`;
-    if (s.participant_id === prevFilter) opt.selected = true;
+    opt.value = g.display_name;
+    opt.textContent = `${g.display_name} (${g.total_count}件)`;
+    if (g.display_name === prevFilter) opt.selected = true;
     els.diaryParticipantSelect.appendChild(opt);
   }
   if (
     prevFilter !== "all" &&
-    !summaries.some((s) => s.participant_id === prevFilter)
+    !grouped.some((g) => g.display_name === prevFilter)
   ) {
     state.diary.participantFilter = "all";
     els.diaryParticipantSelect.value = "all";
@@ -5314,7 +5674,84 @@ function renderDiaryList(res: DiarySearchResponse): void {
   }
 }
 
+function renderDiaryThreadHistory(): void {
+  const activeRelayTid = state.relayStatus.running ? state.relayStatus.thread_id ?? null : null;
+  const q = state.diary.keyword.trim().toLowerCase();
+  const dateFrom = state.diary.dateFrom.trim();
+  const dateTo = state.diary.dateTo.trim();
+
+  const filtered = state.threads.filter((t) => {
+    if (q) {
+      const hay = `${t.title} ${t.topic} ${t.moderator_name ?? ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (dateFrom || dateTo) {
+      const d = new Date(t.created_at);
+      if (!Number.isNaN(d.getTime())) {
+        const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+          d.getDate(),
+        ).padStart(2, "0")}`;
+        if (dateFrom && ymd < dateFrom) return false;
+        if (dateTo && ymd > dateTo) return false;
+      }
+    }
+    return true;
+  });
+
+  const closedCount = filtered.filter((t) => t.stop_reason === "moderator_closed").length;
+  els.diarySummaryText.textContent = `全 ${state.threads.length}スレッド中 ${filtered.length}件表示（うち閉会済 ${closedCount}件）`;
+  els.diaryList.innerHTML = "";
+
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "diary-empty";
+    empty.textContent = "条件に一致するスレッドがありません";
+    els.diaryList.appendChild(empty);
+    return;
+  }
+
+  for (const t of filtered) {
+    const st = resolveLobbyThreadStatus(t, activeRelayTid, state.relayStatus.running);
+    const memberCount = resolveThreadMemberCount(t);
+    const memberText =
+      st.kind !== "closed" || memberCount > 0 ? `登壇 ${memberCount}名 ・ ` : "";
+    const modText = t.moderator_name ? `司会: ${t.moderator_name} ・ ` : "";
+    const card = document.createElement("article");
+    card.className = "diary-item diary-thread-history-item";
+    card.dataset.threadId = t.thread_id;
+    card.innerHTML = `
+      <div class="diary-item-head">
+        <span class="diary-thread-history-title">${escapeHtml(t.title)}</span>
+        <span class="thread-status-badge ${st.kind}">${escapeHtml(st.label)}</span>
+        <span class="diary-item-time">${escapeHtml(formatDiaryDateTime(t.created_at))}</span>
+      </div>
+      <div class="diary-item-foot">
+        <div class="diary-item-tags">
+          <span class="diary-item-source">${escapeHtml(modText)}${escapeHtml(memberText)}レス ${t.post_count}件</span>
+        </div>
+        <div class="diary-item-actions">
+          <button type="button" class="btn-mini" data-diary-jump-thread="${escapeHtml(t.thread_id)}" data-diary-jump-res="0">舞台を開く</button>
+        </div>
+      </div>
+    `;
+    els.diaryList.appendChild(card);
+  }
+}
+
 async function refreshDiaryPosts(): Promise<void> {
+  if (state.diary.mode === "threads") {
+    state.diary.loading = true;
+    els.diarySummaryText.textContent = "スレッド履歴を読み込み中…";
+    try {
+      await refreshThreads();
+      renderDiaryThreadHistory();
+    } catch (err) {
+      els.diarySummaryText.textContent = `スレッド履歴の読み込みエラー: ${String(err)}`;
+    } finally {
+      state.diary.loading = false;
+    }
+    return;
+  }
   if (!state.stageClient) {
     els.diarySummaryText.textContent = "HTTP UI ブリッジ未接続のため読み込めません";
     return;
@@ -5322,12 +5759,15 @@ async function refreshDiaryPosts(): Promise<void> {
   state.diary.loading = true;
   els.diarySummaryText.textContent = "検索中…";
   try {
-    const participantId =
-      state.diary.mode === "mine"
-        ? state.diary.actorId
-        : state.diary.participantFilter;
+    const isMineMode = state.diary.mode === "mine";
+    const participantId = isMineMode ? state.diary.actorId : undefined;
+    const speakerName =
+      !isMineMode && state.diary.participantFilter !== "all"
+        ? state.diary.participantFilter
+        : undefined;
     const res = await state.stageClient.queryDiaryPosts({
       participant_id: participantId,
+      speaker_name: speakerName,
       q: state.diary.keyword,
       emotion: state.diary.emotion,
       date_from: state.diary.dateFrom,
@@ -5338,7 +5778,7 @@ async function refreshDiaryPosts(): Promise<void> {
     state.diary.lastResponse = res;
     populateDiaryParticipantSelectors(res.participants);
     if (
-      state.diary.mode === "mine" &&
+      isMineMode &&
       state.diary.actorId !== participantId &&
       state.diary.actorId
     ) {
@@ -5363,8 +5803,11 @@ async function refreshDiaryPosts(): Promise<void> {
   }
 }
 
-function openDiaryModal(): void {
+function openDiaryModal(initialMode?: DiaryViewMode): void {
   state.diary.open = true;
+  if (initialMode) {
+    state.diary.mode = initialMode;
+  }
   showDiaryNotice(null);
   setDiaryPendingRetract(null);
   if (!state.demoMode) {
@@ -5469,12 +5912,22 @@ async function createThreadFlow(andRelay: boolean): Promise<void> {
     els.topicPremiseInput.value = "";
     els.topicPremiseDetails.open = false;
     state.currentThread = detail;
+    try {
+      const ms = await invoke<ThreadMembershipUiState>("get_thread_membership", {
+        threadId: detail.meta.thread_id,
+      });
+      state.threadMembershipByThread[detail.meta.thread_id] = ms;
+    } catch {
+      // イベント通知でも同期される
+    }
     state.logDrawer.autoFollow = true;
     els.btnJumpLatest.classList.add("hidden");
     state.activeSpeechDisplay = null;
     renderSpeechDisplay();
     await refreshThreads();
     renderThreadDetail();
+    renderParticipantsSidebar();
+    renderStage();
     renderTopbarStatus();
     if (andRelay) {
       await startRelayForCurrentThread();
@@ -5521,6 +5974,10 @@ function bindEvents(): void {
     } catch {
       els.mcpHint.textContent = "クリップボードへのコピーに失敗しました";
     }
+  });
+
+  els.topicInput.addEventListener("input", () => {
+    syncModeratorSelects();
   });
 
   els.btnCopyMcpToken.addEventListener("click", async () => {
@@ -6024,6 +6481,67 @@ function bindEvents(): void {
 
   els.participantList.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement;
+    const joinThreadBtn = target.closest<HTMLButtonElement>("[data-join-thread]");
+    if (joinThreadBtn) {
+      const pid = joinThreadBtn.dataset.joinThread;
+      const tid = state.currentThread?.meta.thread_id;
+      if (!pid || !tid) return;
+      joinThreadBtn.disabled = true;
+      try {
+        const ms = await invoke<ThreadMembershipUiState>("join_thread_participant", {
+          threadId: tid,
+          participantId: pid,
+        });
+        state.threadMembershipByThread[tid] = ms;
+        const tSummary = state.threads.find((t) => t.thread_id === tid);
+        if (tSummary) tSummary.member_count = ms.member_ids.length;
+        renderParticipantsSidebar();
+        renderStage();
+        renderThreadList();
+        syncModeratorSelects();
+        renderTopbarStatus();
+        // Issue #57: スレッドへ「＋ 登壇」した瞬間に登場シーケンスを再生する
+        const joinedP = state.participants.find((item) => item.participant_id === pid);
+        if (joinedP && joinedP.client_kind !== "local_demo") {
+          playedArrivalFxParticipantIds.add(pid);
+          window.requestAnimationFrame(() => {
+            triggerParticipantArrivalFx(joinedP.display_name, pid);
+          });
+        }
+      } catch (err) {
+        showNotice(`スレッド登壇エラー: ${String(err)}`);
+      } finally {
+        joinThreadBtn.disabled = false;
+      }
+      return;
+    }
+    const leaveThreadBtn = target.closest<HTMLButtonElement>("[data-leave-thread]");
+    if (leaveThreadBtn) {
+      const pid = leaveThreadBtn.dataset.leaveThread;
+      const tid = state.currentThread?.meta.thread_id;
+      if (!pid || !tid) return;
+      leaveThreadBtn.disabled = true;
+      try {
+        const ms = await invoke<ThreadMembershipUiState>("leave_thread_participant", {
+          threadId: tid,
+          participantId: pid,
+        });
+        state.threadMembershipByThread[tid] = ms;
+        const tSummary = state.threads.find((t) => t.thread_id === tid);
+        if (tSummary) tSummary.member_count = ms.member_ids.length;
+        playedArrivalFxParticipantIds.delete(pid);
+        renderParticipantsSidebar();
+        renderStage();
+        renderThreadList();
+        syncModeratorSelects();
+        renderTopbarStatus();
+      } catch (err) {
+        showNotice(`客席移動エラー: ${String(err)}`);
+      } finally {
+        leaveThreadBtn.disabled = false;
+      }
+      return;
+    }
     const wakeButton = target.closest<HTMLButtonElement>("[data-open-stalled-session]");
     if (wakeButton) {
       const { participantId, jobId } = wakeButton.dataset;
@@ -6615,8 +7133,27 @@ function bindEvents(): void {
     item.customPerms[perm] = target.checked;
   });
 
+  els.btnBackToLobby.addEventListener("click", () => {
+    void enterLobby();
+  });
+
+  els.btnBackToLobbyBanner.addEventListener("click", () => {
+    void enterLobby();
+  });
+
+  els.btnReturnRunningThread.addEventListener("click", () => {
+    const runningTid = state.relayStatus.thread_id;
+    if (runningTid) {
+      void selectThread(runningTid);
+    }
+  });
+
   els.btnStartRelay.addEventListener("click", () => {
     void startRelayForCurrentThread();
+  });
+
+  els.btnOpenThreadHistory.addEventListener("click", () => {
+    openDiaryModal("threads");
   });
 
   els.btnRefreshThreads.addEventListener("click", () => {
@@ -6953,6 +7490,7 @@ function bindEvents(): void {
         state.currentThread.stopped = stopped ?? null;
       }
       renderStopBanner();
+      renderStageLocationPlate();
       showNotice("会議を閉会しました。");
       await refreshThreads();
     } catch (err) {
@@ -7234,8 +7772,26 @@ function bindEvents(): void {
     if (!req || els.btnAcceptDropJoin.disabled || activeDropSummonName || activePushDropSummonPid) {
       return;
     }
-    // 1. 押下と同時に確認バナーを即座に閉じ、裏の空ステージ案内を隠す（竜巻は正位置確定後に表示）
+    // 1. 押下と同時に確認バナーを即座に閉じる
     clearPendingDropJoin();
+    // Issue #57: 閉会済みスレッド閲覧中など、現在の舞台に表示されない Push D&D では
+    // 空振りサイクロンや演出済みフラグの消費を避け、会場入室承認のみ実行する
+    if (req.mode === "push" && !isParticipantInCurrentThread(req.participant_id)) {
+      try {
+        await applyPermissionUpdate(req.participant_id, {
+          can_post: true,
+          can_relay: true,
+          tts_enabled: true,
+        });
+        showNotice(
+          `✨ ${req.display_name} が会場に入室しました（🏛 会場ロビー または「＋ 登壇」で舞台へ登場します）`,
+        );
+      } catch (err) {
+        showNotice(`D&D 参加の承認に失敗しました: ${String(err)}`);
+      }
+      return;
+    }
+    // 裏の空ステージ案内を隠す（竜巻は正位置確定後に表示）
     stopCycloneFollow();
     if (pushDropSummonSafetyTimer !== null) {
       window.clearTimeout(pushDropSummonSafetyTimer);
@@ -7549,7 +8105,6 @@ function bindEvents(): void {
       const resNo = Number(jumpBtn.dataset.diaryJumpRes || "0");
       if (!tid) return;
       closeDiaryModal();
-      setLogDrawerOpen(true);
       await selectThread(tid);
       if (resNo > 0) {
         const resEl = els.resList.querySelector<HTMLElement>(
@@ -7682,10 +8237,11 @@ function bindEvents(): void {
         state.backgrounds = state.backgrounds.filter((b) => b.background_id !== delId);
         renderSceneBgList();
         if (state.liveScene.background_id === delId) {
+          const fallbackBg = state.currentThread ? DEFAULT_SCENE_STATE : DEFAULT_LOBBY_SCENE_STATE;
           updateLiveScene(
             {
-              background_kind: DEFAULT_SCENE_STATE.background_kind,
-              background_id: DEFAULT_SCENE_STATE.background_id,
+              background_kind: fallbackBg.background_kind,
+              background_id: fallbackBg.background_id,
             },
             { restoreSavedForBgSwitch: true, persistSceneLayout: false },
           );
@@ -8327,22 +8883,29 @@ async function subscribeTauriEvents(): Promise<void> {
     renderParticipantsSidebar();
     renderCapabilityApprovalBanner();
     renderStage();
+    if (!state.currentThread) {
+      renderThreadList();
+      renderThreadDetail();
+    }
     const isPushDndPending = isPendingPushDndMascot(updated);
     if (isNewlyJoined && isPushDndPending) {
       showPushDropJoinBannerFn?.(updated);
     }
     if (
-      !isPushDndPending &&
-      updated.client_kind !== "local_demo" &&
-      !playedArrivalFxParticipantIds.has(updated.participant_id) &&
-      (isNewlyJoined || (updated.client_kind === "mascot" && updated.permissions.can_post))
+      shouldTriggerArrivalFxOnCurrentStage({
+        isPendingPushDnd: isPushDndPending,
+        clientKind: updated.client_kind,
+        isOnCurrentStage: isParticipantInCurrentThread(updated.participant_id),
+        alreadyPlayed: playedArrivalFxParticipantIds.has(updated.participant_id),
+        isNewlyJoined,
+        canPost: updated.permissions.can_post,
+        hasActiveDropSummon: Boolean(activeDropSummonName),
+      })
     ) {
-      if (!activeDropSummonName) {
-        playedArrivalFxParticipantIds.add(updated.participant_id);
-        window.requestAnimationFrame(() => {
-          triggerParticipantArrivalFx(updated.display_name, updated.participant_id);
-        });
-      }
+      playedArrivalFxParticipantIds.add(updated.participant_id);
+      window.requestAnimationFrame(() => {
+        triggerParticipantArrivalFx(updated.display_name, updated.participant_id);
+      });
     }
     void syncAvatarCacheForParticipant(updated);
   });
@@ -8351,6 +8914,10 @@ async function subscribeTauriEvents(): Promise<void> {
     state.participants = ev.payload;
     renderParticipantsSidebar();
     renderStage();
+    if (!state.currentThread) {
+      renderThreadList();
+      renderThreadDetail();
+    }
     for (const p of state.participants) {
       void syncAvatarCacheForParticipant(p);
     }
@@ -8424,15 +8991,38 @@ async function subscribeTauriEvents(): Promise<void> {
       }
       renderParticipantsSidebar();
       renderStage();
+      if (!state.currentThread) {
+        renderThreadList();
+        renderThreadDetail();
+      }
       if (!bulk_leave) {
         showNotice(
           kicked
-            ? `🚪 ${display_name} を舞台から退出させました`
-            : `👋 ${display_name} が舞台から退出しました`,
+            ? `🚪 ${display_name} を会場から退出させました`
+            : `👋 ${display_name} が会場から退出しました`,
         );
       }
     },
   );
+
+  await listen<ThreadMembershipUiState>("stage:thread_membership_changed", (ev) => {
+    const ms = ev.payload;
+    if (!ms || !ms.thread_id) return;
+    state.threadMembershipByThread[ms.thread_id] = ms;
+    const tSummary = state.threads.find((t) => t.thread_id === ms.thread_id);
+    if (tSummary) {
+      tSummary.member_count = ms.member_ids.length;
+    }
+    renderThreadList();
+    if (!state.currentThread) {
+      renderThreadDetail();
+    } else if (state.currentThread.meta.thread_id === ms.thread_id) {
+      renderParticipantsSidebar();
+      renderStage();
+      syncModeratorSelects();
+      renderTopbarStatus();
+    }
+  });
 
   await listen<PostApprovalRequestEvent>("stage:post_approval_requested", (ev) => {
     const req = ev.payload;
@@ -8495,9 +9085,26 @@ async function subscribeTauriEvents(): Promise<void> {
   });
 
   await listen<RelayRuntimeStatus>("stage:relay_status", (ev) => {
+    const prevRunning = state.relayStatus.running;
+    const prevTid = state.relayStatus.thread_id ?? null;
     state.relayStatus = ev.payload;
+    const nextTid = state.relayStatus.thread_id ?? null;
+    if (prevRunning !== state.relayStatus.running || prevTid !== nextTid) {
+      for (const t of state.threads) {
+        t.running = state.relayStatus.running && t.thread_id === nextTid;
+      }
+    }
     renderTopbarStatus();
     updateStageStatusOnly();
+    if (prevRunning !== state.relayStatus.running || prevTid !== nextTid) {
+      renderThreadList();
+      if (!state.currentThread) {
+        renderThreadDetail();
+      }
+      if (prevRunning && !state.relayStatus.running) {
+        void refreshThreads();
+      }
+    }
   });
 
   await listen<SpeechDispatchPayload>("stage:speech_dispatch", (ev) => {
@@ -8599,10 +9206,28 @@ async function subscribeTauriEvents(): Promise<void> {
   });
 
   await listen<StoppedRecord>("stage:stopped", (ev) => {
-    if (state.currentThread) {
+    const stoppedTid =
+      ev.payload.thread_id ??
+      state.relayStatus.thread_id ??
+      state.currentThread?.meta.thread_id ??
+      null;
+    if (stoppedTid) {
+      const tSummary = state.threads.find((t) => t.thread_id === stoppedTid);
+      if (tSummary) {
+        tSummary.running = false;
+        tSummary.stop_reason = ev.payload.reason;
+      }
+    }
+    if (
+      state.currentThread &&
+      (!stoppedTid || state.currentThread.meta.thread_id === stoppedTid)
+    ) {
       state.currentThread.stopped = ev.payload;
       renderThreadDetail();
     }
+    renderStageLocationPlate();
+    renderThreadList();
+    void refreshThreads();
     if (stageRecorder.currentMode() === "live" || stageRecorder.currentMode() === "window") {
       void stopAndSaveStageRecording(false);
     }
@@ -8691,11 +9316,8 @@ async function bootstrap(): Promise<void> {
   renderThreadList();
   renderTopbarStatus();
 
-  if (state.threads.length > 0) {
-    await selectThread(state.threads[0].thread_id);
-  } else {
-    void applySceneVisual(state.liveScene);
-  }
+  // Issue #57: 起動時は常に「🏛 会場ロビー（スレッド未選択）」で開く（STEP 5-6 / 6-1 整合）
+  await enterLobby();
 
   speechPlayer.warmup();
   void refreshStalledMascotSessions();

@@ -180,6 +180,9 @@ pub struct ThreadSummary {
     pub moderator_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moderator_name: Option<String>,
+    /// Issue #57: 現在このスレッドへ登壇（参加）している人数（ランタイム側で補完）
+    #[serde(default)]
+    pub member_count: usize,
     pub created_at: String,
 }
 
@@ -257,6 +260,21 @@ pub struct ModeratorAssignedRecord {
     pub created_at: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ThreadMembershipRecord {
+    pub seq: u64,
+    pub thread_id: String,
+    pub participant_id: String,
+    pub display_name: String,
+    /// `"joined"` | `"left"`
+    pub event_kind: String,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub after_res_no: u32,
+    pub created_at: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ThreadDetail {
     pub meta: ThreadMeta,
@@ -269,6 +287,8 @@ pub struct ThreadDetail {
     pub retracted_events: Vec<PostRetractedRecord>,
     #[serde(default)]
     pub moderator_events: Vec<ModeratorAssignedRecord>,
+    #[serde(default)]
+    pub membership_events: Vec<ThreadMembershipRecord>,
     pub speech_results: Vec<SpeechResultRecord>,
     pub stopped: Option<StoppedRecord>,
     pub last_seq: u64,
@@ -300,6 +320,8 @@ pub struct SearchHit {
 #[derive(Clone, Debug, Default)]
 pub struct DiaryQuery {
     pub participant_id: Option<String>,
+    /// Issue #57: 閲覧絞り込み用の表示名完全一致フィルタ（撤回権限は引き続き participant_id で厳格判定）
+    pub speaker_name: Option<String>,
     pub keyword: Option<String>,
     pub emotion: Option<String>,
     pub date_from: Option<String>,
@@ -470,6 +492,52 @@ impl ConversationStore {
             .map_err(|_| "store mutex poisoned".to_string())?;
         self.append_event_locked(&thread_id, &ev)?;
         Ok(meta)
+    }
+
+    /// スレッド単位の途中参加・退出を追記専用 JSONL イベントとして記録する（`res_no` 非消費・後方互換）。
+    pub fn append_thread_membership(
+        &self,
+        thread_id: &str,
+        participant_id: &str,
+        display_name: &str,
+        event_kind: &str,
+        actor: &str,
+    ) -> Result<ThreadMembershipRecord, String> {
+        let normalized_kind = match event_kind.trim() {
+            "joined" => "joined",
+            "left" => "left",
+            other => return Err(format!("invalid thread_membership event_kind: {}", other)),
+        };
+        let _g = self
+            .write_lock
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let (last_seq, last_res_no) = self.scan_counters_locked(thread_id)?;
+        let seq = last_seq + 1;
+        let created_at = Local::now().to_rfc3339();
+        let ev = json!({
+            "event_version": EVENT_VERSION,
+            "type": "thread_membership",
+            "seq": seq,
+            "thread_id": thread_id,
+            "participant_id": participant_id,
+            "display_name": display_name,
+            "event_kind": normalized_kind,
+            "actor": actor,
+            "after_res_no": last_res_no,
+            "created_at": created_at,
+        });
+        self.append_event_locked(thread_id, &ev)?;
+        Ok(ThreadMembershipRecord {
+            seq,
+            thread_id: thread_id.to_string(),
+            participant_id: participant_id.to_string(),
+            display_name: display_name.to_string(),
+            event_kind: normalized_kind.to_string(),
+            actor: actor.to_string(),
+            after_res_no: last_res_no,
+            created_at,
+        })
     }
 
     /// 司会（Moderator）割当を追記専用 JSONL イベントとして記録する（`res_no` 非消費）。
@@ -1294,6 +1362,7 @@ impl ConversationStore {
         let mut scene_events: Vec<SceneChangedRecord> = Vec::new();
         let mut retracted_events: Vec<PostRetractedRecord> = Vec::new();
         let mut moderator_events: Vec<ModeratorAssignedRecord> = Vec::new();
+        let mut membership_events: Vec<ThreadMembershipRecord> = Vec::new();
         let mut speech_results: Vec<SpeechResultRecord> = Vec::new();
         let mut stopped: Option<StoppedRecord> = None;
         let mut last_seq: u64 = 0;
@@ -1365,6 +1434,21 @@ impl ConversationStore {
                         // 停止後に新規投稿が追記された場合も過去の停止状態を解除する（旧ログ互換）
                         stopped = None;
                         posts.push(p);
+                    }
+                }
+                "thread_membership" => {
+                    if let Ok(mut mr) = serde_json::from_value::<ThreadMembershipRecord>(val.clone()) {
+                        if mr.after_res_no == 0 {
+                            mr.after_res_no = posts.last().map(|p| p.res_no).unwrap_or(0);
+                        }
+                        if let Some(ref mut m) = meta {
+                            if !mr.display_name.trim().is_empty() {
+                                m.display_names
+                                    .entry(mr.participant_id.clone())
+                                    .or_insert_with(|| mr.display_name.clone());
+                            }
+                        }
+                        membership_events.push(mr);
                     }
                 }
                 "participant_presence" => {
@@ -1510,6 +1594,7 @@ impl ConversationStore {
             scene_events,
             retracted_events,
             moderator_events,
+            membership_events,
             speech_results,
             stopped,
             last_seq,
@@ -1552,6 +1637,7 @@ impl ConversationStore {
                     stop_reason: detail.stopped.map(|s| s.reason),
                     moderator_id,
                     moderator_name,
+                    member_count: 0,
                     created_at: detail.meta.created_at,
                 });
             }
@@ -1776,6 +1862,11 @@ impl ConversationStore {
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let filter_speaker_name = query
+            .speaker_name
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
         let filter_keyword = query
             .keyword
             .as_deref()
@@ -1834,9 +1925,19 @@ impl ConversationStore {
                     p_entry.active_post_count += 1;
                 }
 
-                // 参加者絞り込み
+                // 参加者絞り込み（ID厳格一致 または 閲覧用の表示名一致）
                 if let Some(pid) = filter_participant {
                     if p.speaker != pid {
+                        continue;
+                    }
+                }
+                if let Some(sname) = filter_speaker_name {
+                    let effective_name = if p.speaker_name.trim().is_empty() {
+                        p.speaker.as_str()
+                    } else {
+                        p.speaker_name.trim()
+                    };
+                    if effective_name != sname {
                         continue;
                     }
                 }
