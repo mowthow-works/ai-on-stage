@@ -178,6 +178,24 @@ export interface ModeratorAssignedRecord {
   created_at: string;
 }
 
+export interface ThreadMembershipRecord {
+  seq: number;
+  thread_id: string;
+  participant_id: string;
+  display_name: string;
+  event_kind: string;
+  actor?: string;
+  after_res_no?: number;
+  created_at: string;
+}
+
+export interface ThreadMembershipUiState {
+  thread_id: string;
+  tracked: boolean;
+  member_ids: string[];
+  explicitly_left_ids: string[];
+}
+
 export interface ThreadDetail {
   meta: ThreadMeta;
   posts: PostRecord[];
@@ -185,6 +203,7 @@ export interface ThreadDetail {
   permission_events: unknown[];
   scene_events?: SceneChangedRecord[];
   moderator_events?: ModeratorAssignedRecord[];
+  membership_events?: ThreadMembershipRecord[];
   speech_results: SpeechResultRecord[];
   stopped?: StoppedRecord | null;
   last_seq: number;

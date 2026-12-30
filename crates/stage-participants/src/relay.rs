@@ -11,6 +11,7 @@
 use crate::adapter::{
     AdapterSendFailure, AdapterStore, ParticipantAdapter, MCP_REPLY_TOTAL_TIMEOUT_SECS,
 };
+use crate::membership::{AutoJoinPolicy, ThreadMembershipStore};
 use crate::turn_hub::{
     PullTurnHub, PullTurnPrompt, PullTurnRecentPost, PullTurnTarget, TurnCommitOutcome,
     TurnRoutingDirective,
@@ -116,11 +117,13 @@ pub struct RelayCoordinator {
     store: ConversationStore,
     registry: Arc<Mutex<ParticipantRegistry>>,
     adapters: Arc<Mutex<AdapterStore>>,
+    membership: Arc<Mutex<ThreadMembershipStore>>,
     turn_hub: PullTurnHub,
     pacer: Arc<Mutex<ParticipantRatePacer>>,
     pacer_config: RatePacerConfig,
     runtime: Arc<Mutex<RelayRuntimeStatus>>,
     stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    stop_override: Arc<Mutex<Option<(StopReason, String, String)>>>,
     pre_turn_guard: Arc<Mutex<Option<PreTurnLeaseGuard>>>,
     speech_waiter: Arc<Mutex<Option<SpeechIdleWaiter>>>,
     wait_for_speech: Arc<AtomicBool>,
@@ -159,15 +162,39 @@ impl RelayCoordinator {
         pacer_config: RatePacerConfig,
         sink: RelayEventSink,
     ) -> Arc<Self> {
+        Self::new_with_turn_hub_and_membership(
+            store,
+            registry,
+            adapters,
+            Arc::new(Mutex::new(ThreadMembershipStore::new(
+                AutoJoinPolicy::LocalAutoJoin,
+            ))),
+            turn_hub,
+            pacer_config,
+            sink,
+        )
+    }
+
+    pub fn new_with_turn_hub_and_membership(
+        store: ConversationStore,
+        registry: Arc<Mutex<ParticipantRegistry>>,
+        adapters: Arc<Mutex<AdapterStore>>,
+        membership: Arc<Mutex<ThreadMembershipStore>>,
+        turn_hub: PullTurnHub,
+        pacer_config: RatePacerConfig,
+        sink: RelayEventSink,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             registry,
             adapters,
+            membership,
             turn_hub,
             pacer: Arc::new(Mutex::new(ParticipantRatePacer::default())),
             pacer_config,
             runtime: Arc::new(Mutex::new(RelayRuntimeStatus::default())),
             stop_tx: Arc::new(Mutex::new(None)),
+            stop_override: Arc::new(Mutex::new(None)),
             pre_turn_guard: Arc::new(Mutex::new(None)),
             speech_waiter: Arc::new(Mutex::new(None)),
             wait_for_speech: Arc::new(AtomicBool::new(true)),
@@ -177,6 +204,10 @@ impl RelayCoordinator {
             closing_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_CLOSING_GRACE_MS)),
             sink,
         })
+    }
+
+    pub fn membership(&self) -> Arc<Mutex<ThreadMembershipStore>> {
+        Arc::clone(&self.membership)
     }
 
     /// テスト専用の閉会余韻ウェイト差し替え（本番の 2 秒固定を外部設定で 0 秒化させないよう `#[cfg(test)]` 限定）。
@@ -234,8 +265,38 @@ impl RelayCoordinator {
     }
 
     pub fn request_stop(&self) -> bool {
+        if let Ok(mut ov) = self.stop_override.lock() {
+            *ov = None;
+        }
         self.turn_hub
             .notify_all_stopped("human_stop", "停止ボタンによりリレー会話が停止されました");
+        if let Ok(guard) = self.stop_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(true);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 指定スレッドが現在リレー進行中であれば安全停止する（他スレッドには影響しない・Issue #56）。
+    pub fn request_stop_for_thread(&self, thread_id: &str, reason: &str, detail: &str) -> bool {
+        let is_target_running = self
+            .runtime
+            .lock()
+            .map(|rt| rt.running && rt.thread_id.as_deref() == Some(thread_id))
+            .unwrap_or(false);
+        if !is_target_running {
+            return false;
+        }
+        if let Ok(mut ov) = self.stop_override.lock() {
+            *ov = Some((
+                StopReason::HostError,
+                reason.to_string(),
+                detail.to_string(),
+            ));
+        }
+        self.turn_hub.notify_all_stopped(reason, detail);
         if let Ok(guard) = self.stop_tx.lock() {
             if let Some(ref tx) = *guard {
                 let _ = tx.send(true);
@@ -261,7 +322,7 @@ impl RelayCoordinator {
         }
         let clamped_rounds = max_rounds.clamp(MIN_MAX_ROUNDS, MAX_MAX_ROUNDS);
 
-        // 対象参加者の抽出＆Prefix 一意性事前チェック（fail-closed）
+        // 対象参加者の抽出（スレッド参加 ∩ 既存権限・接続条件）＆Prefix 一意性事前チェック（fail-closed）
         let eligible: Vec<Participant> = {
             let reg = self
                 .registry
@@ -271,15 +332,18 @@ impl RelayCoordinator {
                 .adapters
                 .lock()
                 .map_err(|_| "adapters lock poisoned".to_string())?;
-            reg.list()
-                .into_iter()
-                .filter(|p| {
-                    p.permissions.can_relay
-                        && p.permissions.can_post
-                        && p.presence != PresenceState::Offline
-                        && adp.has_adapter(&p.participant_id)
-                })
-                .collect()
+            let mem = self
+                .membership
+                .lock()
+                .map_err(|_| "membership lock poisoned".to_string())?;
+            if mem.is_thread_tracked(&thread_id) && mem.member_count(&thread_id) == 0 {
+                return Err(
+                    "このスレッドに参加者がいません。参加者をスレッドへ参加させてから開始してください。"
+                        .to_string(),
+                );
+            }
+            let venue = reg.list();
+            mem.filter_nomination_candidates(&thread_id, &venue, |pid| adp.has_adapter(pid))
         };
 
         let prefix_targets: Vec<PrefixTarget> = eligible
@@ -332,6 +396,9 @@ impl RelayCoordinator {
             if let Ok(mut slot) = self.stop_tx.lock() {
                 *slot = Some(stop_tx);
             }
+            if let Ok(mut ov) = self.stop_override.lock() {
+                *ov = None;
+            }
             rt.running = true;
             rt.thread_id = Some(thread_id.clone());
             rt.moderator_id = Some(first_participant.participant_id.clone());
@@ -379,6 +446,7 @@ impl RelayCoordinator {
 
     fn check_participant_still_eligible(
         &self,
+        thread_id: &str,
         participant_id: &str,
     ) -> Result<(Participant, ParticipantAdapter), (StopReason, &'static str, String)> {
         let participant = {
@@ -394,6 +462,27 @@ impl RelayCoordinator {
             };
             p
         };
+
+        {
+            let Ok(mem) = self.membership.lock() else {
+                return Err((StopReason::HostError, "membership_poisoned", "スレッド参加管理異常".to_string()));
+            };
+            if mem.is_thread_tracked(thread_id) && !mem.is_member(thread_id, participant_id) {
+                let sub = if mem.member_count(thread_id) == 0 {
+                    "thread_empty"
+                } else {
+                    "participant_left_thread"
+                };
+                return Err((
+                    StopReason::HostError,
+                    sub,
+                    format!(
+                        "参加者 {} がこのスレッドから退出したため安全停止しました（履歴は保持され再開可能です）",
+                        participant.display_name
+                    ),
+                ));
+            }
+        }
 
         if !participant.permissions.can_relay || !participant.permissions.can_post {
             return Err((
@@ -434,21 +523,19 @@ impl RelayCoordinator {
         Ok((participant, adapter))
     }
 
-    fn current_prefix_targets(&self) -> Vec<(String, String, PrefixTarget)> {
+    fn current_prefix_targets(&self, thread_id: &str) -> Vec<(String, String, PrefixTarget)> {
         let Ok(reg) = self.registry.lock() else {
             return Vec::new();
         };
         let Ok(adp) = self.adapters.lock() else {
             return Vec::new();
         };
-        reg.list()
+        let Ok(mem) = self.membership.lock() else {
+            return Vec::new();
+        };
+        let venue = reg.list();
+        mem.filter_nomination_candidates(thread_id, &venue, |pid| adp.has_adapter(pid))
             .into_iter()
-            .filter(|p| {
-                p.permissions.can_relay
-                    && p.permissions.can_post
-                    && p.presence != PresenceState::Offline
-                    && adp.has_adapter(&p.participant_id)
-            })
             .map(|p| {
                 let pt = PrefixTarget::from_display_name(&p.participant_id, &p.display_name);
                 (p.participant_id, p.display_name, pt)
@@ -532,7 +619,9 @@ impl RelayCoordinator {
 
         // 先読み時は司会の生存も検査し、一時オフラインのみ通常ターン側の復帰猶予へ委譲する
         if is_prefetch {
-            if let Err((reason, sub, _detail)) = self.check_participant_still_eligible(moderator_id) {
+            if let Err((reason, sub, _detail)) =
+                self.check_participant_still_eligible(thread_id, moderator_id)
+            {
                 if sub == "participant_offline" {
                     return Err(TurnFetchError::DeferToNormalTurn);
                 }
@@ -549,8 +638,8 @@ impl RelayCoordinator {
             }
         }
 
-        // 対象話者の権限・presence・アダプタ生存を再チェック
-        let (recipient, adapter) = match self.check_participant_still_eligible(speaker_id) {
+        // 対象話者の権限・presence・スレッド参加・アダプタ生存を再チェック
+        let (recipient, adapter) = match self.check_participant_still_eligible(thread_id, speaker_id) {
             Ok(v) => v,
             Err((reason, sub, detail)) => {
                 return Err(TurnFetchError::Stop {
@@ -639,7 +728,7 @@ impl RelayCoordinator {
             }
         }
 
-        let targets_now = self.current_prefix_targets();
+        let targets_now = self.current_prefix_targets(thread_id);
         let prefix_targets: Vec<PrefixTarget> =
             targets_now.iter().map(|(_, _, pt)| pt.clone()).collect();
         let other_targets: Vec<(String, String)> = targets_now
@@ -787,6 +876,7 @@ impl RelayCoordinator {
             let (elapsed_done_tx, mut elapsed_done_rx) = watch::channel(false);
             let coord_timer = Arc::clone(self);
             let self_pid_timer = recipient.participant_id.clone();
+            let thread_id_timer = thread_id.to_string();
             let wait_started = Instant::now();
             let timer_handle = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -798,7 +888,7 @@ impl RelayCoordinator {
                             let refreshed_targets: Option<Vec<PullTurnTarget>> = if is_human_turn {
                                 Some(
                                     coord_timer
-                                        .current_prefix_targets()
+                                        .current_prefix_targets(&thread_id_timer)
                                         .into_iter()
                                         .filter(|(pid, _, _)| pid != &self_pid_timer)
                                         .map(|(pid, name, _)| PullTurnTarget {
@@ -1099,7 +1189,7 @@ impl RelayCoordinator {
                     // 司会が明示退出・権限解除・アダプタ切断された場合は即時安全停止する。
                     // 一時的な Offline のみ TTL 相当（最大 30 秒、累計上限 90 秒）だけ復帰猶予を設け、復帰すれば続行する。
                     if let Err((reason, sub, _detail)) =
-                        self.check_participant_still_eligible(&moderator_id)
+                        self.check_participant_still_eligible(&thread_id, &moderator_id)
                     {
                         let mut recovered = false;
                         if sub == "participant_offline"
@@ -1130,7 +1220,7 @@ impl RelayCoordinator {
                                 }
                                 moderator_grace_used_total_secs =
                                     moderator_grace_used_total_secs.saturating_add(1);
-                                match self.check_participant_still_eligible(&moderator_id) {
+                                match self.check_participant_still_eligible(&thread_id, &moderator_id) {
                                     Ok(_) => {
                                         recovered = true;
                                         self.emit_status_update(|rt| {
@@ -1238,7 +1328,7 @@ impl RelayCoordinator {
             // 人間ターンは無期限待機中に UI の指名先チップを動的同期しているため、受理時も最新メンバーで判定する。
             // AI ターンはプロンプトで提示済みのリストで判定し、権限変更時は次ターンの安全検査（relay_permission_revoked）へ正しく通す。
             if is_human_turn {
-                let latest_targets = self.current_prefix_targets();
+                let latest_targets = self.current_prefix_targets(&thread_id);
                 prefix_targets = latest_targets.iter().map(|(_, _, pt)| pt.clone()).collect();
                 other_targets = latest_targets
                     .iter()
@@ -1849,6 +1939,20 @@ impl RelayCoordinator {
                     final_possible_sent = false;
                     final_detail = detail;
                     break;
+                }
+            }
+        }
+
+        if let Ok(mut ov) = self.stop_override.lock() {
+            if let Some((ov_reason, ov_sub, ov_detail)) = ov.take() {
+                if final_reason == StopReason::HumanStop
+                    || (final_reason == StopReason::SendUncertain
+                        && final_sub.as_deref() == Some("pull_turn_channel_closed"))
+                {
+                    final_reason = ov_reason;
+                    final_sub = Some(ov_sub);
+                    final_possible_sent = false;
+                    final_detail = ov_detail;
                 }
             }
         }
@@ -3831,6 +3935,157 @@ mod tests {
             d.stopped.as_ref().unwrap().sub_reason.as_deref(),
             Some("relay_permission_revoked")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn issue56_relay_restricts_nomination_to_thread_members_and_rejects_non_member_venue_ai() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_relay_issue56_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = ConversationStore::new(dir.clone());
+        let reg = Arc::new(Mutex::new(ParticipantRegistry::new()));
+        let adp = Arc::new(Mutex::new(AdapterStore::new()));
+        let mem = Arc::new(Mutex::new(ThreadMembershipStore::new(
+            AutoJoinPolicy::LocalAutoJoin,
+        )));
+        let hub = PullTurnHub::new();
+
+        // 会場には A・B・C の 3 名がいる
+        {
+            let mut r = reg.lock().unwrap();
+            let mut a = adp.lock().unwrap();
+            for (id, name) in [("p_a", "アリス"), ("p_b", "ボブ"), ("p_c", "キャロル")] {
+                r.register_local_participant(id, name, crate::ParticipantManifest::default());
+                a.insert(
+                    id.to_string(),
+                    ParticipantAdapter::PullTurn(crate::adapter::PullTurnAdapter {
+                        participant_id: id.to_string(),
+                        display_name: name.to_string(),
+                        mascot_enhancement: None,
+                    }),
+                );
+            }
+        }
+
+        let mut names = HashMap::new();
+        names.insert("p_a".to_string(), "アリス".to_string());
+        names.insert("p_b".to_string(), "ボブ".to_string());
+        let meta = store
+            .create_thread(
+                "スレッド参加者限定リレー",
+                "stage_relay",
+                vec!["p_a".to_string(), "p_b".to_string()],
+                names,
+                4,
+                json!({}),
+            )
+            .unwrap();
+        // このスレッドに参加しているのは A と B だけ（C は会場にいるが観覧のみ）
+        mem.lock()
+            .unwrap()
+            .initialize_new_thread(&meta.thread_id, &["p_a".to_string(), "p_b".to_string()]);
+
+        let coord = RelayCoordinator::new_with_turn_hub_and_membership(
+            store.clone(),
+            Arc::clone(&reg),
+            Arc::clone(&adp),
+            Arc::clone(&mem),
+            hub.clone(),
+            RatePacerConfig {
+                min_interval: Duration::ZERO,
+                window: Duration::from_secs(60),
+                max_per_window: 100,
+            },
+            Arc::new(|_| {}),
+        );
+        coord.set_wait_for_speech(false);
+        coord.set_prefetch_next_speaker(false);
+        coord.set_closing_grace_ms_for_test(0);
+
+        // スレッド未参加の C を司会にして開始しようとすると拒否される
+        assert!(coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "スレッド参加者限定リレー".to_string(),
+                "p_c".to_string(),
+                4,
+                |f| {
+                    tokio::spawn(f);
+                },
+            )
+            .is_err());
+
+        // A を司会として開始
+        let hub_a = hub.clone();
+        let wait_a = tokio::spawn(async move { hub_a.wait_for_turn("p_a", 5).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        coord
+            .start_relay(
+                meta.thread_id.clone(),
+                "スレッド参加者限定リレー".to_string(),
+                "p_a".to_string(),
+                4,
+                |f| {
+                    tokio::spawn(f);
+                },
+            )
+            .unwrap();
+
+        let turn_a = match wait_a.await.unwrap() {
+            crate::turn_hub::WaitTurnOutcome::Turn(p) => p,
+            other => panic!("expected Turn for p_a, got {:?}", other),
+        };
+        // A の指名候補に B は含まれるが、会場にいてもスレッド未参加の C は含まれない
+        let target_ids: Vec<&str> = turn_a
+            .available_targets
+            .iter()
+            .map(|t| t.participant_id.as_str())
+            .collect();
+        assert_eq!(target_ids, vec!["p_b"]);
+        assert!(!turn_a.available_targets.iter().any(|t| t.participant_id == "p_c"));
+
+        // 司会 A が B を指名 → B のターンが来る前に B がスレッド退出 → 安全停止（自動閉会しない）
+        let hub_b = hub.clone();
+        let wait_b = tokio::spawn(async move { hub_b.wait_for_turn("p_b", 5).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 先に B をスレッドから明示退出させる（会場レジストリには残したまま）
+        mem.lock().unwrap().leave_thread_explicit(&meta.thread_id, "p_b");
+
+        let rxa = hub
+            .submit_turn_reply_with_routing(
+                "p_a",
+                &turn_a.turn_id,
+                "ボブに聞くね".to_string(),
+                TurnRoutingDirective {
+                    action: Some("continue".to_string()),
+                    next_speaker: Some("p_b".to_string()),
+                },
+            )
+            .unwrap();
+        let _ = rxa.await.unwrap().unwrap();
+
+        for _ in 0..40 {
+            if !coord.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!coord.is_running());
+        let d = store.load_thread(&meta.thread_id).unwrap();
+        let stopped = d.stopped.as_ref().expect("should be stopped");
+        assert_ne!(
+            stopped.reason,
+            stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED,
+            "should NOT auto-close"
+        );
+        assert_eq!(stopped.sub_reason.as_deref(), Some("participant_left_thread"));
+        // B は会場に残っており C へも一切配信されていない
+        assert!(reg.lock().unwrap().get("p_b").is_some());
+        let _ = wait_b.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

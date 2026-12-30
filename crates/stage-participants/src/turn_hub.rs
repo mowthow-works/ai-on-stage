@@ -660,6 +660,39 @@ impl PullTurnHub {
             }
         }
     }
+
+    /// 特定スレッドに紐づく待機ターンだけを安全解除する（会場セッションや別スレッドの待機は維持・Issue #56）。
+    pub fn cancel_participant_in_thread(
+        &self,
+        participant_id: &str,
+        thread_id: &str,
+        reason: &str,
+        detail: &str,
+    ) -> bool {
+        if let Ok(mut g) = self.inner.lock() {
+            let matches_thread = g
+                .pending_turns
+                .get(participant_id)
+                .map(|t| !t.used && t.reply_tx.is_some() && t.prompt.thread_id == thread_id)
+                .unwrap_or(false);
+            if matches_thread {
+                if let Some(mut turn) = g.pending_turns.remove(participant_id) {
+                    let tid = turn.turn_id.clone();
+                    turn.used = true;
+                    let _ = turn.reply_tx.take();
+                    g.record_consumed_turn(tid);
+                }
+                if let Some(waiter) = g.waiters.remove(participant_id) {
+                    let _ = waiter.tx.send(WaitTurnOutcome::Stopped {
+                        reason: reason.to_string(),
+                        detail: detail.to_string(),
+                    });
+                }
+                return true;
+            }
+        }
+        false
+    }
 }
 
 async fn wait_for_stop_flag(stop_rx: &mut watch::Receiver<bool>) {

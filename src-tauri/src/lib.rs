@@ -50,8 +50,9 @@ use stage_participants::manifest_import::{parse_stage_manifest_json, ImportedSta
 use stage_participants::relay::{RelayCoordinator, RelayEvent, RelayRuntimeStatus};
 use stage_participants::turn_hub::{PullTurnHub, TurnRoutingDirective};
 use stage_participants::{
-    ClientKind, Participant, ParticipantManifest, ParticipantPermissions, ParticipantRegistry,
-    PresenceState,
+    AutoJoinPolicy, ClientKind, Participant, ParticipantManifest, ParticipantPermissions,
+    ParticipantRegistry, PresenceState, ThreadJoinOutcome, ThreadLeaveOutcome,
+    ThreadMembershipStore,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -81,6 +82,8 @@ pub struct AppState {
     pub store: ConversationStore,
     pub registry: Arc<Mutex<ParticipantRegistry>>,
     pub adapters: Arc<Mutex<AdapterStore>>,
+    pub membership: Arc<Mutex<ThreadMembershipStore>>,
+    pub selected_thread_id: Arc<Mutex<Option<String>>>,
     pub stage_leases: Arc<Mutex<HashMap<String, ActiveMascotLease>>>,
     pub stashed_mascot_permissions: Arc<Mutex<HashMap<String, ParticipantPermissions>>>,
     pub avatar_cache: AvatarCacheStore,
@@ -732,11 +735,280 @@ async fn accept_drop_join(
     .await
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadMembershipUiState {
+    pub thread_id: String,
+    pub tracked: bool,
+    pub member_ids: Vec<String>,
+    pub explicitly_left_ids: Vec<String>,
+}
+
+fn is_thread_closed_in_store(store: &ConversationStore, thread_id: &str) -> bool {
+    store
+        .load_thread(thread_id)
+        .ok()
+        .and_then(|d| d.stopped)
+        .map(|s| s.reason.as_str() == stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED)
+        .unwrap_or(false)
+}
+
+fn build_thread_membership_ui_state(
+    mem: &ThreadMembershipStore,
+    thread_id: &str,
+) -> ThreadMembershipUiState {
+    let snap = mem.snapshot_for_thread(thread_id);
+    ThreadMembershipUiState {
+        thread_id: snap.thread_id,
+        tracked: mem.is_thread_tracked(thread_id),
+        member_ids: snap.member_ids,
+        explicitly_left_ids: snap.explicitly_left_ids,
+    }
+}
+
+fn auto_join_venue_entrant_to_thread(
+    app: &AppHandle,
+    state: &AppState,
+    participant: &Participant,
+) {
+    let relay_status = state.relay.status();
+    let running_target: Option<(String, bool)> = if relay_status.running {
+        relay_status.thread_id.map(|tid| {
+            let closed = is_thread_closed_in_store(&state.store, &tid);
+            (tid, closed)
+        })
+    } else {
+        None
+    };
+    let selected_target: Option<(String, bool)> = state
+        .selected_thread_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|tid| {
+            let closed = is_thread_closed_in_store(&state.store, &tid);
+            (tid, closed)
+        });
+
+    let mut joined_tid: Option<String> = None;
+    let mut ui_state: Option<ThreadMembershipUiState> = None;
+    if let Ok(mut mem) = state.membership.lock() {
+        let outcome = mem.auto_join_on_venue_enter(
+            &participant.participant_id,
+            running_target.as_ref().map(|(id, c)| (id.as_str(), *c)),
+            selected_target.as_ref().map(|(id, c)| (id.as_str(), *c)),
+        );
+        if let Some((tid, ThreadJoinOutcome::Joined)) = outcome {
+            ui_state = Some(build_thread_membership_ui_state(&mem, &tid));
+            joined_tid = Some(tid);
+        }
+    }
+    if let Some(ref tid) = joined_tid {
+        let _ = state.store.append_thread_membership(
+            tid,
+            &participant.participant_id,
+            &participant.display_name,
+            "joined",
+            "auto_join",
+        );
+    }
+    if let Some(st) = ui_state {
+        let _ = app.emit("stage:thread_membership_changed", &st);
+    }
+}
+
+fn remove_venue_departed_from_threads(
+    app: &AppHandle,
+    state: &AppState,
+    participant_id: &str,
+    display_name: &str,
+    actor: &str,
+) {
+    let affected: Vec<(String, usize, ThreadMembershipUiState)> =
+        if let Ok(mut mem) = state.membership.lock() {
+            mem.remove_from_venue(participant_id)
+                .into_iter()
+                .map(|(tid, rem)| {
+                    let st = build_thread_membership_ui_state(&mem, &tid);
+                    (tid, rem, st)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    for (tid, rem, st) in affected {
+        let _ = state.store.append_thread_membership(
+            &tid,
+            participant_id,
+            display_name,
+            "left",
+            actor,
+        );
+        let _ = app.emit("stage:thread_membership_changed", &st);
+        if rem == 0 {
+            let _ = state.relay.request_stop_for_thread(
+                &tid,
+                "thread_empty",
+                "このスレッドの参加者が0名になったため進行を停止しました（履歴は保持され再開可能です）",
+            );
+        }
+    }
+}
+
+#[tauri::command]
+fn get_thread_membership(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<ThreadMembershipUiState, String> {
+    let mem = state
+        .membership
+        .lock()
+        .map_err(|_| "membership lock poisoned".to_string())?;
+    Ok(build_thread_membership_ui_state(&mem, thread_id.trim()))
+}
+
+#[tauri::command]
+fn set_selected_thread(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<(), String> {
+    let cleaned = thread_id
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if let Ok(mut g) = state.selected_thread_id.lock() {
+        *g = cleaned;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn join_thread_participant(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    participant_id: String,
+) -> Result<ThreadMembershipUiState, String> {
+    let tid = thread_id.trim().to_string();
+    let pid = participant_id.trim().to_string();
+    if tid.is_empty() || pid.is_empty() {
+        return Err("thread_id と participant_id を指定してください。".to_string());
+    }
+    let detail = state.store.load_thread(&tid)?;
+    let is_closed = detail
+        .stopped
+        .as_ref()
+        .map(|s| s.reason.as_str() == stage_core::stop_reason::STOP_REASON_MODERATOR_CLOSED)
+        .unwrap_or(false);
+    if is_closed {
+        return Err("すでに閉会済みのスレッドには参加できません。".to_string());
+    }
+    let participant = {
+        let reg = state
+            .registry
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        reg.get(&pid)
+            .cloned()
+            .ok_or_else(|| "対象の参加者が会場に見つかりません。".to_string())?
+    };
+
+    let (outcome, ui_state) = {
+        let mut mem = state
+            .membership
+            .lock()
+            .map_err(|_| "membership lock poisoned".to_string())?;
+        let o = mem.join_thread_explicit(&tid, &pid, false);
+        let st = build_thread_membership_ui_state(&mem, &tid);
+        (o, st)
+    };
+    if outcome == ThreadJoinOutcome::Joined {
+        let _ = state.store.append_thread_membership(
+            &tid,
+            &participant.participant_id,
+            &participant.display_name,
+            "joined",
+            "ui",
+        );
+        let _ = app.emit("stage:thread_membership_changed", &ui_state);
+    }
+    Ok(ui_state)
+}
+
+#[tauri::command]
+fn leave_thread_participant(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    participant_id: String,
+) -> Result<ThreadMembershipUiState, String> {
+    let tid = thread_id.trim().to_string();
+    let pid = participant_id.trim().to_string();
+    if tid.is_empty() || pid.is_empty() {
+        return Err("thread_id と participant_id を指定してください。".to_string());
+    }
+    let display_name = state
+        .registry
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&pid).map(|p| p.display_name.clone()))
+        .unwrap_or_else(|| pid.clone());
+
+    let (leave_outcome, ui_state) = {
+        let mut mem = state
+            .membership
+            .lock()
+            .map_err(|_| "membership lock poisoned".to_string())?;
+        let o = mem.leave_thread_explicit(&tid, &pid);
+        let st = build_thread_membership_ui_state(&mem, &tid);
+        (o, st)
+    };
+
+    if let ThreadLeaveOutcome::Left { remaining_members } = leave_outcome {
+        let _ = state
+            .store
+            .append_thread_membership(&tid, &pid, &display_name, "left", "ui");
+        let _ = app.emit("stage:thread_membership_changed", &ui_state);
+
+        let relay_status = state.relay.status();
+        let is_running_here =
+            relay_status.running && relay_status.thread_id.as_deref() == Some(tid.as_str());
+        let is_moderator_here =
+            is_running_here && relay_status.moderator_id.as_deref() == Some(pid.as_str());
+
+        if remaining_members == 0 {
+            let _ = state.relay.request_stop_for_thread(
+                &tid,
+                "thread_empty",
+                "このスレッドの参加者が0名になったため進行を停止しました（履歴は保持され再開可能です）",
+            );
+        } else if is_moderator_here {
+            let _ = state.relay.request_stop_for_thread(
+                &tid,
+                "moderator_left_thread",
+                "司会がこのスレッドから退出したため進行を停止しました（別の司会を選んで再開可能です）",
+            );
+        }
+    }
+
+    // stop_override 設定後に当該スレッドの待機ターンだけ安全解除（会場セッションや別スレッドは維持）
+    state.turn_hub.cancel_participant_in_thread(
+        &pid,
+        &tid,
+        "participant_left_thread",
+        "このスレッドから退出されました",
+    );
+
+    Ok(ui_state)
+}
+
 fn change_thread_moderator_inner(
     relay_running: bool,
     store: &ConversationStore,
     registry: &Arc<Mutex<ParticipantRegistry>>,
     adapters: &Arc<Mutex<AdapterStore>>,
+    membership: &Arc<Mutex<ThreadMembershipStore>>,
     thread_id: &str,
     moderator_id: &str,
 ) -> Result<ThreadDetail, String> {
@@ -759,10 +1031,19 @@ fn change_thread_moderator_inner(
         let adp = adapters
             .lock()
             .map_err(|_| "adapters lock poisoned".to_string())?;
+        let mem = membership
+            .lock()
+            .map_err(|_| "membership lock poisoned".to_string())?;
         let p = reg
             .get(moderator_id)
             .cloned()
             .ok_or_else(|| "指定された参加者が舞台に見つかりません。".to_string())?;
+        if mem.is_thread_tracked(thread_id) && !mem.is_member(thread_id, &p.participant_id) {
+            return Err(format!(
+                "「{}」はこのスレッドに参加していないため司会に設定できません。先にスレッドへ参加させてください。",
+                p.display_name
+            ));
+        }
         if !p.permissions.can_relay
             || !p.permissions.can_post
             || p.presence == PresenceState::Offline
@@ -792,6 +1073,7 @@ fn change_thread_moderator(
         &state.store,
         &state.registry,
         &state.adapters,
+        &state.membership,
         &thread_id,
         &moderator_id,
     )
@@ -1130,6 +1412,13 @@ async fn kick_participant(
         "participant_kicked",
         "管理者により舞台から退出されました",
     );
+    remove_venue_departed_from_threads(
+        &app,
+        &state,
+        &departed.participant_id,
+        &departed.display_name,
+        "kicked",
+    );
 
     // マスコットリース・キャッシュをクリーンアップ。
     // persist_token=true で保存済みのマスコット設定は「近くのマスコット」からワンクリック再招待できるよう残す
@@ -1350,6 +1639,13 @@ async fn leave_all_participants(
             &departed.participant_id,
             "session_closed",
             "会議終了により舞台から一括退出されました",
+        );
+        remove_venue_departed_from_threads(
+            &app,
+            &state,
+            &departed.participant_id,
+            &departed.display_name,
+            "bulk_leave",
         );
 
         state
@@ -2270,6 +2566,7 @@ async fn register_mascot_adapter(
 
     // 立ち絵ダウンロード前に先行して参加者席をUIへ反映（その真上に竜巻演出を重ねられるようにする）
     let _ = app.emit("stage:participant_updated", &updated_participant);
+    auto_join_venue_entrant_to_thread(&app, &state, &updated_participant);
     let _ = app.emit(
         "stage:drop_join_progress",
         serde_json::json!({
@@ -2359,6 +2656,7 @@ async fn register_mascot_adapter(
     }
 
     let _ = app.emit("stage:participant_updated", &updated_participant);
+    auto_join_venue_entrant_to_thread(&app, &state, &updated_participant);
     let _ = app.emit(
         "stage:mascot_adapters_updated",
         state
@@ -2694,6 +2992,7 @@ async fn summon_discovered_mascot(
     }
 
     let _ = app.emit("stage:participant_updated", &updated_participant);
+    auto_join_venue_entrant_to_thread(&app, &state, &updated_participant);
     let _ = app.emit(
         "stage:mascot_adapters_updated",
         state
@@ -4638,6 +4937,7 @@ fn set_human_participation(
             );
         }
         let _ = app.emit("stage:participant_updated", &p);
+        auto_join_venue_entrant_to_thread(&app, &state, &p);
     } else {
         state.turn_hub.cancel_participant(
             HUMAN_HOST_PARTICIPANT_ID,
@@ -4653,6 +4953,13 @@ fn set_human_participation(
             adp.remove(HUMAN_HOST_PARTICIPANT_ID);
         }
         if let Some(p) = removed {
+            remove_venue_departed_from_threads(
+                &app,
+                &state,
+                &p.participant_id,
+                &p.display_name,
+                "venue_leave",
+            );
             cleanup_participant_ephemeral_voices(
                 &app,
                 &state.voice_prefs,
@@ -4752,13 +5059,31 @@ fn create_thread(
     let meta = state.store.create_thread(
         &topic,
         mode.as_deref().unwrap_or("stage_relay"),
-        participant_ids,
+        participant_ids.clone(),
         display_names,
         max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS),
         serde_json::to_value(&speech_cfg).unwrap_or_else(|_| json!({})),
     )?;
 
+    // Issue #56: 新規スレッド作成時専用で、作成時点の会場参加者全員を初期メンバーとして登録する
+    let membership_ui_state = if let Ok(mut mem) = state.membership.lock() {
+        mem.initialize_new_thread(&meta.thread_id, &participant_ids);
+        Some(build_thread_membership_ui_state(&mem, &meta.thread_id))
+    } else {
+        None
+    };
+    if let Ok(mut sel) = state.selected_thread_id.lock() {
+        *sel = Some(meta.thread_id.clone());
+    }
+
     for p in &participants {
+        let _ = state.store.append_thread_membership(
+            &meta.thread_id,
+            &p.participant_id,
+            &p.display_name,
+            "joined",
+            "thread_created",
+        );
         let _ = state.store.append_presence(
             &meta.thread_id,
             &p.participant_id,
@@ -4766,6 +5091,9 @@ fn create_thread(
             "joined",
             p.presence.as_str(),
         );
+    }
+    if let Some(st) = membership_ui_state {
+        let _ = app.emit("stage:thread_membership_changed", &st);
     }
 
     // 振り返り再生の冒頭再現のため、スレッド作成時の初期場面状態を 1 件記録する
@@ -5286,13 +5614,18 @@ pub fn run() {
             };
             let startup_voice_cleanup_notice = Arc::new(Mutex::new(combined_notice));
             let voice_prefs = Arc::new(Mutex::new(voice_prefs_store));
+            let membership = Arc::new(Mutex::new(ThreadMembershipStore::new(
+                AutoJoinPolicy::LocalAutoJoin,
+            )));
+            let selected_thread_id = Arc::new(Mutex::new(None::<String>));
             let relay_speech_cfg = Arc::clone(&speech_config);
             let relay_voice_prefs = Arc::clone(&voice_prefs);
             let relay_audio = Arc::clone(&audio);
-            let relay = RelayCoordinator::new_with_turn_hub(
+            let relay = RelayCoordinator::new_with_turn_hub_and_membership(
                 store.clone(),
                 Arc::clone(&registry),
                 Arc::clone(&adapters),
+                Arc::clone(&membership),
                 turn_hub.clone(),
                 RatePacerConfig::production(),
                 Arc::new(move |ev: RelayEvent| match ev {
@@ -5334,6 +5667,8 @@ pub fn run() {
             let mcp_voice_prefs = Arc::clone(&voice_prefs);
             let mcp_audio = Arc::clone(&audio);
             let relay_for_mcp = Arc::clone(&relay);
+            let relay_for_stop = Arc::clone(&relay);
+            let selected_for_mcp = Arc::clone(&selected_thread_id);
             let mcp_started = tauri::async_runtime::block_on(start_mcp_http_server(
                 store.clone(),
                 Arc::clone(&registry),
@@ -5344,8 +5679,15 @@ pub fn run() {
                     avatar_cache_dir: Some(default_avatar_cache_dir()),
                     scene_layouts_path: Some(default_scene_layouts_path()),
                     adapters: Some(Arc::clone(&adapters)),
+                    membership: Some(Arc::clone(&membership)),
                     turn_hub: Some(turn_hub.clone()),
                     relay_status_provider: Some(Arc::new(move || Some(relay_for_mcp.status()))),
+                    selected_thread_provider: Some(Arc::new(move || {
+                        selected_for_mcp.lock().ok().and_then(|g| g.clone())
+                    })),
+                    thread_stop_handler: Some(Arc::new(move |tid: &str, reason: &str, detail: &str| {
+                        let _ = relay_for_stop.request_stop_for_thread(tid, reason, detail);
+                    })),
                     presence_ttl_secs: 30,
                     pacer_config: RatePacerConfig::production(),
                     demo_mode,
@@ -5413,6 +5755,15 @@ pub fn run() {
                             }),
                         );
                     }
+                    McpServerEvent::ThreadMembershipChanged(snap) => {
+                        let ui_state = ThreadMembershipUiState {
+                            thread_id: snap.thread_id,
+                            tracked: true,
+                            member_ids: snap.member_ids,
+                            explicitly_left_ids: snap.explicitly_left_ids,
+                        };
+                        let _ = mcp_app.emit("stage:thread_membership_changed", &ui_state);
+                    }
                 }),
             ))
             .ok();
@@ -5472,6 +5823,8 @@ pub fn run() {
                 store,
                 registry,
                 adapters,
+                membership,
+                selected_thread_id,
                 stage_leases,
                 stashed_mascot_permissions: Arc::new(Mutex::new(HashMap::new())),
                 avatar_cache,
@@ -5500,6 +5853,10 @@ pub fn run() {
             stalled_mascot_sessions,
             open_stalled_mascot_session,
             accept_drop_join,
+            get_thread_membership,
+            set_selected_thread,
+            join_thread_participant,
+            leave_thread_participant,
             change_thread_moderator,
             close_stopped_thread,
             get_initial_state,
@@ -6010,6 +6367,9 @@ mod tests {
         let store = ConversationStore::new(dir.clone());
         let reg = Arc::new(Mutex::new(ParticipantRegistry::new()));
         let adp = Arc::new(Mutex::new(AdapterStore::new()));
+        let mem = Arc::new(Mutex::new(ThreadMembershipStore::new(
+            AutoJoinPolicy::LocalAutoJoin,
+        )));
 
         let (alice_id, bob_id, off_id) = {
             let mut r = reg.lock().unwrap();
@@ -6061,16 +6421,21 @@ mod tests {
             .unwrap();
 
         // 1. 進行中は拒否
-        assert!(change_thread_moderator_inner(true, &store, &reg, &adp, &meta.thread_id, &bob_id).is_err());
+        assert!(change_thread_moderator_inner(true, &store, &reg, &adp, &mem, &meta.thread_id, &bob_id).is_err());
 
         // 2. オフライン参加者は拒否
-        assert!(change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &off_id).is_err());
+        assert!(change_thread_moderator_inner(false, &store, &reg, &adp, &mem, &meta.thread_id, &off_id).is_err());
+
+        // 2.5 追跡済みスレッドで未参加（観覧のみ）メンバーは司会に設定不可（Issue #56）
+        mem.lock().unwrap().initialize_new_thread(&meta.thread_id, &[alice_id.clone()]);
+        assert!(change_thread_moderator_inner(false, &store, &reg, &adp, &mem, &meta.thread_id, &bob_id).is_err());
+        mem.lock().unwrap().join_thread_explicit(&meta.thread_id, &bob_id, false);
 
         // 3. 停止中にボブへ変更成功＆再実行しても重複記録しない
-        let d1 = change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &bob_id).unwrap();
+        let d1 = change_thread_moderator_inner(false, &store, &reg, &adp, &mem, &meta.thread_id, &bob_id).unwrap();
         assert_eq!(d1.meta.moderator_id.as_deref(), Some(bob_id.as_str()));
         assert_eq!(d1.moderator_events.len(), 2);
-        let d2 = change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &bob_id).unwrap();
+        let d2 = change_thread_moderator_inner(false, &store, &reg, &adp, &mem, &meta.thread_id, &bob_id).unwrap();
         assert_eq!(d2.moderator_events.len(), 2);
 
         // 4. 閉会済み（moderator_closed）は拒否
@@ -6084,7 +6449,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        assert!(change_thread_moderator_inner(false, &store, &reg, &adp, &meta.thread_id, &alice_id).is_err());
+        assert!(change_thread_moderator_inner(false, &store, &reg, &adp, &mem, &meta.thread_id, &alice_id).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

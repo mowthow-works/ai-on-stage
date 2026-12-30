@@ -114,6 +114,25 @@ pub struct TimelineSceneEvent {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TimelineMembershipEvent {
+    pub seq: u64,
+    pub after_res_no: u32,
+    pub participant_id: String,
+    pub display_name: String,
+    pub event_kind: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TimelineModeratorEvent {
+    pub seq: u64,
+    pub after_res_no: u32,
+    pub moderator_id: String,
+    pub moderator_name: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ReplayTimeline {
     pub schema_version: u32,
     pub thread_id: String,
@@ -129,6 +148,10 @@ pub struct ReplayTimeline {
     pub initial_scene: TimelineSceneState,
     #[serde(default)]
     pub scene_events: Vec<TimelineSceneEvent>,
+    #[serde(default)]
+    pub membership_events: Vec<TimelineMembershipEvent>,
+    #[serde(default)]
+    pub moderator_events: Vec<TimelineModeratorEvent>,
     pub stopped: Option<TimelineStopped>,
 }
 
@@ -266,6 +289,52 @@ pub fn build_replay_timeline(
             .get(pid)
             .cloned()
             .unwrap_or_else(|| pid.clone());
+        let vm = visual_meta.get(pid);
+        let accent_color = sanitize_hex_color(
+            vm.map(|v| v.accent_color.as_str()).unwrap_or(""),
+            pid,
+        );
+        let voice_id = sanitize_voice_id(vm.map(|v| v.voice_id.as_str()).unwrap_or("mio"));
+        let avatar_label = vm
+            .map(|v| v.avatar_label.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(2).collect())
+            .unwrap_or_else(|| {
+                display_name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "A".to_string())
+            });
+        participants_map.insert(
+            pid.clone(),
+            TimelineParticipant {
+                participant_id: pid.clone(),
+                display_name,
+                accent_color,
+                avatar_label,
+                voice_id,
+            },
+        );
+        participant_order.push(pid.clone());
+    }
+
+    // 途中参加イベント（thread_membership: joined）に登場した参加者も発言有無を問わず振り返り参加者へ登録
+    for ev in &detail.membership_events {
+        if ev.event_kind != "joined" || participants_map.contains_key(&ev.participant_id) {
+            continue;
+        }
+        let pid = &ev.participant_id;
+        let display_name = if !ev.display_name.trim().is_empty() {
+            ev.display_name.clone()
+        } else {
+            detail
+                .meta
+                .display_names
+                .get(pid)
+                .cloned()
+                .unwrap_or_else(|| pid.clone())
+        };
         let vm = visual_meta.get(pid);
         let accent_color = sanitize_hex_color(
             vm.map(|v| v.accent_color.as_str()).unwrap_or(""),
@@ -479,6 +548,30 @@ pub fn build_replay_timeline(
         });
     }
 
+    let membership_events: Vec<TimelineMembershipEvent> = detail
+        .membership_events
+        .iter()
+        .map(|ev| TimelineMembershipEvent {
+            seq: ev.seq,
+            after_res_no: ev.after_res_no,
+            participant_id: ev.participant_id.clone(),
+            display_name: ev.display_name.clone(),
+            event_kind: ev.event_kind.clone(),
+            created_at: ev.created_at.clone(),
+        })
+        .collect();
+    let moderator_events: Vec<TimelineModeratorEvent> = detail
+        .moderator_events
+        .iter()
+        .map(|ev| TimelineModeratorEvent {
+            seq: ev.seq,
+            after_res_no: ev.after_res_no,
+            moderator_id: ev.moderator_id.clone(),
+            moderator_name: ev.moderator_name.clone(),
+            created_at: ev.created_at.clone(),
+        })
+        .collect();
+
     ReplayTimeline {
         schema_version: TIMELINE_SCHEMA_VERSION,
         thread_id: detail.meta.thread_id.clone(),
@@ -492,6 +585,8 @@ pub fn build_replay_timeline(
         cues,
         initial_scene,
         scene_events,
+        membership_events,
+        moderator_events,
         stopped,
     }
 }
@@ -848,6 +943,98 @@ mod tests {
         let tl_no_meta = build_replay_timeline(&detail, &HashMap::new());
         assert!(tl_no_meta.cues[0].accent_color.starts_with('#'));
         assert!(tl_no_meta.participants.iter().all(|p| p.participant_id != "p_human"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue56_membership_and_moderator_events_integrate_with_replay_without_consuming_res_no() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_on_stage_tl_issue56_{}",
+            Uuid::new_v4().simple()
+        ));
+        let store = ConversationStore::new(dir.clone());
+        let mut names = HashMap::new();
+        names.insert("p_a".to_string(), "アリス".to_string());
+        names.insert("p_b".to_string(), "ボブ".to_string());
+
+        let meta = store
+            .create_thread(
+                "途中参加と司会交代テスト",
+                "stage_relay",
+                vec!["p_a".to_string(), "p_b".to_string()],
+                names,
+                6,
+                json!({}),
+            )
+            .unwrap();
+        store.append_moderator_assigned(&meta.thread_id, "p_a", "アリス").unwrap();
+        let p1 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_a".to_string(),
+                speaker_name: "アリス".to_string(),
+                target: Some("p_b".to_string()),
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "開始します".to_string(),
+                raw_text: "開始します".to_string(),
+                voice_snapshot: json!({ "voice_id": "mio" }),
+                speech_enabled: true,
+                prefix_decision: "structured".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mcp_board".to_string(),
+            })
+            .unwrap();
+        assert_eq!(p1.res_no, 1);
+
+        // 途中参加（未発言）と途中退出・司会交代を記録（res_no は消費しない）
+        let m_join = store
+            .append_thread_membership(&meta.thread_id, "p_c", "キャロル", "joined", "ui")
+            .unwrap();
+        assert_eq!(m_join.after_res_no, 1);
+        store.append_moderator_assigned(&meta.thread_id, "p_b", "ボブ").unwrap();
+        let m_leave = store
+            .append_thread_membership(&meta.thread_id, "p_a", "アリス", "left", "ui")
+            .unwrap();
+        assert_eq!(m_leave.after_res_no, 1);
+
+        let p2 = store
+            .append_post(NewPostInput {
+                thread_id: meta.thread_id.clone(),
+                speaker: "p_b".to_string(),
+                speaker_name: "ボブ".to_string(),
+                target: None,
+                reply_to_post_id: None,
+                mentions: vec![],
+                body: "引き継ぎます".to_string(),
+                raw_text: "引き継ぎます".to_string(),
+                voice_snapshot: json!({ "voice_id": "yamato" }),
+                speech_enabled: true,
+                prefix_decision: "structured".to_string(),
+                detected_first_line: String::new(),
+                round: 1,
+                idempotency_key: None,
+                is_demo: false,
+                source_kind: "mcp_board".to_string(),
+            })
+            .unwrap();
+        assert_eq!(p2.res_no, 2);
+
+        let detail = store.load_thread(&meta.thread_id).unwrap();
+        assert_eq!(detail.membership_events.len(), 2);
+        assert_eq!(detail.moderator_events.len(), 2);
+
+        let tl = build_replay_timeline(&detail, &HashMap::new());
+        // 未発言の途中参加者 p_c も振り返り参加者に含まれる
+        let pids: Vec<&str> = tl.participants.iter().map(|p| p.participant_id.as_str()).collect();
+        assert_eq!(pids, vec!["p_a", "p_b", "p_c"]);
+        assert_eq!(tl.membership_events.len(), 2);
+        assert_eq!(tl.moderator_events.len(), 2);
+        assert_eq!(tl.cues.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

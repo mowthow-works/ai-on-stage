@@ -333,9 +333,9 @@ body {
 
 .participant-row-top {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
 }
 
 .participant-row-main {
@@ -3141,12 +3141,11 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 
 /* 外部MCP / マスコット統一強制退出（誤クリック防止の2段階確認） */
 .participant-row-actions {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 4px;
-  flex-shrink: 0;
 }
 
 .btn-custom-avatar {
@@ -3499,6 +3498,30 @@ body.edit-mode .stage-card.is-selected .card-resize-handle {
 .btn-kick:hover {
   background: #fee2e2;
   border-color: #fca5a5;
+}
+
+.btn-thread-join {
+  border-color: #bbf7d0;
+  color: #15803d;
+  background: #f0fdf4;
+  white-space: nowrap;
+}
+
+.btn-thread-join:hover {
+  background: #dcfce7;
+  border-color: #86efac;
+}
+
+.btn-thread-leave {
+  border-color: #cbd5e1;
+  color: #475569;
+  background: #f8fafc;
+  white-space: nowrap;
+}
+
+.btn-thread-leave:hover {
+  background: #e2e8f0;
+  border-color: #94a3b8;
 }
 
 .kick-confirm-bar {
