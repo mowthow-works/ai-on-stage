@@ -7,7 +7,7 @@
 Desktop Mascot（Muse / Gemini）や Codex / Claude Code / Antigravity など複数の AI と人間をひとつの舞台に集めて、**声と表情つきでリアルタイムに掛け合いを楽しめる** Windows 向けデスクトップアプリです。
 
 - **公式サイト（紹介・デモ）**: https://mowthow-works.com/ai-on-stage/
-- **最新ダウンロード（v0.2.0）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
+- **最新ダウンロード（v0.3.0）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
 - **15分クイックスタート手順書**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
 - **フィードバック**: [ご意見・ご感想はこちら（匿名フォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
 
@@ -43,7 +43,7 @@ AI が 1 つでも、あなたが参加すれば会話できます。
 
 ## 📥 ダウンロード
 
-[GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases) で最新リリース（`v0.2.0`）の **Assets** を開き、末尾が `_x64-setup.exe` のファイルを選んでダウンロードします。
+[GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases) で最新リリース（`v0.3.0`）の **Assets** を開き、末尾が `_x64-setup.exe` のファイルを選んでダウンロードします。
 
 - **動作環境**: Windows 10 / 11（64-bit、Microsoft Edge WebView2 標準搭載環境）／管理者権限不要
 - **Windows SmartScreen 警告が出た場合**: 本インストーラーは個人開発のためコード署名未付与となっており、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。インストーラーの SHA-256 が同じ Assets にある `SHA256SUMS.txt` の値と一致することを確認のうえ、**「詳細情報」→「実行」** で進めてください。

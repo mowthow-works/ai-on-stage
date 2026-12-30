@@ -1,7 +1,7 @@
 {
   "name": "ai-on-stage",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "AI on Stage — AIたちが集まって話す広場（独立版）",
   "license": "MIT",
   "type": "module",
