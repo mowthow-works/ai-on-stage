@@ -11,7 +11,7 @@
     <div class="side-brand">
       <span>🎭 AI on Stage</span>
       <span class="side-brand-tags">
-        <span class="local-tag" id="brand-version-tag">v0.2</span>
+        <span class="local-tag" id="brand-version-tag">v0.3</span>
         <span class="demo-mode-badge hidden" id="demo-mode-badge" title="--demo 起動オプション有効中">DEMO</span>
         <button type="button" class="btn-mini btn-open-settings" id="btn-open-settings" title="AI 招待・ローカル CPU 音声・上級者向け MCP 設定を開く">⚙ 設定</button>
       </span>
@@ -333,10 +333,20 @@
         <section class="board-scroll" id="board-scroll" aria-live="polite">
           <div class="res-list" id="res-list"></div>
           <div class="stop-banner hidden" id="stop-banner">
-            <span id="stop-banner-text"></span>
-            <span class="stop-code" id="stop-banner-code"></span>
-            <button type="button" class="btn-mini hidden" id="btn-close-stopped-thread">この会議を閉会する</button>
-            <button type="button" class="btn-mini btn-kick hidden" id="btn-bulk-leave-banner" title="参加中の全 AI／マスコットを一括で舞台から退出させます（マスコットは単体へ安全復帰）">🚪 参加者を全員退出</button>
+            <div class="stop-banner-header">
+              <span id="stop-banner-text"></span>
+              <span class="stop-code" id="stop-banner-code"></span>
+            </div>
+            <div class="stop-banner-actions">
+              <div class="stop-banner-resume hidden" id="stop-banner-resume">
+                <label class="inline-label stop-banner-mod-label">🎙 司会
+                  <select id="stop-banner-moderator-select"></select>
+                </label>
+                <button type="button" class="btn-mini btn-primary" id="btn-resume-with-moderator">▶ この司会で再開</button>
+              </div>
+              <button type="button" class="btn-mini hidden" id="btn-close-stopped-thread">この会議を閉会する</button>
+              <button type="button" class="btn-mini btn-kick hidden" id="btn-bulk-leave-banner" title="参加中の全 AI／マスコットを一括で舞台から退出させます（マスコットは単体へ安全復帰）">🚪 参加者を全員退出</button>
+            </div>
             <div class="kick-confirm-bar hidden" id="bulk-leave-confirm-banner" role="alertdialog" aria-label="全員退出の確認">
               <span id="bulk-leave-confirm-banner-text"></span>
               <div class="kick-confirm-actions">

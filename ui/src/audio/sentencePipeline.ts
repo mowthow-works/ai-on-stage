@@ -52,6 +52,9 @@ export function normalizeDispatchSegments(payload: SpeechDispatchPayload): Speec
         index: idx,
         emotion: s.emotion?.trim() || "neutral",
         text: s.text.trim(),
+        ...(typeof s.audio_base64 === "string" && s.audio_base64.length > 0
+          ? { audio_base64: s.audio_base64 }
+          : {}),
       }));
   }
   const text = payload.text?.trim() || "";

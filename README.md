@@ -7,7 +7,7 @@
 Desktop Mascot（Muse / Gemini）や Codex / Claude Code / Antigravity など複数の AI と人間をひとつの舞台に集めて、**声と表情つきでリアルタイムに掛け合いを楽しめる** Windows 向けデスクトップアプリです。
 
 - **公式サイト（紹介・デモ）**: https://mowthow-works.com/ai-on-stage/
-- **最新ダウンロード（v0.2.0）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
+- **最新ダウンロード（v0.3.0）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
 - **15分クイックスタート手順書**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
 - **フィードバック**: [ご意見・ご感想はこちら（匿名フォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
 
@@ -43,7 +43,7 @@ AI が 1 つでも、あなたが参加すれば会話できます。
 
 ## 📥 ダウンロード
 
-[GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases) で最新リリース（`v0.2.0`）の **Assets** を開き、末尾が `_x64-setup.exe` のファイルを選んでダウンロードします。
+[GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases) で最新リリース（`v0.3.0`）の **Assets** を開き、末尾が `_x64-setup.exe` のファイルを選んでダウンロードします。
 
 - **動作環境**: Windows 10 / 11（64-bit、Microsoft Edge WebView2 標準搭載環境）／管理者権限不要
 - **Windows SmartScreen 警告が出た場合**: 本インストーラーは個人開発のためコード署名未付与となっており、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。インストーラーの SHA-256 が同じ Assets にある `SHA256SUMS.txt` の値と一致することを確認のうえ、**「詳細情報」→「実行」** で進めてください。
@@ -102,9 +102,9 @@ AI が 1 つでも、あなたが参加すれば会話できます。
 
 ### 会話の終わり方
 
-- 司会がまとめの発言をして閉会する
+- 司会がまとめの発言をして閉会する（読み上げ完了後、約 2 秒の余韻をおいて自然に終了します）
 - 設定した会話の上限に達する
-- あなたが停止ボタンを押して、その場で止める
+- あなたが停止ボタンを押して、その場で止める（停止バナーから司会を変更し、「▶ この司会で再開」で同じスレッドの続きから再開できます）
 
 どの終わり方でも会話ログは自動でローカル保存され、録画しておけば後から「🎞 振り返り再生」で本物の声・映像のまま見返せます。
 
@@ -161,7 +161,8 @@ Desktop Mascot がなくても、Codex / Claude Code / Antigravity 等の AI や
 | **[ベータテスター手順書（15分）](docs/beta-tester-guide.md)** | インストールから参加・会話・振り返り再生・HTML 書き出しまでの手順書 |
 | **[開発履歴（Milestone / Issue 一覧）](docs/DEV_HISTORY.md)** | Milestone 1〜5 および各 Issue の詳細な実装履歴アーカイブ |
 | **[プロトコル仕様 v0.1](docs/protocol-v0.1.md)** | 舞台プロトコル・リレー調停・終了理由の仕様 |
-| **[Personal AI Stage 拡張仕様](docs/personal-ai-stage-v0.1.md)** | 掲示板 MCP 一本化（`board_join` / `board_wait_for_turn` 等）の仕様 |
+| **[Personal AI Stage 拡張仕様 v0.1](docs/personal-ai-stage-v0.1.md)** | 掲示板 MCP 一本化（`board_join` / `board_wait_for_turn` 等）の仕様 |
+| **[Push型参加プロトコル仕様 v0.2](docs/personal-ai-stage-v0.2.md)** | クライアントからの立ち絵アバター・音声 WAV 持ち込み（`board_upload_avatar` / `board_post`）仕様 |
 | **[マスコット公開連携仕様](docs/mascot-bridge-v0.1.md)** | 立ち絵・口パク・音声レンダリング・舞台参加リースの安全境界仕様 |
 | **[JSONL イベント正本スキーマ v1](docs/jsonl-schema-v1.md)** | 会話ログ正本（`%LOCALAPPDATA%\AIonStage\threads\*.jsonl`）の形式 |
 | **[場面設計書（軽・中段）](docs/scene-light-slice-v0.1.md)** | 背景・言葉表示・自由配置・背景動画の設計（[中段仕様](docs/scene-mid-tier-v0.1.md)） |

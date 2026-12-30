@@ -19,9 +19,11 @@ use crate::{ClientKind, Participant, ParticipantRegistry, PresenceState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stage_core::prefix::{
-    build_moderated_relay_prompt_with_style, parse_relay_reply, validate_unique_prefix_targets,
-    BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
+    build_moderated_relay_prompt_with_style, parse_relay_reply, trim_broadcast_snippets_for_prompt,
+    validate_unique_prefix_targets, BroadcastPostSnippet, PrefixTarget, RelayParseOutcome,
+    DEFAULT_BROADCAST_MAX_CHARS, DEFAULT_BROADCAST_MAX_POSTS,
 };
+use stage_core::pushed_audio::PushedAudioSegment;
 use stage_core::rate_pacer::{ParticipantRatePacer, RatePacerConfig};
 use stage_core::stop_reason::StopReason;
 use stage_core::store::{ConversationStore, NewPostInput, PostRecord, StoppedRecord};
@@ -88,6 +90,7 @@ pub enum RelayEvent {
     PostAdded {
         post: PostRecord,
         participant: Participant,
+        pushed_audio: Option<Vec<PushedAudioSegment>>,
     },
     Stopped(StoppedRecord),
 }
@@ -124,8 +127,11 @@ pub struct RelayCoordinator {
     prefetch_next_speaker: Arc<AtomicBool>,
     custom_style_prompt: Arc<Mutex<Option<String>>>,
     moderator_grace_cfg: Arc<Mutex<(u64, u64)>>,
+    closing_grace_ms: Arc<std::sync::atomic::AtomicU64>,
     sink: RelayEventSink,
 }
+
+const DEFAULT_CLOSING_GRACE_MS: u64 = 2000;
 
 impl RelayCoordinator {
     pub fn new(
@@ -168,8 +174,15 @@ impl RelayCoordinator {
             prefetch_next_speaker: Arc::new(AtomicBool::new(true)),
             custom_style_prompt: Arc::new(Mutex::new(None)),
             moderator_grace_cfg: Arc::new(Mutex::new((30, 90))),
+            closing_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_CLOSING_GRACE_MS)),
             sink,
         })
+    }
+
+    /// テスト専用の閉会余韻ウェイト差し替え（本番の 2 秒固定を外部設定で 0 秒化させないよう `#[cfg(test)]` 限定）。
+    #[cfg(test)]
+    pub fn set_closing_grace_ms_for_test(&self, ms: u64) {
+        self.closing_grace_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn turn_hub(&self) -> PullTurnHub {
@@ -283,11 +296,29 @@ impl RelayCoordinator {
                 "司会に指定された参加者はリレー可能（can_relay=true・オンライン・アダプタ接続済み）ではありません".to_string()
             })?;
 
-        let _ = self.store.append_moderator_assigned(
-            &thread_id,
-            &first_participant.participant_id,
-            &first_participant.display_name,
-        );
+        let existing_detail = self.store.load_thread(&thread_id).ok();
+        let prev_moderator_id = existing_detail
+            .as_ref()
+            .and_then(|d| d.meta.moderator_id.clone());
+        let is_resuming = existing_detail
+            .as_ref()
+            .map(|d| !d.posts.is_empty() || d.stopped.is_some())
+            .unwrap_or(false);
+
+        if prev_moderator_id.as_deref() != Some(first_participant.participant_id.as_str()) {
+            let _ = self.store.append_moderator_assigned(
+                &thread_id,
+                &first_participant.participant_id,
+                &first_participant.display_name,
+            );
+        }
+        if is_resuming {
+            let _ = self.store.append_relay_resumed(
+                &thread_id,
+                &first_participant.participant_id,
+                &first_participant.display_name,
+            );
+        }
 
         let (stop_tx, stop_rx) = watch::channel(false);
         {
@@ -449,6 +480,24 @@ impl RelayCoordinator {
             rt.cooldown_remaining_secs = None;
         });
         let _ = waiter(stop_rx.clone()).await;
+
+        // 閉会 TTS 完了後、強制終了感をなくすため 2 秒の余韻ウェイトを挟む（停止ボタン押下時は即終了・理由維持）
+        let grace_ms = self.closing_grace_ms.load(Ordering::Relaxed);
+        if grace_ms > 0 && !*stop_rx.borrow() {
+            self.emit_status_update(|rt| {
+                rt.phase = "closing_grace".to_string();
+                rt.active_speaker = Some(recipient.participant_id.clone());
+                rt.active_speaker_name = Some(recipient.display_name.clone());
+                rt.prefetch_speaker_name = None;
+                rt.waiting_elapsed_secs = None;
+                rt.cooldown_remaining_secs = None;
+            });
+            let mut grace_stop_rx = stop_rx.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(grace_ms)) => {}
+                _ = wait_for_stop_flag(&mut grace_stop_rx) => {}
+            }
+        }
     }
 
     /// 1 ターン分の適格性検査・クールダウン・プロンプト生成・返答取得を実行する。
@@ -610,7 +659,10 @@ impl RelayCoordinator {
         }
 
         let is_moderator = recipient.participant_id == moderator_id;
-        let supports_structured_routing = matches!(&adapter, ParticipantAdapter::PullTurn(_));
+        // Web チャット型マスコット（Push 含む）は MCP ツール引数を直接生成しないため、
+        // 実績のある自然言語 1 行目合図ルール（合図あり＝指名、司会＋合図なし＝正常閉会）のプロンプトを渡す
+        let supports_structured_routing = matches!(&adapter, ParticipantAdapter::PullTurn(_))
+            && recipient.client_kind != ClientKind::Mascot;
         let remaining_turns = max_turns.saturating_sub(turn_idx);
 
         // ブロードキャスト未読発言まとめ取得（前回この参加者が読んだ連番より後の全員の有効発言・最大直近20件）
@@ -653,7 +705,7 @@ impl RelayCoordinator {
             })
             .unwrap_or_default();
 
-        let unread_snippets: Vec<BroadcastPostSnippet> = unread_pull_posts
+        let raw_unread_snippets: Vec<BroadcastPostSnippet> = unread_pull_posts
             .iter()
             .map(|p| BroadcastPostSnippet {
                 res_no: p.res_no,
@@ -662,6 +714,11 @@ impl RelayCoordinator {
                 body: p.body.clone(),
             })
             .collect();
+        let unread_snippets = trim_broadcast_snippets_for_prompt(
+            &raw_unread_snippets,
+            DEFAULT_BROADCAST_MAX_POSTS,
+            DEFAULT_BROADCAST_MAX_CHARS,
+        );
 
         let custom_style = self
             .custom_style_prompt
@@ -772,6 +829,7 @@ impl RelayCoordinator {
         let mut pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<TurnCommitOutcome, String>>> =
             None;
         let mut pull_routing = TurnRoutingDirective::default();
+        let mut pull_pushed_audio: Option<Vec<PushedAudioSegment>> = None;
         let pull_turn_id = human_turn_id
             .clone()
             .unwrap_or_else(PullTurnHub::new_turn_id);
@@ -819,8 +877,9 @@ impl RelayCoordinator {
                     )
                     .await
                 {
-                    Ok((raw, routing, tx)) => {
+                    Ok((raw, routing, pushed_audio, tx)) => {
                         pull_routing = routing;
+                        pull_pushed_audio = pushed_audio;
                         if is_prefetch {
                             // 先読み時は受理（保留）と確定を明確に分離し、board_post 呼び出し元へ即 ACK を返す
                             let _ = tx.send(Ok(TurnCommitOutcome::QueuedForSpeech {
@@ -944,6 +1003,7 @@ impl RelayCoordinator {
             other_targets,
             reply_text,
             pull_routing,
+            pull_pushed_audio,
             pull_result_tx,
         })
     }
@@ -1171,6 +1231,7 @@ impl RelayCoordinator {
                 mut other_targets,
                 reply_text,
                 pull_routing,
+                pull_pushed_audio,
                 mut pull_result_tx,
             } = fetched;
 
@@ -1421,6 +1482,7 @@ impl RelayCoordinator {
                     (self.sink)(RelayEvent::PostAdded {
                         post,
                         participant: recipient.clone(),
+                        pushed_audio: pull_pushed_audio,
                     });
 
                     if (turn_idx + 1) % turns_per_round == 0 {
@@ -1708,6 +1770,7 @@ impl RelayCoordinator {
                     (self.sink)(RelayEvent::PostAdded {
                         post,
                         participant: recipient.clone(),
+                        pushed_audio: pull_pushed_audio,
                     });
                     if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
@@ -1774,6 +1837,7 @@ impl RelayCoordinator {
                     (self.sink)(RelayEvent::PostAdded {
                         post,
                         participant: recipient.clone(),
+                        pushed_audio: pull_pushed_audio,
                     });
                     if (turn_idx + 1) % turns_per_round == 0 {
                         completed_rounds = round;
@@ -1832,6 +1896,7 @@ struct FetchedTurn {
     other_targets: Vec<(String, String)>,
     reply_text: String,
     pull_routing: TurnRoutingDirective,
+    pull_pushed_audio: Option<Vec<PushedAudioSegment>>,
     pull_result_tx: Option<tokio::sync::oneshot::Sender<Result<TurnCommitOutcome, String>>>,
 }
 
