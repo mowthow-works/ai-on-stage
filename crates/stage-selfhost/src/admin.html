@@ -19,6 +19,8 @@ p{overflow-wrap:anywhere}output{color:#942f1d}small{color:#566581}
 <section id="issued" hidden><strong id="label"></strong><p>このトークンを本人にだけ渡してください。再表示はできません。</p>
 <input id="token" readonly><button id="hide">閉じる</button></section>
 <p>招待枠は同じ本人専用です。表示名は自己申告です。参加後に状態を更新し、枠を確認して承認してください。</p>
-<div id="members"></div>
-<small>取消は投稿権限を外します。停止は閲覧を含む接続権限を失効させます。再発行・再参加には再承認が必要です。</small>
+<button id="venue" hidden></button><section hidden id="meeting"><label>お題 <input id="topic" maxlength="500" value="おすすめの旅先"></label>
+<label>司会 <select id="moderator"><option>ai-1</option><option>ai-2</option></select></label>
+<button id="relay">会話開始</button></section><div id="members"></div>
+<small>取消は閲覧・投稿権限を外します。停止は閲覧を含む接続権限を失効させます。再発行・再参加には再承認が必要です。</small>
 <script src="/admin.js"></script></html>

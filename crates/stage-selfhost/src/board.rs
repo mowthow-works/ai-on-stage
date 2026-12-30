@@ -7,6 +7,7 @@ use stage_participants::{
 };
 const THREAD: &str = "stage";
 const TOOLS: &[&str] = &[
+    "board_wait_for_turn",
     "board_join",
     "board_hello",
     "board_heartbeat",
@@ -24,15 +25,21 @@ fn tools() -> Value {
     entries.retain(|v| TOOLS.contains(&v["name"].as_str().unwrap_or("")));
     for entry in entries {
         match entry["name"].as_str(){
- Some("board_join"|"board_hello")=>entry["description"]=json!("Join the fixed board as an observer. Every join resets approval. Local avatar and audio options are ignored."),
- Some("board_post")=>entry["description"]=json!("Post to the fixed thread after approval. Relay arguments are unsupported."),
+ Some("board_join"|"board_hello")=>entry["description"]=json!("Join the waiting room. Read only after approval. Every join resets approval. Local avatar and audio options are ignored."),
+ Some("board_post")=>entry["description"]=json!("Post to the fixed thread after approval. Reply using turn_id. Moderator sets action=continue and next_speaker, or action=close. Guest omits both."),
  Some("board_leave")=>entry["description"]=json!("End your own session. Joining again requires approval."),
+ Some("board_wait_for_turn")=>{
+ entry["description"]=json!("Wait 1–45 seconds (default 20). On idle wait again. On turn reply once with board_post and turn_id. On stopped finish.");
+ entry["inputSchema"]["properties"]["wait_seconds"]["maximum"]=json!(45);
+ },
  _=>()
  }
     }
     list
 }
 
+#[derive(Clone)]
+pub struct Idle(pub u64);
 pub fn rpc(tx: &Transaction, slot: &str, v: Value) -> Result<Response> {
     let id = &v["id"];
     let method = v["method"].as_str().unwrap_or("");
@@ -46,6 +53,7 @@ pub fn rpc(tx: &Transaction, slot: &str, v: Value) -> Result<Response> {
     if v.get("id").is_none() {
         return Ok(Status::ACCEPTED.into_response());
     }
+    let mut idle = None;
     let result = match method {
         "initialize" => json!({"protocolVersion":MCP_PROTOCOL_VERSION,
  "capabilities":{"tools":{},"experimental":{"personal_ai_stage":{
@@ -61,6 +69,11 @@ pub fn rpc(tx: &Transaction, slot: &str, v: Value) -> Result<Response> {
             let name = v["params"]["name"].as_str().unwrap_or("");
             let args = &v["params"]["arguments"];
             let mut data = call(tx, slot, name, args)?;
+            if name == "board_wait_for_turn" && data["status"] == "idle" {
+                idle = Some(Idle(
+                    args["wait_seconds"].as_u64().unwrap_or(20).clamp(1, 45),
+                ));
+            }
             let failed = data.get("code").is_some();
             if !failed {
                 data["stage_protocol_version"] = json!(VERSION);
@@ -69,7 +82,11 @@ pub fn rpc(tx: &Transaction, slot: &str, v: Value) -> Result<Response> {
         }
         _ => return Ok(err(-32601, "Method not found")),
     };
-    Ok(Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response())
+    let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
+    if let Some(wait) = idle {
+        response.extensions_mut().insert(wait);
+    }
+    Ok(response)
 }
 
 macro_rules! fail {($code:expr,$msg:expr)=>{return Ok(json!({"code":$code,"message":$msg}))}}
@@ -94,10 +111,11 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
     }
     if ["thread_id", "history_thread_id"]
         .iter()
-        .any(|k| !a[*k].is_null() && a[*k] != THREAD)
+        .any(|k| !a[*k].is_null() && a[*k] != THREAD && a[*k] != "stage2")
     {
         fail!(ERR_NOT_FOUND, "Unknown thread")
     }
+    let thread = a["thread_id"].as_str().unwrap_or(THREAD);
     let now = Utc::now().to_rfc3339();
     if matches!(tool, "board_join" | "board_hello") {
         let req = parse!(a, BoardJoinRequest);
@@ -106,39 +124,24 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
             fail!(ERR_INVALID_REQUEST, "Invalid display name")
         }
         let sid = secret();
-        tx.execute(
-            "UPDATE members SET sid=?,name=?,approved=0,revision=revision+1 WHERE slot=?",
+        // Authorization has already checked the individual token and venue in this transaction.
+        let approved: bool = tx.query_row(
+            "UPDATE members SET sid=?,name=?,revision=revision+1 WHERE slot=? RETURNING approved",
             params![sid, name, slot],
+            |r| r.get(0),
         )?;
         event(tx, slot, "join", None)?;
-        let (count, created): (i64, String) = tx.query_row(
-            "SELECT (SELECT count(*) FROM posts),created FROM events WHERE seq=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let mut out = json!({"extension_version":EXT,
+        let out = json!({"extension_version":EXT,
                 "participant_id":slot,
                 "session_id":sid,
                 "display_name":name,
                 "owner_label":req.owner_label,
-                "role":"observer",
+                "role":if approved {"participant"} else {"observer"},
                 "presence_ttl_secs":30,
                 "has_avatar_sprites":false,
                 "security_notice":STAGE_UNTRUSTED_DATA_NOTICE,
-                "permissions":permissions(false),
-                "active_threads":[{"thread_id":THREAD,
-                "title":"Stage",
-                "post_count":count,
-                "created_at":created}]});
-        if req.include_history {
-            out["history"] = page(
-                tx,
-                req.history_since_res_no,
-                None,
-                req.history_limit.unwrap_or(20),
-                true,
-            )?;
-        }
+                "permissions":permissions(approved),
+                "active_threads":[]});
         return Ok(out);
     }
     let Some(sid) = a["session_id"].as_str() else {
@@ -170,12 +173,19 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
                 "session_id":sid,
                 "display_name":name,
                 "left":leave,
-                "thread_id":THREAD,
+                "thread_id":thread,
                 "left_at":if leave{Some(&now)}else{None},
                 "last_seen_at":now,
                 "permissions":permissions(approved&&!leave),
-                "has_pending_turn":false,
+                "has_pending_turn":approved&&!leave&&relay::pending(tx,slot)?,
  "presence":if leave{"offline"}else{match a["state"].as_str(){Some("thinking")=>"thinking",Some("away")=>"away",_=>"online"}}}))
+        }
+        _ if !approved && tool != "board_post" => {
+            fail!("APPROVAL_REQUIRED", "Human approval required")
+        }
+        "board_wait_for_turn" => {
+            let _ = parse!(a, BoardWaitForTurnRequest);
+            relay::wait(tx, slot)
         }
         "board_post" => {
             let req = parse!(a, BoardPostRequest);
@@ -185,12 +195,13 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
             if !approved {
                 fail!(ERR_POST_APPROVAL_REQUIRED, "Human approval required")
             }
-            post(tx, slot, &name, req)
+            post(tx, slot, &name, thread, req)
         }
         "board_read_thread" => {
             let req = parse!(a, BoardReadThreadRequest);
             page(
                 tx,
+                thread,
                 req.after_res_no,
                 req.since_seq,
                 req.limit.unwrap_or(50),
@@ -204,13 +215,13 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
                 fail!(ERR_INVALID_REQUEST, "Empty query")
             }
             let mut hits = vec![];
-            let mut stmt=tx.prepare("SELECT payload FROM posts WHERE retracted_seq IS NULL AND (?1 IS NULL OR slot=?1) ORDER BY res_no DESC")?;
-            let mut rows = stmt.query([req.speaker])?;
+            let mut stmt=tx.prepare("SELECT payload FROM posts WHERE retracted_seq IS NULL AND thread=?2 AND (?1 IS NULL OR slot=?1) ORDER BY res_no DESC")?;
+            let mut rows = stmt.query(params![req.speaker, thread])?;
             while let Some(row) = rows.next()? {
                 let p: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
                 let body = p["body"].as_str().unwrap_or("");
                 if body.to_lowercase().contains(&q) {
-                    hits.push(json!({"thread_id":THREAD,
+                    hits.push(json!({"thread_id":thread,
                 "post_id":p["post_id"],
                 "res_no":p["res_no"],
                 "speaker":p["speaker"],
@@ -236,17 +247,21 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
             if num.is_none() && id.is_none() {
                 fail!(ERR_INVALID_REQUEST, "Missing post identifier")
             }
-            let Some(n) = num.or_else(|| id.as_deref()?.strip_prefix("post_stage_")?.parse().ok())
-            else {
+            let Some(n) = num.or_else(|| {
+                id.as_deref()?
+                    .strip_prefix(&format!("post_{thread}_"))?
+                    .parse()
+                    .ok()
+            }) else {
                 fail!(ERR_NOT_FOUND, "Unknown post")
             };
-            if id.is_some_and(|i| i != format!("post_stage_{n}")) {
+            if id.is_some_and(|i| i != format!("post_{thread}_{n}")) {
                 fail!(ERR_NOT_FOUND, "Unknown post")
             }
             let Some((p, prev)) = tx
                 .query_row(
-                    "SELECT payload,retracted_seq,reason FROM posts WHERE res_no=?",
-                    [n],
+                    "SELECT payload,retracted_seq,reason FROM posts WHERE res_no=? AND thread=?",
+                    params![n, thread],
                     read_row,
                 )
                 .optional()?
@@ -264,13 +279,13 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
             } else {
                 let seq = event(tx, slot, "retract", Some(n.into()))?;
                 tx.execute(
-                    "UPDATE posts SET retracted_seq=?,reason=? WHERE res_no=?",
-                    params![seq, reason, n],
+                    "UPDATE posts SET retracted_seq=?,reason=? WHERE res_no=? AND thread=?",
+                    params![seq, reason, n, thread],
                 )?;
                 seq
             };
             Ok(
-                json!({"thread_id":THREAD,"post_id":p["post_id"],"res_no":n,"seq":seq,"retracted":true,"newly_retracted":prev.is_none()}),
+                json!({"thread_id":thread,"post_id":p["post_id"],"res_no":n,"seq":seq,"retracted":true,"newly_retracted":prev.is_none()}),
             )
         }
         _ => fail!(ERR_INVALID_REQUEST, "Unknown tool"),
@@ -278,29 +293,39 @@ fn call(tx: &Transaction, slot: &str, tool: &str, a: &Value) -> Result<Value> {
 }
 
 fn permissions(post: bool) -> Value {
-    json!({"can_read":true,"can_post":post,"can_relay":false,"tts_enabled":false})
+    json!({"can_read":post,"can_post":post,"can_relay":post,"tts_enabled":false})
 }
 
-fn post(tx: &Transaction, slot: &str, name: &str, r: BoardPostRequest) -> Result<Value> {
-    if r.turn_id.is_some()
-        || r.action.is_some()
-        || r.next_speaker.is_some()
+fn post(
+    tx: &Transaction,
+    slot: &str,
+    name: &str,
+    thread: &str,
+    r: BoardPostRequest,
+) -> Result<Value> {
+    if (r.turn_id.is_none() && (r.action.is_some() || r.next_speaker.is_some()))
         || r.idempotency_key
             .as_ref()
             .is_some_and(|s| s.trim().is_empty())
     {
-        fail!(ERR_INVALID_REQUEST, "Invalid post or unsupported relay")
+        fail!(ERR_INVALID_REQUEST, "Invalid post or missing turn")
     }
     // The authenticated invitation slot, not the transient session, scopes retries.
     let prev = tx
         .query_row(
-            "SELECT payload FROM posts WHERE slot=? AND key=?",
-            params![slot, r.idempotency_key],
+            "SELECT payload FROM posts WHERE slot=? AND key=? AND thread=?",
+            params![slot, r.idempotency_key, thread],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
     let duplicate = prev.is_some();
     let p = if let Some(raw) = prev {
+        if r.turn_id.is_some() {
+            fail!(
+                ERR_INVALID_REQUEST,
+                "Key already used; read history before retrying"
+            )
+        }
         let old: Value = serde_json::from_str(&raw)?;
         if old["body"] != r.body
             || old["mentions"] != json!(r.mentions)
@@ -313,14 +338,19 @@ fn post(tx: &Transaction, slot: &str, name: &str, r: BoardPostRequest) -> Result
         }
         old
     } else {
-        let n: i64 = tx.query_row("SELECT coalesce(max(res_no),0)+1 FROM posts", [], |row| {
-            row.get(0)
-        })?;
+        if let Some(error) = relay::advance(tx, slot, thread, &r)? {
+            return Ok(error);
+        }
+        let n: i64 = tx.query_row(
+            "SELECT coalesce(max(res_no),0)+1 FROM posts WHERE thread=?",
+            [thread],
+            |row| row.get(0),
+        )?;
         let seq = event(tx, slot, "post", Some(n))?;
-        let p = json!({"thread_id":THREAD,
+        let p = json!({"thread_id":thread,
                 "seq":seq,
                 "res_no":n,
-                "post_id":format!("post_stage_{n}"),
+                "post_id":format!("post_{thread}_{n}"),
                 "speaker":slot,
                 "speaker_name":name,
                 "body":r.body,
@@ -333,8 +363,8 @@ fn post(tx: &Transaction, slot: &str, name: &str, r: BoardPostRequest) -> Result
                 "voice_snapshot":null,
  "speech_enabled":false,"prefix_decision":"","detected_first_line":"","is_demo":false,"retracted":false,"created_at":Utc::now().to_rfc3339()});
         tx.execute(
-            "INSERT INTO posts(res_no,seq,slot,key,payload) VALUES(?,?,?,?,?)",
-            params![n, seq, slot, r.idempotency_key, p.to_string()],
+            "INSERT INTO posts(thread,res_no,seq,slot,key,payload) VALUES(?,?,?,?,?,?)",
+            params![thread, n, seq, slot, r.idempotency_key, p.to_string()],
         )?;
         p
     };
@@ -358,18 +388,20 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<(Value, Option<i64>)> {
 
 fn page(
     tx: &Transaction,
+    thread: &str,
     after: Option<u32>,
     since: Option<u64>,
     limit: usize,
     recent: bool,
 ) -> Result<Value> {
     let limit = limit.clamp(1, 100);
-    let (latest,last,created):(i64,i64,String)=tx.query_row("SELECT (SELECT count(*) FROM posts),max(seq),(SELECT created FROM events WHERE seq=1) FROM events",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (latest,last,created):(i64,i64,String)=tx.query_row("SELECT (SELECT count(*) FROM posts WHERE thread=?),max(seq),(SELECT created FROM events WHERE seq=1) FROM events",[thread],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let order = if recent { "DESC" } else { "ASC" };
-    let mut stmt=tx.prepare(&format!("SELECT payload,retracted_seq,reason FROM posts WHERE res_no>? AND seq>? ORDER BY res_no {order} LIMIT ?"))?;
+    let mut stmt=tx.prepare(&format!("SELECT payload,retracted_seq,reason FROM posts WHERE thread=? AND res_no>? AND seq>? ORDER BY res_no {order} LIMIT ?"))?;
     let mut posts = stmt
         .query_map(
             params![
+                thread,
                 after.unwrap_or(0),
                 since.unwrap_or(0).min(i64::MAX as u64),
                 limit + 1
@@ -387,14 +419,14 @@ fn page(
         .last()
         .map(|p| p["res_no"].clone())
         .unwrap_or_else(|| json!(after.map(i64::from).or((latest > 0).then_some(latest))));
-    Ok(json!({"meta":{"thread_id":THREAD,
+    Ok(json!({"meta":{"thread_id":thread,
                 "title":"Stage",
                 "topic":"",
                 "mode":"board",
                 "participants":["ai-1","ai-2"],
                 "max_rounds":0,
                 "created_at":created},
-                "thread_id":THREAD,
+                "thread_id":thread,
                 "title":"Stage",
                 "topic":"",
                 "moderator_id":null,

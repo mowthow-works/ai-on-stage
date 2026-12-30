@@ -5,7 +5,7 @@ function hide() {
   el("token").value = "";
 }
 el("hide").onclick = hide;
-el("key").oninput = () => { hide(); el("members").replaceChildren(); };
+el("key").oninput = () => { el("venue").hidden = el("meeting").hidden = true; hide(); el("members").replaceChildren(); };
 el("refresh").onclick = () => request("list");
 function draw(m) {
   const card = document.createElement("article");
@@ -13,7 +13,7 @@ function draw(m) {
   const info = document.createElement("p");
   const name = document.createElement("bdi");
   title.textContent = m.slot;
-  const state = !m.active ? "無効" : !m.name ? "参加待ち" : m.approved ? "投稿可" : "閲覧のみ";
+  const state = !m.active ? "無効" : !m.name ? (m.approved ? "承認済み・再接続待ち" : "参加待ち") : m.approved ? "閲覧・投稿可" : "承認待ち";
   name.textContent = m.name || "未参加";
   info.append(state, " ｜ 表示名 ", name);
   if (m.active) info.append(" ｜ 期限 ", new Date(m.expires * 1000).toLocaleTimeString());
@@ -38,6 +38,7 @@ function draw(m) {
 }
 async function request(action, slot, revision) {
   hide();
+  el("venue").hidden = el("meeting").hidden = true;
   el("status").textContent = "更新中…";
   el("members").replaceChildren();
   el("refresh").disabled = el("key").disabled = true;
@@ -46,10 +47,23 @@ async function request(action, slot, revision) {
       method: "POST", credentials: "omit",
       headers: {Authorization: "Bearer " + el("key").value.trim(),
                 "Content-Type": "application/json", "X-Stage-CSRF": "1"},
-      body: JSON.stringify({action, slot, revision})
+      body: JSON.stringify({action, slot, revision, topic: action === "relay_start" ? el("topic").value : undefined})
     });
     if (!res.ok) throw Error(res.status === 409 ? "参加状態が変わりました。更新して確認してください。" : "管理者キーまたは接続先を確認してください。");
     const data = await res.json();
+    const venue = el("venue");
+    venue.hidden = false;
+    venue.textContent = data.open ? "閉場する" : "開場する";
+    venue.onclick = () => {
+      if (!data.open || confirm("閉場して全員の承認を解除しますか？")) {
+        request(data.open ? "close" : "open", null, data.venue_revision);
+      }
+    };
+    el("meeting").hidden = !data.open;
+    const running = data.relay === "running";
+    el("relay").textContent = running ? "会話停止" : "会話開始";
+    el("relay").disabled = !running && !data.members.every(m => m.approved && m.active && m.name);
+    el("relay").onclick = () => request(running ? "relay_stop" : "relay_start", el("moderator").value);
     data.members.forEach(draw);
     if (data.token) {
       el("issued").hidden = false;

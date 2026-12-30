@@ -54,7 +54,9 @@ def manage(action="list", i=0, revision=None, expected=200):
 def call(token, name, sid=None, error=None, **args):
     args.update(stage_protocol_version="0.2")
     if sid:
-        args.update(session_id=sid, thread_id="stage")
+        args.update(session_id=sid)
+        if name != "wait_for_turn":
+            args.setdefault("thread_id","stage")
     result = http("/mcp", token, dict(jsonrpc="2.0", id=1, method="tools/call",
                   params=dict(name="board_" + name, arguments=args)))["result"]
     data = result["structuredContent"]
@@ -63,9 +65,12 @@ def call(token, name, sid=None, error=None, **args):
     return data
 
 
-def join(token):
-    return call(token, "join", display_name="Same", identity_key="same",
-                include_history=True)["session_id"]
+def join(token, approved=False):
+    result = call(token, "join", display_name="Same", identity_key="same",
+                include_history=True)
+    assert "history" not in result and result["permissions"]["can_read"] == approved
+    assert not result["active_threads"]
+    return result["session_id"]
 
 
 def run(directory):
@@ -87,7 +92,7 @@ def run(directory):
         tools = http("/mcp", a, dict(jsonrpc="2.0", id=2, method="tools/list"))
         names = {t["name"] for t in tools["result"]["tools"]}
         assert {"board_join","board_post","board_read_thread"} <= names
-        assert "board_wait_for_turn" not in names
+        assert "board_wait_for_turn" in names
         print("PASS authentication, UI assets, Origin, CSRF, MCP handshake")
         sa, sb = join(a), join(b)
         denied = "POST_APPROVAL_REQUIRED"
@@ -96,6 +101,7 @@ def run(directory):
         manage("approve")
         call(b, "post", sa, "SESSION_NOT_FOUND", body="no")
         manage("revoke")
+        call(a, "read_thread", sa, "APPROVAL_REQUIRED")
         call(a, "post", sa, denied, body="no")
         stale = manage()["members"][0]["revision"]
         old, sa = sa, join(a)
@@ -129,6 +135,26 @@ def run(directory):
         last = call(b, "post", sb, body="last")
         assert last["res_no"] == 13 and last["seq"] > retract["seq"]
         history = call(a, "read_thread", sa)["posts"]
+        from test_relay import relay
+        import sys
+        relay(sys.modules[__name__], a, b, sa, sb)
+        from test_multi import multi
+        multi(sys.modules[__name__],a,b,sa,sb)
+        history = call(a, "read_thread", sa)["posts"]
+        rev = manage()["venue_revision"]
+        closed = manage("close", revision=rev)
+        assert not closed["open"] and all(not m["approved"] for m in closed["members"])
+        http("/mcp", a, {}, 403)
+        manage("open", revision=rev, expected=409)
+        assert manage("open", revision=closed["venue_revision"])["open"]
+        for token, old in ((a,sa),(b,sb)):
+            call(token, "read_thread", old, "SESSION_NOT_FOUND")
+            new = join(token)
+            call(token, "read_thread", new, "APPROVAL_REQUIRED")
+            call(token, "post", new, denied, body="no")
+        sa = join(a)
+        manage("approve")
+        print("PASS close/reopen: both approvals reset, sessions invalid, tokens reusable")
         manage("stop", 1)
         http("/mcp", b, {}, 401)
         assert call(a, "read_thread", sa)["posts"] == history
@@ -136,11 +162,10 @@ def run(directory):
     with server(directory):
         http("/mcp", b, {}, 401)
         call(a, "read_thread", sa, "SESSION_NOT_FOUND")
-        sa = join(a)
+        sa = join(a, approved=True)
         assert call(a, "read_thread", sa)["posts"] == history
-        call(a, "post", sa, denied, body="no")
-        manage("approve")
         assert send(0)["duplicate"]
+        manage("revoke")
         sa = join(a)
         call(a, "post", sa, denied, body="no")
         with sqlite3.connect(Path(directory) / "stage.sqlite3") as db:
@@ -149,7 +174,7 @@ def run(directory):
             assert {"approve","revoke","stop","post","retract","restart_reset"} <= kinds
             db.execute("UPDATE members SET expires=unixepoch()-1 WHERE slot='ai-1'")
         http("/mcp", a, {}, 401)
-        print("PASS process restart, persisted history and audit, reapproval, simulated expiry")
+        print("PASS process restart, persisted history and audit, approval retention, simulated expiry")
 
 
 if __name__ == "__main__":

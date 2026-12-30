@@ -1,4 +1,5 @@
 mod board;
+mod relay;
 use anyhow::Result;
 use axum::{
     body::Bytes,
@@ -42,16 +43,59 @@ async fn main() -> Result<()> {
     let port = std::env::var("STAGE_PORT")
         .unwrap_or("18871".into())
         .parse::<u16>()?;
-    let socket = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let host = socket.local_addr()?.to_string();
+    let public = std::env::var("STAGE_PUBLIC_ORIGIN").ok();
+    let bind = std::env::var("STAGE_BIND")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse::<std::net::IpAddr>()?;
+    anyhow::ensure!(
+        bind.is_loopback() || public.is_some(),
+        "non-loopback requires STAGE_PUBLIC_ORIGIN"
+    );
+    let socket = tokio::net::TcpListener::bind((bind, port)).await?;
+    let local = socket.local_addr()?;
+    let origin = public.unwrap_or_else(|| format!("http://{local}"));
+    let uri = origin.parse::<axum::http::Uri>()?;
+    let host = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("missing authority"))?
+        .as_str()
+        .to_owned();
+    anyhow::ensure!(
+        !host.contains('@')
+            && !uri.host().unwrap_or_default().is_empty()
+            && (origin == format!("https://{host}")
+                || (bind.is_loopback() && origin == format!("http://{local}"))),
+        "expected HTTPS origin without trailing slash"
+    );
     let db = Connection::open(dir.join("stage.sqlite3"))?;
-    db.execute_batch(include_str!("schema.sql"))?;
+    let schema = include_str!("schema.sql");
+    let legacy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('posts') WHERE name='res_no') AND NOT EXISTS(SELECT 1 FROM pragma_table_info('posts') WHERE name='thread')",[],|r|r.get(0))?;
+    if legacy {
+        db.execute_batch(
+            &schema
+                .replace(
+                    "BEGIN IMMEDIATE;",
+                    "BEGIN IMMEDIATE;
+            DROP TRIGGER IF EXISTS invalidate_relay;
+            DROP TABLE IF EXISTS relay;
+            ALTER TABLE posts RENAME TO legacy_posts;",
+                )
+                .replace(
+                    "COMMIT;",
+                    "INSERT INTO posts SELECT 'stage',* FROM legacy_posts;
+            DROP TABLE legacy_posts;
+            COMMIT;",
+                ),
+        )?;
+    } else {
+        db.execute_batch(schema)?;
+    }
     let admin = secret();
     let tmp = dir.join(Uuid::new_v4().to_string());
     fs::write(&tmp, &admin)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(tmp, dir.join("admin.token"))?;
-    println!("http://{host}/");
+    println!("http://{local}/");
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("admin.html")) }))
         .route(
@@ -66,7 +110,7 @@ async fn main() -> Result<()> {
         .route("/api", post(admin_api))
         .route("/mcp", post(mcp))
         .layer(DefaultBodyLimit::max(65536))
-        .layer(axum::middleware::from_fn_with_state(host.clone(), guard))
+        .layer(axum::middleware::from_fn_with_state((host, origin), guard))
         .with_state(Arc::new(App {
             db: Mutex::new(db),
             admin,
@@ -76,7 +120,7 @@ async fn main() -> Result<()> {
 }
 
 async fn guard(
-    State(host): State<String>,
+    State((host, origin)): State<(String, String)>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -85,8 +129,7 @@ async fn guard(
     if req.uri().query().is_some()
         || h.get("host").is_none_or(|v| v != host.as_str())
         || ((ui || h.contains_key("origin"))
-            && h.get("origin")
-                .is_none_or(|v| v != format!("http://{host}").as_str()))
+            && h.get("origin").is_none_or(|v| v != origin.as_str()))
         || (ui && h.get("x-stage-csrf").is_none_or(|v| v != "1"))
     {
         return Status::FORBIDDEN.into_response();
@@ -103,7 +146,22 @@ async fn admin_api(State(app): State<Shared>, h: HeaderMap, b: Bytes) -> Respons
     handle(app, h, b, true).await
 }
 async fn mcp(State(app): State<Shared>, h: HeaderMap, b: Bytes) -> Response {
-    handle(app, h, b, false).await
+    let deadline = tokio::time::Instant::now();
+    loop {
+        let response = handle(app.clone(), h.clone(), b.clone(), false).await;
+        let Some(delay) = response.extensions().get::<board::Idle>() else {
+            return response;
+        };
+        let end = deadline + std::time::Duration::from_secs(delay.0);
+        if tokio::time::Instant::now() >= end {
+            return response;
+        }
+        // Never keep the SQLite lock while waiting. Recheck session and permissions on every wake.
+        tokio::time::sleep_until(
+            end.min(tokio::time::Instant::now() + std::time::Duration::from_millis(300)),
+        )
+        .await;
+    }
 }
 
 async fn handle(app: Shared, h: HeaderMap, b: Bytes, admin: bool) -> Response {
@@ -138,11 +196,15 @@ async fn handle(app: Shared, h: HeaderMap, b: Bytes, admin: bool) -> Response {
             else {
                 return Ok(unauthorized());
             };
+            if !venue_state(&tx)?.0 {
+                return Ok(Status::FORBIDDEN.into_response());
+            }
             slot = id;
         }
         let Ok(v) = serde_json::from_slice::<Value>(&b) else {
             return Ok(Status::BAD_REQUEST.into_response());
         };
+        relay::expire(&tx)?;
         let res = if admin {
             manage(&tx, &v)?
         } else {
@@ -163,10 +225,33 @@ fn unauthorized() -> Response {
     (Status::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response()
 }
 
+fn venue_state(tx: &Transaction) -> rusqlite::Result<(bool, i64)> {
+    tx.query_row("SELECT is_open,revision FROM venue WHERE id=1", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+}
+
 fn manage(tx: &Transaction, v: &Value) -> Result<Response> {
     let mut issued = None;
     let action = v["action"].as_str().unwrap_or("");
-    if action != "list" {
+    if matches!(action, "relay_start" | "relay_stop") {
+        if !relay::manage(tx, v)? {
+            return Ok(Status::CONFLICT.into_response());
+        }
+    } else if matches!(action, "open" | "close") {
+        let open = action == "open";
+        let rev = v["revision"].as_i64().unwrap_or(-1);
+        if tx.execute("UPDATE venue SET is_open=?1,revision=revision+1 WHERE id=1 AND revision=?2 AND is_open<>?1",params![open,rev])? != 1 {
+            return Ok(Status::CONFLICT.into_response());
+        }
+        if !open {
+            tx.execute(
+                "UPDATE members SET sid=NULL,name=NULL,approved=0,revision=revision+1",
+                [],
+            )?;
+        }
+        event(tx, "admin", action, None)?;
+    } else if action != "list" {
         let slot = v["slot"].as_str().unwrap_or("");
         let rev = v["revision"].as_i64().unwrap_or(-1);
         let changed=match action{
@@ -177,7 +262,7 @@ fn manage(tx: &Transaction, v: &Value) -> Result<Response> {
  n
  },
  "stop"=>tx.execute("UPDATE members SET digest=NULL,expires=0,sid=NULL,name=NULL,approved=0,revision=revision+1 WHERE slot=? AND revision=?",params![slot,rev])?,
- "approve"|"revoke"=>tx.execute("UPDATE members SET approved=?3, revision=revision+1 WHERE slot=?1 AND revision=?2 AND sid IS NOT NULL AND expires>unixepoch()",params![slot,rev,action=="approve"])?,
+ "approve"|"revoke"=>tx.execute("UPDATE members SET approved=?3, revision=revision+1 WHERE slot=?1 AND revision=?2 AND (sid IS NOT NULL OR ?3=0) AND expires>unixepoch()",params![slot,rev,action=="approve"])?,
  _=>return Ok(Status::BAD_REQUEST.into_response())
  };
         if changed != 1 {
@@ -189,7 +274,14 @@ fn manage(tx: &Transaction, v: &Value) -> Result<Response> {
         "SELECT slot,name,revision,approved,expires,expires>unixepoch() FROM members ORDER BY slot",
     )?;
     let rows=stmt.query_map([],|r|Ok(json!({"slot":r.get::<_,String>(0)?,"name":r.get::<_,Option<String>>(1)?,"revision":r.get::<_,i64>(2)?,"approved":r.get::<_,bool>(3)?,"expires":r.get::<_,i64>(4)?,"active":r.get::<_,bool>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Json(json!({"members":rows,"token":issued})).into_response())
+    let (open, revision) = venue_state(tx)?;
+    let state: String = tx.query_row("SELECT state FROM relay WHERE thread='stage'", [], |r| {
+        r.get(0)
+    })?;
+    Ok(Json(
+        json!({"members":rows,"token":issued,"open":open,"venue_revision":revision,"relay":state}),
+    )
+    .into_response())
 }
 fn event(db: &Connection, slot: &str, kind: &str, post: Option<i64>) -> Result<i64> {
     db.execute(

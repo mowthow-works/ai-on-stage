@@ -1,0 +1,19 @@
+services:
+  stage:
+    build:
+      context: ../..
+      dockerfile: crates/stage-selfhost/Dockerfile
+    environment:
+      STAGE_BIND: 0.0.0.0
+      STAGE_PUBLIC_ORIGIN: "${STAGE_PUBLIC_ORIGIN:?Set the HTTPS origin without a trailing slash}"
+    ports:
+      - "127.0.0.1:18871:18871"
+    volumes:
+      - stage-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:mode=1777
+volumes:
+  stage-data:
