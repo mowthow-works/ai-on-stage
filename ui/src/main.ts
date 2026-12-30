@@ -505,7 +505,21 @@ const state: UiState = {
 
 let activeDropSummonName: string | null = null;
 let activeDropSummonPct = 0;
+let activePushDropSummonPid: string | null = null;
+let activePushDropSummonStartedAt = 0;
+let showPushDropJoinBannerFn: ((p: Participant) => void) | null = null;
+let completePushDropSummonFn: ((p: Participant) => void) | null = null;
+let cancelPushDropJoinBannerIfPidFn: ((participantId: string) => void) | null = null;
 const playedArrivalFxParticipantIds = new Set<string>();
+
+function isPendingPushDndMascot(p: Participant): boolean {
+  return (
+    p.client_kind === "mascot" &&
+    !p.permissions.can_post &&
+    !p.permissions.can_relay &&
+    (p.manifest.capabilities ?? []).includes("drag_and_drop_join")
+  );
+}
 
 let arrivalFxTimer: number | null = null;
 
@@ -2982,7 +2996,8 @@ function syncCardVisualState(card: HTMLElement, p: Participant): void {
 
 function getEffectiveStageParticipants(): Participant[] {
   if (!state.replay.active || !state.replay.timeline) {
-    return state.participants;
+    // D&D 承認待ち中の Push マスコットは承認ボタン押下まで舞台に先行表示しない（旧 Pull 型 D&D と同じ体験）
+    return state.participants.filter((p) => !isPendingPushDndMascot(p));
   }
   const existing = new Map(state.participants.map((p) => [p.participant_id, p]));
   const list: Participant[] = [];
@@ -3492,6 +3507,9 @@ async function syncAvatarCacheForParticipant(p: Participant): Promise<void> {
     state.avatarSprites.set(p.participant_id, { revision: rev, sprites });
     state.renderedStageKey = "";
     renderStage();
+    if (activePushDropSummonPid === p.participant_id) {
+      completePushDropSummonFn?.(p);
+    }
     if (sprites.length > 0) {
       const currentEmo = state.participantEmotions[p.participant_id] ?? "neutral";
       const currentLevel = state.lipSyncLevels[p.participant_id] ?? 0;
@@ -3627,11 +3645,12 @@ function renderStage(): void {
           <span class="stage-voice-bar"></span>
         </div>`;
 
-    const voiceLabel = p.manifest.supports_render_voice
-      ? `🎙 専用声（予備: ${p.manifest.voice_id || "mio"}）`
-      : p.manifest.voice_engine === "irodori_cpu"
-        ? `🎙 irodori-cpu（予備: ${p.manifest.voice_id || "mio"}）`
-        : `chibi-tts: ${p.manifest.voice_id || "mio"}`;
+    const voiceLabel =
+      p.manifest.supports_render_voice || p.manifest.voice_engine === "pushed_audio"
+        ? `🎙 専用声（${p.manifest.voice_engine === "pushed_audio" ? "Push" : `予備: ${p.manifest.voice_id || "mio"}`}）`
+        : p.manifest.voice_engine === "irodori_cpu"
+          ? `🎙 irodori-cpu（予備: ${p.manifest.voice_id || "mio"}）`
+          : `chibi-tts: ${p.manifest.voice_id || "mio"}`;
     const stageOwnerText = formatOwnerLabelChip(p.owner_label);
     const stageOwnerHtml = stageOwnerText
       ? `<div class="stage-card-owner" title="参加者による自己申告ラベル">${escapeHtml(stageOwnerText)}</div>`
@@ -3674,7 +3693,7 @@ function renderStage(): void {
     syncCardVisualState(card, p);
     if (
       activeDropSummonName &&
-      p.display_name === activeDropSummonName &&
+      (p.participant_id === activePushDropSummonPid || p.display_name === activeDropSummonName) &&
       activeDropSummonPct < 100
     ) {
       const imgEl = card.querySelector<HTMLElement>("img");
@@ -3682,7 +3701,10 @@ function renderStage(): void {
         const clipTop = Math.max(8, Math.min(88, 100 - activeDropSummonPct));
         imgEl.classList.add("stage-actor-summoning");
         imgEl.style.setProperty("--summon-clip-top", `${clipTop}%`);
-        if (p.manifest.has_avatar_sprites && !spriteUrl) {
+        if (
+          (p.manifest.has_avatar_sprites || p.participant_id === activePushDropSummonPid) &&
+          !spriteUrl
+        ) {
           imgEl.style.opacity = "0";
         }
       }
@@ -3952,13 +3974,19 @@ function renderStopBanner(): void {
   if (!stopped) {
     const isClosingSpeech =
       state.relayStatus.running &&
-      state.relayStatus.phase === "closing_speech" &&
+      (state.relayStatus.phase === "closing_speech" ||
+        state.relayStatus.phase === "closing_grace") &&
       (!state.relayStatus.thread_id ||
         state.relayStatus.thread_id === state.currentThread?.meta.thread_id);
     if (isClosingSpeech) {
       els.stopBanner.classList.remove("hidden");
       els.stopBanner.classList.add("moderator-closed");
       els.btnCloseStoppedThread.classList.add("hidden");
+      if (state.relayStatus.phase === "closing_grace") {
+        els.stopBannerText.textContent = "⏳ 閉会中（まもなく終了します）…";
+        els.stopBannerCode.textContent = "closing_grace";
+        return;
+      }
       const remaining =
         (state.speechStatus.speaking_speech_id ? 1 : 0) +
         Math.max(0, state.speechStatus.queue_len || 0);
@@ -4135,6 +4163,9 @@ function renderTopbarStatus(): void {
       els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "closing_speech") {
       els.stageStatePill.textContent = `⏳ 閉会中（読み上げ完了待ち・${who}）`;
+      els.stageStatePill.className = "pill speaking";
+    } else if (state.relayStatus.phase === "closing_grace") {
+      els.stageStatePill.textContent = "⏳ 閉会中（まもなく終了）";
       els.stageStatePill.className = "pill speaking";
     } else if (state.relayStatus.phase === "waiting_speech") {
       els.stageStatePill.textContent = prefetchWho
@@ -6827,15 +6858,24 @@ function bindEvents(): void {
     void executeBulkLeaveParticipants();
   });
 
-  type PendingDropJoin = {
-    display_name: string;
-    provider: string;
-    endpoint_url: string;
-    exchange_code: string;
-    expires_in_secs: number;
-  };
+  type PendingDropJoin =
+    | {
+        mode: "pull";
+        display_name: string;
+        provider: string;
+        endpoint_url: string;
+        exchange_code: string;
+        expires_in_secs: number;
+      }
+    | {
+        mode: "push";
+        participant_id: string;
+        display_name: string;
+        provider: string;
+      };
   let pendingDropJoin: PendingDropJoin | null = null;
   let pendingDropJoinTimer: number | null = null;
+  let pushDropSummonSafetyTimer: number | null = null;
 
   const clearPendingDropJoin = (): void => {
     pendingDropJoin = null;
@@ -6847,8 +6887,15 @@ function bindEvents(): void {
   };
 
   els.btnRejectDropJoin.addEventListener("click", () => {
+    const req = pendingDropJoin;
     clearPendingDropJoin();
-    showNotice("マスコットのドラッグ参加をキャンセルしました。");
+    if (req?.mode === "push") {
+      void invoke("kick_participant", {
+        participantId: req.participant_id,
+        threadId: state.currentThread?.meta.thread_id ?? null,
+      }).catch(() => {});
+    }
+    showNotice("マスコットの D&D 参加をキャンセルしました。");
   });
 
   let cycloneFollowTimer: number | null = null;
@@ -6877,7 +6924,8 @@ function bindEvents(): void {
       }
     }
     if (actorEl) {
-      const avatarEl = actorEl.querySelector<HTMLElement>(".stage-avatar-wrap, .stage-avatar-ring, img") ?? actorEl;
+      const avatarEl =
+        actorEl.querySelector<HTMLElement>(".stage-avatar-shell, .stage-avatar, img") ?? actorEl;
       const r = avatarEl.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
         els.stageCycloneWrap.style.left = `${Math.round(r.left + r.width / 2)}px`;
@@ -6909,11 +6957,11 @@ function bindEvents(): void {
       }
     }
     if (!actorEl) return;
-    const avatarEl =
-      actorEl.querySelector<HTMLElement>(".stage-avatar-wrap, .stage-avatar-ring, img") ?? actorEl;
+    const avatarEl = actorEl.querySelector<HTMLElement>("img") ?? actorEl;
     if (pct >= 100) {
       avatarEl.classList.remove("stage-actor-summoning");
       avatarEl.style.removeProperty("--summon-clip-top");
+      avatarEl.style.removeProperty("opacity");
     } else {
       const clipTop = Math.max(8, Math.min(82, 100 - pct));
       avatarEl.classList.add("stage-actor-summoning");
@@ -6936,29 +6984,209 @@ function bindEvents(): void {
     }
   );
 
+  const syncDropJoinAcceptButtonState = (): void => {
+    const locked = Boolean(activeDropSummonName || activePushDropSummonPid);
+    els.btnAcceptDropJoin.disabled = locked;
+    els.btnAcceptDropJoin.textContent = locked ? "登場完了待ち…" : "参加させる";
+  };
+
+  const finishPushDropSummon = (displayName: string, participantId: string): void => {
+    if (pushDropSummonSafetyTimer !== null) {
+      window.clearTimeout(pushDropSummonSafetyTimer);
+      pushDropSummonSafetyTimer = null;
+    }
+    if (activePushDropSummonPid !== participantId) {
+      syncDropJoinAcceptButtonState();
+      return;
+    }
+    stopCycloneFollow();
+    activePushDropSummonPid = null;
+    activeDropSummonName = null;
+    activeDropSummonPct = 100;
+    playedArrivalFxParticipantIds.add(participantId);
+    syncDropJoinAcceptButtonState();
+    showNotice(`✨ ${displayName} が舞台に参加しました！`);
+    positionCycloneOverActor(displayName, participantId);
+    applySummonClipToActor(displayName, 100, participantId);
+    els.stagePane.classList.remove("is-drop-summoning");
+    els.stageDropArrivalFx.classList.remove("is-summoning");
+    els.stageDropArrivalFx.classList.add("hidden");
+    void els.stageDropArrivalFx.offsetWidth;
+    els.stageDropArrivalText.textContent = `✨ ${displayName} が舞台に登場しました！`;
+    els.stageDropArrivalFx.classList.remove("hidden");
+    window.setTimeout(() => {
+      if (!els.stageDropArrivalFx.classList.contains("is-summoning")) {
+        els.stageDropArrivalFx.classList.add("hidden");
+      }
+    }, 2250);
+    window.setTimeout(() => {
+      positionCycloneOverActor(displayName, participantId);
+      applySummonClipToActor(displayName, 100, participantId);
+      const actorEl = els.stageGrid.querySelector<HTMLElement>(
+        `[data-participant-id="${CSS.escape(participantId)}"]`,
+      );
+      if (actorEl) {
+        actorEl.classList.remove("stage-actor-drop-enter");
+        void actorEl.offsetWidth;
+        actorEl.classList.add("stage-actor-drop-enter");
+        window.setTimeout(() => actorEl.classList.remove("stage-actor-drop-enter"), 1200);
+      }
+    }, 120);
+  };
+
+  completePushDropSummonFn = (p: Participant) => {
+    if (activePushDropSummonPid !== p.participant_id) return;
+    const elapsed = Date.now() - activePushDropSummonStartedAt;
+    const minFxMs = 900;
+    if (elapsed < minFxMs) {
+      if (pushDropSummonSafetyTimer !== null) {
+        window.clearTimeout(pushDropSummonSafetyTimer);
+      }
+      pushDropSummonSafetyTimer = window.setTimeout(() => {
+        finishPushDropSummon(p.display_name, p.participant_id);
+      }, minFxMs - elapsed);
+      return;
+    }
+    finishPushDropSummon(p.display_name, p.participant_id);
+  };
+
+  showPushDropJoinBannerFn = (p: Participant) => {
+    els.stageDropHoverOverlay.classList.add("hidden");
+    clearPendingDropJoin();
+    pendingDropJoin = {
+      mode: "push",
+      participant_id: p.participant_id,
+      display_name: p.display_name,
+      provider: p.owner_label || "mascot",
+    };
+    els.dropJoinBannerText.textContent = `🎭 マスコット「${p.display_name}」が D&D 参加しました。舞台に迎えますか？`;
+    syncDropJoinAcceptButtonState();
+    els.dropJoinBanner.classList.remove("hidden");
+    pendingDropJoinTimer = window.setTimeout(() => {
+      if (
+        pendingDropJoin?.mode === "push" &&
+        pendingDropJoin.participant_id === p.participant_id
+      ) {
+        clearPendingDropJoin();
+      }
+    }, 60_000);
+  };
+
+  cancelPushDropJoinBannerIfPidFn = (participantId: string) => {
+    if (
+      pendingDropJoin?.mode === "push" &&
+      pendingDropJoin.participant_id === participantId
+    ) {
+      clearPendingDropJoin();
+    }
+    if (activePushDropSummonPid === participantId) {
+      if (pushDropSummonSafetyTimer !== null) {
+        window.clearTimeout(pushDropSummonSafetyTimer);
+        pushDropSummonSafetyTimer = null;
+      }
+      stopCycloneFollow();
+      const prevName = activeDropSummonName;
+      activePushDropSummonPid = null;
+      activeDropSummonName = null;
+      activeDropSummonPct = 0;
+      if (prevName) {
+        applySummonClipToActor(prevName, 100, participantId);
+      }
+      els.stagePane.classList.remove("is-drop-summoning");
+      els.stageDropArrivalFx.classList.remove("is-summoning");
+      els.stageDropArrivalFx.classList.add("hidden");
+    }
+    syncDropJoinAcceptButtonState();
+  };
+
   els.btnAcceptDropJoin.addEventListener("click", async () => {
     const req = pendingDropJoin;
-    if (!req || els.btnAcceptDropJoin.disabled) return;
-    els.btnAcceptDropJoin.disabled = true;
+    if (!req || els.btnAcceptDropJoin.disabled || activeDropSummonName || activePushDropSummonPid) {
+      return;
+    }
     // 1. 押下と同時に確認バナーを即座に閉じ、裏の空ステージ案内を隠す（竜巻は正位置確定後に表示）
     clearPendingDropJoin();
     stopCycloneFollow();
+    if (pushDropSummonSafetyTimer !== null) {
+      window.clearTimeout(pushDropSummonSafetyTimer);
+      pushDropSummonSafetyTimer = null;
+    }
     activeDropSummonName = req.display_name;
     activeDropSummonPct = 18;
+    if (req.mode === "push") {
+      activePushDropSummonPid = req.participant_id;
+      activePushDropSummonStartedAt = Date.now();
+    }
+    syncDropJoinAcceptButtonState();
     els.stagePane.classList.add("is-drop-summoning");
     els.stageCycloneWrap?.classList.remove("is-positioned");
     els.stageDropArrivalFx.classList.remove("hidden");
     els.stageDropArrivalFx.classList.add("is-summoning");
-    els.stageDropArrivalText.textContent = `✨ ${req.display_name} と接続しています… (18%)`;
-    positionCycloneOverActor(req.display_name);
+    els.stageDropArrivalText.textContent =
+      req.mode === "push"
+        ? `✨ ${req.display_name} を舞台へ転送しています… (18%)`
+        : `✨ ${req.display_name} と接続しています… (18%)`;
+    positionCycloneOverActor(
+      req.display_name,
+      req.mode === "push" ? req.participant_id : undefined,
+    );
     cycloneFollowTimer = window.setInterval(() => {
-      positionCycloneOverActor(req.display_name);
+      const pid = req.mode === "push" ? req.participant_id : undefined;
+      positionCycloneOverActor(req.display_name, pid);
       // 読み込み待機中もじわっと進捗を伸ばして下から少しずつ実体化する体感を演出
-      if (activeDropSummonPct < 80) {
-        activeDropSummonPct = Math.min(80, activeDropSummonPct + 1);
+      if (activeDropSummonPct < 86) {
+        activeDropSummonPct = Math.min(86, activeDropSummonPct + 2);
       }
-      applySummonClipToActor(req.display_name, activeDropSummonPct);
-    }, 140);
+      if (req.mode === "push") {
+        els.stageDropArrivalText.textContent = `✨ ${req.display_name} を舞台へ転送しています… (${activeDropSummonPct}%)`;
+      }
+      applySummonClipToActor(req.display_name, activeDropSummonPct, pid);
+    }, 120);
+
+    if (req.mode === "push") {
+      try {
+        await applyPermissionUpdate(req.participant_id, {
+          can_post: true,
+          can_relay: true,
+          tts_enabled: true,
+        });
+        if (activePushDropSummonPid !== req.participant_id) {
+          syncDropJoinAcceptButtonState();
+          return;
+        }
+        const existing = state.participants.find(
+          (p) => p.participant_id === req.participant_id,
+        );
+        if (
+          existing?.manifest.has_avatar_sprites ||
+          state.avatarSprites.has(req.participant_id)
+        ) {
+          // 既に立ち絵キャッシュ済みなら短い演出後に 100% 実体化で完了
+          const remain = Math.max(200, 900 - (Date.now() - activePushDropSummonStartedAt));
+          pushDropSummonSafetyTimer = window.setTimeout(() => {
+            finishPushDropSummon(req.display_name, req.participant_id);
+          }, remain);
+        } else {
+          // 立ち絵アップロード完了イベント待ち（最大 20 秒の安全フォールバック）
+          pushDropSummonSafetyTimer = window.setTimeout(() => {
+            finishPushDropSummon(req.display_name, req.participant_id);
+          }, 20_000);
+        }
+      } catch (err) {
+        stopCycloneFollow();
+        activePushDropSummonPid = null;
+        activeDropSummonName = null;
+        activeDropSummonPct = 0;
+        applySummonClipToActor(req.display_name, 100, req.participant_id);
+        els.stagePane.classList.remove("is-drop-summoning");
+        els.stageDropArrivalFx.classList.remove("is-summoning");
+        els.stageDropArrivalFx.classList.add("hidden");
+        syncDropJoinAcceptButtonState();
+        showNotice(`D&D 参加の承認に失敗しました: ${String(err)}`);
+      }
+      return;
+    }
+
     try {
       const joined = await invoke<{ participant_id?: string; display_name?: string }>(
         "accept_drop_join",
@@ -7016,7 +7244,7 @@ function bindEvents(): void {
       els.stageDropArrivalFx.classList.add("hidden");
       showNotice(`ドラッグ参加に失敗しました: ${String(err)}`);
     } finally {
-      els.btnAcceptDropJoin.disabled = false;
+      syncDropJoinAcceptButtonState();
     }
   });
 
@@ -7038,17 +7266,27 @@ function bindEvents(): void {
     }
   });
 
-  void listen<PendingDropJoin>("stage:drop_join_requested", (ev) => {
+  void listen<{
+    display_name: string;
+    provider: string;
+    endpoint_url: string;
+    exchange_code: string;
+    expires_in_secs: number;
+  }>("stage:drop_join_requested", (ev) => {
     els.stageDropHoverOverlay.classList.add("hidden");
     const req = ev.payload;
     if (!req || !req.exchange_code) return;
     clearPendingDropJoin();
-    pendingDropJoin = req;
-    els.dropJoinBannerText.textContent = `🎭 マスコット「${req.display_name}」(${req.provider}) が舞台にドロップされました。参加させますか？`;
+    pendingDropJoin = { mode: "pull", ...req };
+    els.dropJoinBannerText.textContent = `🎭 マスコット「${req.display_name}」(${req.provider}) が D&D 参加しました。参加させますか？`;
+    syncDropJoinAcceptButtonState();
     els.dropJoinBanner.classList.remove("hidden");
     const ttlMs = Math.max(10, Math.min(120, req.expires_in_secs || 60)) * 1000;
     pendingDropJoinTimer = window.setTimeout(() => {
-      if (pendingDropJoin?.exchange_code === req.exchange_code) {
+      if (
+        pendingDropJoin?.mode === "pull" &&
+        pendingDropJoin.exchange_code === req.exchange_code
+      ) {
         clearPendingDropJoin();
       }
     }, ttlMs);
@@ -7913,7 +8151,9 @@ async function subscribeTauriEvents(): Promise<void> {
         }
       }, 700);
 
+      const isDndPendingForToast = isPendingPushDndMascot(updated);
       if (
+        !isDndPendingForToast &&
         !updated.permissions.can_post &&
         !isApprovalDismissed(
           state.dismissedApprovals,
@@ -7955,13 +8195,18 @@ async function subscribeTauriEvents(): Promise<void> {
     renderParticipantsSidebar();
     renderCapabilityApprovalBanner();
     renderStage();
+    const isPushDndPending = isPendingPushDndMascot(updated);
+    if (isNewlyJoined && isPushDndPending) {
+      showPushDropJoinBannerFn?.(updated);
+    }
     if (
-      isNewlyJoined &&
+      !isPushDndPending &&
       updated.client_kind !== "local_demo" &&
-      !playedArrivalFxParticipantIds.has(updated.participant_id)
+      !playedArrivalFxParticipantIds.has(updated.participant_id) &&
+      (isNewlyJoined || (updated.client_kind === "mascot" && updated.permissions.can_post))
     ) {
-      playedArrivalFxParticipantIds.add(updated.participant_id);
-      if (updated.client_kind !== "mascot" && !activeDropSummonName) {
+      if (!activeDropSummonName) {
+        playedArrivalFxParticipantIds.add(updated.participant_id);
         window.requestAnimationFrame(() => {
           triggerParticipantArrivalFx(updated.display_name, updated.participant_id);
         });
@@ -8029,6 +8274,7 @@ async function subscribeTauriEvents(): Promise<void> {
       delete state.enteringUntil[participant_id];
       delete state.reconnectingUntil[participant_id];
       playedArrivalFxParticipantIds.delete(participant_id);
+      cancelPushDropJoinBannerIfPidFn?.(participant_id);
       state.avatarSprites.delete(participant_id);
       state.customAvatars.delete(participant_id);
       if (state.pendingKickParticipantId === participant_id) {

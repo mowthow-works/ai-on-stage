@@ -126,8 +126,11 @@ pub struct RelayCoordinator {
     prefetch_next_speaker: Arc<AtomicBool>,
     custom_style_prompt: Arc<Mutex<Option<String>>>,
     moderator_grace_cfg: Arc<Mutex<(u64, u64)>>,
+    closing_grace_ms: Arc<std::sync::atomic::AtomicU64>,
     sink: RelayEventSink,
 }
+
+const DEFAULT_CLOSING_GRACE_MS: u64 = 2000;
 
 impl RelayCoordinator {
     pub fn new(
@@ -170,8 +173,15 @@ impl RelayCoordinator {
             prefetch_next_speaker: Arc::new(AtomicBool::new(true)),
             custom_style_prompt: Arc::new(Mutex::new(None)),
             moderator_grace_cfg: Arc::new(Mutex::new((30, 90))),
+            closing_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_CLOSING_GRACE_MS)),
             sink,
         })
+    }
+
+    /// テスト専用の閉会余韻ウェイト差し替え（本番の 2 秒固定を外部設定で 0 秒化させないよう `#[cfg(test)]` 限定）。
+    #[cfg(test)]
+    pub fn set_closing_grace_ms_for_test(&self, ms: u64) {
+        self.closing_grace_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn turn_hub(&self) -> PullTurnHub {
@@ -451,6 +461,24 @@ impl RelayCoordinator {
             rt.cooldown_remaining_secs = None;
         });
         let _ = waiter(stop_rx.clone()).await;
+
+        // 閉会 TTS 完了後、強制終了感をなくすため 2 秒の余韻ウェイトを挟む（停止ボタン押下時は即終了・理由維持）
+        let grace_ms = self.closing_grace_ms.load(Ordering::Relaxed);
+        if grace_ms > 0 && !*stop_rx.borrow() {
+            self.emit_status_update(|rt| {
+                rt.phase = "closing_grace".to_string();
+                rt.active_speaker = Some(recipient.participant_id.clone());
+                rt.active_speaker_name = Some(recipient.display_name.clone());
+                rt.prefetch_speaker_name = None;
+                rt.waiting_elapsed_secs = None;
+                rt.cooldown_remaining_secs = None;
+            });
+            let mut grace_stop_rx = stop_rx.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(grace_ms)) => {}
+                _ = wait_for_stop_flag(&mut grace_stop_rx) => {}
+            }
+        }
     }
 
     /// 1 ターン分の適格性検査・クールダウン・プロンプト生成・返答取得を実行する。
@@ -612,7 +640,10 @@ impl RelayCoordinator {
         }
 
         let is_moderator = recipient.participant_id == moderator_id;
-        let supports_structured_routing = matches!(&adapter, ParticipantAdapter::PullTurn(_));
+        // Web チャット型マスコット（Push 含む）は MCP ツール引数を直接生成しないため、
+        // 実績のある自然言語 1 行目合図ルール（合図あり＝指名、司会＋合図なし＝正常閉会）のプロンプトを渡す
+        let supports_structured_routing = matches!(&adapter, ParticipantAdapter::PullTurn(_))
+            && recipient.client_kind != ClientKind::Mascot;
         let remaining_turns = max_turns.saturating_sub(turn_idx);
 
         // ブロードキャスト未読発言まとめ取得（前回この参加者が読んだ連番より後の全員の有効発言・最大直近20件）

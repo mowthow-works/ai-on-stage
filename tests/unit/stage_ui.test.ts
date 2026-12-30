@@ -32,6 +32,7 @@ import {
 } from "../../ui/src/stage/releaseMode";
 import {
   formatPartialFallbackReason,
+  normalizeDispatchSegments,
   runSentencePlaybackPipeline,
   summarizeSegmentError,
 } from "../../ui/src/audio/sentencePipeline";
@@ -1120,5 +1121,43 @@ describe("Issue #21 default avatars A/B & voice wave", () => {
 
     expect(resolveDefaultAvatarEmotionEffect("human", "gentle").badgeSymbol).toBe("✦");
     expect(resolveDefaultAvatarEmotionEffect("ai", "serious").badgeSymbol).toBe("…");
+  });
+});
+
+describe("normalizeDispatchSegments (pushed_audio)", () => {
+  it("preserves audio_base64 on pushed_audio segments", () => {
+    const normalized = normalizeDispatchSegments({
+      speech_id: "sp_1",
+      thread_id: "t_1",
+      post_id: "p_1",
+      res_no: 1,
+      speaker: "p_mascot",
+      speaker_name: "ラッキー",
+      engine: "pushed_audio",
+      voice_id: "mio",
+      emotion: "happy",
+      text: "やっほー！",
+      segments: [
+        {
+          index: 0,
+          emotion: "happy",
+          text: " やっほー！ ",
+          audio_base64: "UklGRiQAAABXQVZFZm10IBAAAAABAAEA",
+        },
+        {
+          index: 1,
+          emotion: "gentle",
+          text: "よろしくね",
+        },
+      ],
+      synth_start_timeout_secs: 15,
+      first_audio_timeout_secs: 30,
+      playback_stall_timeout_secs: 12,
+      overall_max_secs: 60,
+    });
+    expect(normalized).toHaveLength(2);
+    expect(normalized[0].text).toBe("やっほー！");
+    expect(normalized[0].audio_base64).toBe("UklGRiQAAABXQVZFZm10IBAAAAABAAEA");
+    expect(normalized[1].audio_base64).toBeUndefined();
   });
 });

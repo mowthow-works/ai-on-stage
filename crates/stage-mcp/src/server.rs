@@ -61,7 +61,7 @@ const MODERATOR_LEAVE_WARNING: &str = "あなたは現在アクティブなリ�
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
-const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024; // Push型音声WAV(最大10MBのBase64≈13.4MB)およびアバター一式許容上限
+const MAX_MCP_BODY_BYTES: usize = 48 * 1024 * 1024; // Push型立ち絵一式(最大32枚PNG)および音声WAV(最大10MB)許容上限
 const MAX_UI_UPLOAD_BODY_BYTES: usize = 8 * 1024 * 1024; // 5MB 画像の Base64 + JSON ラッパ上限
 const MAX_UI_VIDEO_UPLOAD_BODY_BYTES: usize = 26 * 1024 * 1024; // 25MB 動画 raw binary 上限
 
@@ -603,7 +603,7 @@ async fn read_http_request(
     } else if method == "POST" && path_only == "/api/v1/backgrounds" {
         (MAX_UI_UPLOAD_BODY_BYTES, 15)
     } else if method == "POST" && path_only == "/mcp" {
-        (MAX_MCP_BODY_BYTES, 15)
+        (MAX_MCP_BODY_BYTES, 30)
     } else {
         (MAX_HTTP_BODY_BYTES, 10)
     };
