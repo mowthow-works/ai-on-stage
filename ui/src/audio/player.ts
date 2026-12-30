@@ -219,38 +219,58 @@ export class ChibiSpeechPlayer {
       }
       if (isCancelled()) return;
 
+      const hasPushedAudio =
+        payload.engine === "pushed_audio" &&
+        segments.some((s) => typeof s.audio_base64 === "string" && s.audio_base64.length > 0);
       const preferMascot = Boolean(
-        (payload.engine === "mascot_render" || payload.engine === "irodori_cpu") &&
-          !shouldFail &&
-          this.callbacks.onRenderMascotSpeech,
+        !shouldFail &&
+          (hasPushedAudio ||
+            ((payload.engine === "mascot_render" || payload.engine === "irodori_cpu") &&
+              this.callbacks.onRenderMascotSpeech)),
       );
 
       const result = await runSentencePlaybackPipeline<AudioBuffer>({
         segments,
         preferMascot,
         isCancelled,
-        synthesizeMascot: this.callbacks.onRenderMascotSpeech
-          ? async (seg) => {
-              const rendered = await this.callbacks.onRenderMascotSpeech!(
-                payload.speaker,
-                seg.text,
-                seg.emotion || "neutral",
-                payload.engine,
-              );
-              const rawBin = window.atob(rendered.audio_base64);
-              const bytes = new Uint8Array(rawBin.length);
-              for (let i = 0; i < rawBin.length; i += 1) {
-                bytes[i] = rawBin.charCodeAt(i);
+        synthesizeMascot:
+          hasPushedAudio || this.callbacks.onRenderMascotSpeech
+            ? async (seg) => {
+                if (hasPushedAudio && seg.audio_base64) {
+                  const rawBin = window.atob(seg.audio_base64);
+                  const bytes = new Uint8Array(rawBin.length);
+                  for (let i = 0; i < rawBin.length; i += 1) {
+                    bytes[i] = rawBin.charCodeAt(i);
+                  }
+                  const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+                  const durationMs = Math.round(buffer.duration * 1000);
+                  const envelope = computeLipSyncEnvelope(
+                    buffer.getChannelData(0),
+                    buffer.sampleRate,
+                    20,
+                  );
+                  return { buffer, envelope, durationMs };
+                }
+                const rendered = await this.callbacks.onRenderMascotSpeech!(
+                  payload.speaker,
+                  seg.text,
+                  seg.emotion || "neutral",
+                  payload.engine,
+                );
+                const rawBin = window.atob(rendered.audio_base64);
+                const bytes = new Uint8Array(rawBin.length);
+                for (let i = 0; i < rawBin.length; i += 1) {
+                  bytes[i] = rawBin.charCodeAt(i);
+                }
+                const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+                const durationMs = rendered.duration_ms ?? Math.round(buffer.duration * 1000);
+                const envelope =
+                  rendered.lip_sync_envelope && rendered.lip_sync_envelope.length > 0
+                    ? rendered.lip_sync_envelope
+                    : computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate, 20);
+                return { buffer, envelope, durationMs };
               }
-              const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
-              const durationMs = rendered.duration_ms ?? Math.round(buffer.duration * 1000);
-              const envelope =
-                rendered.lip_sync_envelope && rendered.lip_sync_envelope.length > 0
-                  ? rendered.lip_sync_envelope
-                  : computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate, 20);
-              return { buffer, envelope, durationMs };
-            }
-          : undefined,
+            : undefined,
         synthesizeChibi: async (seg) => {
           const reqId = `${payload.speech_id}_seg_${seg.index}_${mySeq}`;
           const synth = await this.requestSynthesize(

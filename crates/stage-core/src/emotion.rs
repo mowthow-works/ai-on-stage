@@ -28,6 +28,8 @@ pub struct SpeechSegment {
     pub index: usize,
     pub emotion: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_base64: Option<String>,
 }
 
 /// 1文の文字数に応じて実声レンダリング（render_speech）のタイムアウト秒数を決定する（8〜18秒）。
@@ -194,6 +196,7 @@ pub fn split_speech_segments(raw: &str) -> Vec<SpeechSegment> {
             index: 0,
             emotion: "neutral".to_string(),
             text: CODE_BLOCK_FALLBACK_SPEECH.to_string(),
+            audio_base64: None,
         }];
     }
 
@@ -291,6 +294,7 @@ fn flush_segment_with_length_guard(
             index: 0,
             emotion: emotion.to_string(),
             text: normalized,
+            audio_base64: None,
         });
         return;
     }
@@ -307,6 +311,7 @@ fn flush_segment_with_length_guard(
                     index: 0,
                     emotion: emotion.to_string(),
                     text: trimmed.to_string(),
+                    audio_base64: None,
                 });
             }
             break;
@@ -328,6 +333,7 @@ fn flush_segment_with_length_guard(
                 index: 0,
                 emotion: emotion.to_string(),
                 text: trimmed.to_string(),
+                audio_base64: None,
             });
         }
         start = end;

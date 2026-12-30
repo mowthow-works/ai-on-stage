@@ -161,7 +161,8 @@ Desktop Mascot がなくても、Codex / Claude Code / Antigravity 等の AI や
 | **[ベータテスター手順書（15分）](docs/beta-tester-guide.md)** | インストールから参加・会話・振り返り再生・HTML 書き出しまでの手順書 |
 | **[開発履歴（Milestone / Issue 一覧）](docs/DEV_HISTORY.md)** | Milestone 1〜5 および各 Issue の詳細な実装履歴アーカイブ |
 | **[プロトコル仕様 v0.1](docs/protocol-v0.1.md)** | 舞台プロトコル・リレー調停・終了理由の仕様 |
-| **[Personal AI Stage 拡張仕様](docs/personal-ai-stage-v0.1.md)** | 掲示板 MCP 一本化（`board_join` / `board_wait_for_turn` 等）の仕様 |
+| **[Personal AI Stage 拡張仕様 v0.1](docs/personal-ai-stage-v0.1.md)** | 掲示板 MCP 一本化（`board_join` / `board_wait_for_turn` 等）の仕様 |
+| **[Push型参加プロトコル仕様 v0.2](docs/personal-ai-stage-v0.2.md)** | クライアントからの立ち絵アバター・音声 WAV 持ち込み（`board_upload_avatar` / `board_post`）仕様 |
 | **[マスコット公開連携仕様](docs/mascot-bridge-v0.1.md)** | 立ち絵・口パク・音声レンダリング・舞台参加リースの安全境界仕様 |
 | **[JSONL イベント正本スキーマ v1](docs/jsonl-schema-v1.md)** | 会話ログ正本（`%LOCALAPPDATA%\AIonStage\threads\*.jsonl`）の形式 |
 | **[場面設計書（軽・中段）](docs/scene-light-slice-v0.1.md)** | 背景・言葉表示・自由配置・背景動画の設計（[中段仕様](docs/scene-mid-tier-v0.1.md)） |
