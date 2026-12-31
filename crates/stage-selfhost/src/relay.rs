@@ -159,7 +159,7 @@ impl Venue<'_> {
         Ok(posts)
     }
 
-    fn stop(&self, id: &str, reason: &str) -> Result<()> {
+    pub(crate) fn stop(&self, id: &str, reason: &str) -> Result<()> {
         self.db.execute("UPDATE threads SET state='stopped',reason=?,
             possible_sent=(SELECT delivered FROM turns WHERE venue_id=threads.venue_id AND thread_id=threads.id)
             WHERE venue_id=? AND id=? AND state='running'",params![reason,self.id,id])?;
@@ -288,6 +288,9 @@ impl Venue<'_> {
             }
         }
         let post = simple_id();
+        if let Some(queued) = self.queue_audio(p, r)? {
+            return Ok(queued);
+        }
         let no = t.res_no + 1;
         self.db.execute("INSERT INTO posts(venue_id,thread_id,res_no,post_id,participant_id,display_name,body,turn_id,request_key)
             SELECT venue_id,?,?,?,participant_id,display_name,?,?,? FROM event_members
@@ -313,7 +316,10 @@ impl Venue<'_> {
                 self.nominate(t, next)?;
             }
         }
-        Ok(json!({"post_id":post,"res_no":no,"thread_id":t.id,"turn_id":r.turn_id,"closed":close}))
+        let audio_id = self.attach_audio(p, r, &post)?;
+        Ok(
+            json!({"post_id":post,"res_no":no,"thread_id":t.id,"turn_id":r.turn_id,"closed":close,"audio_id":audio_id}),
+        )
     }
 
     pub fn relay(

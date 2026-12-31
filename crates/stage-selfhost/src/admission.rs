@@ -59,6 +59,12 @@ pub struct Request {
     pub post_id: String,
     pub res_no: Option<i64>,
     pub venue_seq: Option<i64>,
+    pub avatar_revision: Option<String>,
+    pub revision: String,
+    pub sprites: Vec<stage_participants::avatar_cache::AvatarSpriteInput>,
+    pub audio_segments: Option<Vec<stage_core::pushed_audio::PushedAudioSegment>>,
+    #[serde(skip)]
+    pub promoting: Option<String>,
 }
 
 pub struct Venue<'a> {
@@ -414,6 +420,7 @@ impl<'a> Venue<'a> {
                         exited=0, generation=generation+1, session=NULL, seen=NULL";
                 self.db
                     .execute(apply, params![self.id, self.event, p, name, r.message])?;
+                self.set_revision(p, r.avatar_revision.as_deref())?;
                 member = self.member(p)?;
             }
             "status" => {
@@ -463,6 +470,7 @@ impl<'a> Venue<'a> {
                             return Ok(result);
                         }
                         "heartbeat" | "lobby" => {}
+                        "upload_avatar" => return self.upload_avatar(p, r),
                         _ if m.delegated => return self.manage(r),
                         _ => return Err(Forbidden),
                     }
@@ -481,7 +489,7 @@ impl<'a> Venue<'a> {
         )?;
         Ok(
             json!({"participant_id":p,"event_id":self.event,"display_name":m.name,
-            "session_id":session,"generation":m.generation,"admission":m.state,
+            "session_id":session,"generation":m.generation,"admission":m.state,"avatar_needed":self.avatar_needed(p)?,
             "admission_status":if approved{"approved"}else{"pending"},
             "delegated":m.delegated,"permissions":{"can_read":approved,"can_upload_avatar":approved,"can_post":full,"can_relay":full},
             "history_notice":"投稿履歴は後から承認された参加者も閲覧できます。"}),

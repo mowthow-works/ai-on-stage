@@ -45,6 +45,10 @@ fn tools() -> Value {
     let mut tools:Vec<Value>=spec.into_iter().map(|(name,description,properties,required)|json!({
         "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}
     })).collect();
+    tools.push(json!({"name":"board_upload_avatar","description":"承認後に本人の口画像を送信",
+      "inputSchema":{"type":"object","required":["session_id","revision","sprites"],
+       "properties":{"session_id":{"type":"string"},"revision":{"type":"string"},"sprites":{"type":"array","items":{"type":"object"}}}}}));
+    tools[0]["inputSchema"]["properties"]["avatar_revision"] = json!({"type":"string"});
     for &action in crate::relay::ACTIONS {
         let mut properties = json!({"session_id":{"type":"string"}});
         let mut required = vec!["session_id"];
@@ -66,6 +70,8 @@ fn tools() -> Value {
                 "停止中に登壇者から司会を選ぶ"
             }
             "post" => {
+                properties["audio_segments"] = json!({"type":"array","items":{"type":"object","required":["wav_base64"],
+                    "properties":{"emotion":{"type":"string"},"text":{"type":"string"},"wav_base64":{"type":"string"}}}});
                 for key in ["body", "turn_id", "next_speaker", "idempotency_key"] {
                     properties[key] = json!({"type":"string"})
                 }
@@ -128,6 +134,7 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
             r.relay_action = (!r.action.is_empty()).then(|| r.action.clone());
             r.action = match params["name"].as_str() {
                 Some("board_join") => "apply",
+                Some("board_upload_avatar") => "upload_avatar",
                 Some("board_heartbeat") => "heartbeat",
                 Some("board_status") => "status",
                 Some("board_leave") => "leave",

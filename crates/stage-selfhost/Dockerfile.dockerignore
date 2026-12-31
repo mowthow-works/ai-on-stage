@@ -3,6 +3,7 @@
 !package-lock.json
 !vite.web.config.ts
 !ui/web/**
+!ui/src/audio/**
 !ui/src/stage/**
 !ui/public/**
 !Cargo.toml

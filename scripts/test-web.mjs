@@ -141,13 +141,16 @@ try {
   await a.getByRole("link", { name: "音楽の話" }).click();
   await visible(a, "#compose");
   assert.equal(await a.locator(".actor").count(), 1);
+  const { testMedia } = await import("./test-media.mjs");
+  await testMedia(manager, [a, observer], base, first);
   await stop();
   await Promise.all([a, b].map((p) => p.getByText("再接続中…").waitFor()));
   await start();
   await Promise.all([a, b].map((p) => p.getByText("接続中 • LIVE").waitFor()));
   await post(b, "復旧しました");
+  await post(a, "撤回テスト");
   await visible(a, "#items article:first-child");
-  await a.locator("#items article").last().getByText("撤回").click();
+  await a.locator("#items article").last().getByRole("button", { name: "撤回", exact: true }).click();
   await observer.locator("#items").getByText("（撤回済み）").waitFor();
   assert.equal(await a.locator("#subtitle").isVisible(), false);
   assert.equal(await a.locator("#stage-drop-arrival-fx").isVisible(), false);

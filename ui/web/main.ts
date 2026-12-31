@@ -1,3 +1,4 @@
+import * as media from "./media";
 import { admin, call, changes, RequestError, scope, snapshot } from "./transport";
 import type { Member, Post, Session, Snapshot, Thread } from "./transport";
 import { mountArrival } from "../src/stage/arrival";
@@ -88,6 +89,7 @@ function submit(id: string, fn: (data: Record<string, string>) => Promise<void>)
   };
 }
 function renew() {
+  media.reset();
   controller.abort();
   controller = new AbortController();
   return controller.signal;
@@ -337,7 +339,13 @@ async function connect(enter: boolean) {
             posts: [...data.stage.posts, change.post].slice(-100),
             latest_res_no: change.post.res_no,
           };
-          data = { ...data, stage, venue_seq: event.venueSeq };
+          data = {
+            ...data,
+            stage,
+            playback: change.playback,
+            server_ms: change.server_ms,
+            venue_seq: event.venueSeq,
+          };
         } else {
           data = await snapshot(session, id, signal);
         }
@@ -360,6 +368,7 @@ async function connect(enter: boolean) {
       }
     } catch (e) {
       if (signal.aborted) return;
+      media.reset();
       stopEffects();
       if (e instanceof RequestError && e.status === 400 && id) {
         location.hash = "";
@@ -463,6 +472,7 @@ function render(data: Snapshot) {
         null,
       )!;
       img.src = avatar.src;
+      img.dataset.default = img.src;
       img.alt = "";
       card.style.setProperty("--accent", avatar.accentColor);
       card.append(img, element("span"));
@@ -477,6 +487,7 @@ function render(data: Snapshot) {
   }
   for (const el of Array.from(actors.children)) if (!keep.has(el as HTMLElement)) el.remove();
   if (!cast.length) actors.append(element("p", "参加者の登場を待っています"));
+  media.sync(data, auth!, thread());
   const items = $("items");
   const follow = items.scrollTop + items.clientHeight >= items.scrollHeight - 32;
   const oldTop = items.scrollTop;
@@ -544,6 +555,7 @@ function render(data: Snapshot) {
   renderManagement(data);
 }
 function say(p: Post) {
+  media.speak(p);
   stopEffects();
   const caption = $("subtitle");
   caption.textContent = p.display_name + "　" + p.body;

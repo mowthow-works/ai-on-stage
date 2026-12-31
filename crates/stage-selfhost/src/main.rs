@@ -2,6 +2,7 @@ mod admission;
 mod api;
 mod events;
 mod mcp;
+mod media;
 mod relay;
 use rusqlite::{Connection, TransactionBehavior};
 use std::{env, path::PathBuf};
@@ -23,7 +24,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(include_str!("002.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
-        2..=4 => {}
+        2..=5 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 3 {
@@ -33,6 +34,10 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if version < 4 {
         tx.execute_batch(include_str!("004.sql"))?;
         tx.pragma_update(None, "user_version", 4)?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("005.sql"))?;
+        tx.pragma_update(None, "user_version", 5)?;
     }
     tx.commit()
 }
@@ -113,7 +118,7 @@ mod tests {
     #[test]
     fn refuses_newer_schema() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", 5).unwrap();
+        db.pragma_update(None, "user_version", 6).unwrap();
         assert!(migrate(&mut db).is_err());
     }
 }

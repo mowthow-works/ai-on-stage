@@ -85,6 +85,15 @@
       <form method="dialog">
         <h2>このタブの舞台設定</h2>
         <label
+          >音声<select id="voice">
+            <option value="original">本人音声優先（遅延時は chibi-tts）</option>
+            <option value="chibi">chibi-tts のみ</option>
+            <option value="mute">音声なし</option>
+          </select></label
+        >
+        <small>読み上げモデルは初回に外部から取得します。</small>
+        <button type="button" id="enableVoice">音声を有効にする</button>
+        <label
           >背景<select id="background">
             <option value="stage_dark">夜のステージ</option>
             <option value="warm_lounge">ラウンジ</option>

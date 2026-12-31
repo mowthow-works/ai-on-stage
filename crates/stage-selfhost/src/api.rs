@@ -28,6 +28,7 @@ struct App {
 pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
     let id: String = db.query_row("SELECT id FROM venues", [], |r| r.get(0))?;
     crate::relay::stop_all(&db, &id, "server_restart")?;
+    db.execute("DELETE FROM playback WHERE pending IS NOT NULL", [])?;
     db.execute_batch(
         "CREATE TEMP TABLE admins(digest BLOB PRIMARY KEY,expires INTEGER NOT NULL);
         UPDATE event_members SET session=NULL,seen=NULL WHERE session IS NOT NULL;
@@ -53,11 +54,17 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
     });
     let weak = Arc::downgrade(&state);
     tokio::spawn(async move {
+        let mut tick = 0;
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             let Some(app) = weak.upgrade() else { break };
-            if run(app, |v, _| {
-                events::maintain(v.db, v.id)?;
+            tick = (tick + 1) % 10;
+            if run(app, move |v, _| {
+                if tick == 0 {
+                    events::maintain(v.db, v.id)?;
+                    v.db.execute("DELETE FROM playback WHERE expires<=unixepoch()", [])?;
+                }
+                v.promote()?;
                 Ok(())
             })
             .await
@@ -70,6 +77,7 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
     Ok(Router::new()
         .route("/snapshot", post(snapshot))
         .route("/events", post(events_stream))
+        .route("/media/{id}", post(media))
         .route("/health", get(|| async { "ok" }))
         .route("/venue/{invite}", get(waiting_room))
         .route("/admin", get(admin_page).post(admin))
@@ -87,7 +95,10 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
         )
         .route("/api", post(human))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .route("/mcp", post(ai))
+        .route(
+            "/mcp",
+            post(ai).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .with_state(state))
 }
 
@@ -164,6 +175,51 @@ fn subscription(h: &HeaderMap, req: Request) -> Result<Subscription> {
     let token = cookie(h, if admin { ADMIN } else { HUMAN }).ok_or(Error::Unauthorized)?;
     Ok(Subscription { token, req, admin })
 }
+async fn media(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+    Json(r): Json<Request>,
+) -> Result<Response> {
+    let sub = Arc::new(subscription(&h, r)?);
+    let check = sub.clone();
+    let key = id.clone();
+    let (mime, first) = run(app.clone(), move |v, _| check.media(v, &key, 0)).await?;
+    let chunks = stream::try_unfold(
+        (app, sub, id, 0, Some(first)),
+        |(app, sub, id, offset, first)| async move {
+            let bytes = if let Some(first) = first {
+                first
+            } else {
+                let check = sub.clone();
+                let key = id.clone();
+                run(app.clone(), move |v, _| check.media(v, &key, offset))
+                    .await
+                    .map_err(|_| std::io::Error::other("media unavailable"))?
+                    .1
+            };
+            if bytes.is_empty() {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let next = offset + bytes.len() as i64;
+            let done = (bytes.len() < 65536).then(Vec::new);
+            Ok(Some((
+                axum::body::Bytes::from(bytes),
+                (app, sub, id, next, done),
+            )))
+        },
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.as_str()),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        axum::body::Body::from_stream(chunks),
+    )
+        .into_response())
+}
+
 async fn snapshot(
     State(app): State<Arc<App>>,
     h: HeaderMap,

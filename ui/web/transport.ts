@@ -37,6 +37,17 @@ export type Thread = {
   posts: Post[];
 };
 export type Snapshot = {
+  server_ms: number;
+  offset: number;
+  avatars: { id: string; participant_id: string; emotion: string; mouth: string }[];
+  playback: {
+    id: string;
+    post_id: string | null;
+    participant_id: string;
+    start: number;
+    duration: number;
+    segments: { length: number; emotion: string }[];
+  }[];
   venue_seq: number;
   manager: boolean;
   members: Member[];
@@ -56,7 +67,7 @@ export class RequestError extends Error {
   }
 }
 
-async function send(path: string, body: object, signal?: AbortSignal) {
+export async function send(path: string, body: object, signal?: AbortSignal) {
   const res = await fetch(path, {
     method: "POST",
     body: JSON.stringify(body),
@@ -76,7 +87,10 @@ export function scope(auth: Session, thread_id: string) {
   return { session_id, event_id, generation, thread_id };
 }
 export async function snapshot(auth: Session, thread: string, signal: AbortSignal): Promise<Snapshot> {
-  return (await send("/snapshot", scope(auth, thread), signal)).json();
+  const before = Date.now();
+  const data = await (await send("/snapshot", scope(auth, thread), signal)).json();
+  data.offset = data.server_ms - (before + Date.now()) / 2;
+  return data;
 }
 
 // A new tab or a reconnect starts with a consistent snapshot. Never replay past

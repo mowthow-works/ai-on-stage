@@ -44,6 +44,19 @@ pub enum Delivery {
 }
 
 impl Subscription {
+    pub fn media(&self, v: &Venue, id: &str, offset: i64) -> Result<(String, Vec<u8>)> {
+        self.access(v)?;
+        v.db.query_row(
+            "SELECT mime,substr(data,?1,65536) FROM sprites
+            WHERE id=?2 AND venue_id=?3 AND event_id=?4
+            UNION ALL SELECT 'application/octet-stream',substr(data,?1,65536) FROM playback
+            WHERE id=?2 AND venue_id=?3 AND event_id=?4 AND thread_id=?5 AND expires>?6",
+            params![offset + 1, id, v.id, v.event, self.req.thread_id, v.now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Forbidden)
+    }
     fn access(&self, v: &Venue) -> Result<Access> {
         let r = &self.req;
         if v.event()? != r.event_id {
@@ -145,6 +158,9 @@ impl Subscription {
             data["management"] = v.owner(&query)?;
         }
         data["venue_seq"] = json!(head(v.db, v.id)?);
+        data["avatars"] = v.avatars()?;
+        data["playback"] = v.playback(&r.thread_id)?;
+        data["server_ms"] = json!(crate::media::now_ms());
         data["event_id"] = json!(v.event);
         Ok(data)
     }
@@ -176,6 +192,9 @@ impl Subscription {
             let participant: Option<String> = row.get(3)?;
             let reference: Option<String> = row.get(4)?;
             let lobby = self.req.thread_id.is_empty();
+            if lobby && matches!(kind.as_str(), "prefetch" | "discard") {
+                continue;
+            }
             if kind == "application" && !access.manager {
                 continue;
             }
@@ -213,7 +232,8 @@ impl Subscription {
                     };
                     return Ok(Delivery::Change(
                         seq,
-                        json!({"kind":kind,"thread_id":id,"post":post}),
+                        json!({"kind":kind,"thread_id":id,"post":post,"playback":v.playback(id)?,
+                            "server_ms":crate::media::now_ms()}),
                     ));
                 }
             }
