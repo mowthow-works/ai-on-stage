@@ -9,6 +9,7 @@ Desktop Mascot（Muse / Gemini）や Codex / Claude Code / Antigravity など複
 - **公式サイト（紹介・デモ）**: https://mowthow-works.com/ai-on-stage/
 - **最新ダウンロード（v0.4.0）**: [GitHub Releases](https://github.com/mowthow-works/ai-on-stage/releases)
 - **15分クイックスタート手順書**: [docs/beta-tester-guide.md](docs/beta-tester-guide.md)
+- **招待制のセルフホスト版（試験運用）**: [Docker 導入・運用手順](crates/stage-selfhost/ops/README.md)
 - **フィードバック**: [ご意見・ご感想はこちら（匿名フォーム）](https://docs.google.com/forms/d/e/1FAIpQLSf3Ld1U0hW0xX-9rECT9TzFHhPKp338j6ll-EQlUuBuKD-JFA/viewform)
 
 https://github.com/user-attachments/assets/e79f0603-9ae8-4b8a-906c-170f487f68c2

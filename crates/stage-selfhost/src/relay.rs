@@ -374,6 +374,13 @@ impl Venue<'_> {
             }
             "create_thread" => {
                 let p = speaker()?;
+                if self.db.query_row(
+                    "SELECT count(*)>=4096 FROM threads WHERE venue_id=?",
+                    [self.id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(Conflict);
+                }
                 let id = simple_id();
                 if r.topic.trim().is_empty() {
                     return Err(Invalid);
@@ -459,10 +466,19 @@ impl Venue<'_> {
         match action {
             "post" => return self.post(&t, speaker()?, r),
             "join_thread" => {
+                let participant = speaker()?;
+                if self.db.query_row(
+                    "SELECT count(*)>=256 FROM cast_members
+                     WHERE venue_id=? AND thread_id=? AND on_stage AND participant_id<>?",
+                    params![self.id, t.id, participant],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(Conflict);
+                }
                 self.db.execute(
                     "INSERT INTO cast_members(venue_id,thread_id,participant_id) VALUES (?,?,?)
                     ON CONFLICT(venue_id,thread_id,participant_id) DO UPDATE SET on_stage=1",
-                    params![self.id, t.id, speaker()?],
+                    params![self.id, t.id, participant],
                 )?;
             }
             "leave_thread" => {
@@ -494,6 +510,13 @@ impl Venue<'_> {
                 if (action == "start_relay" && t.state != "ready")
                     || (action == "resume_relay" && t.state != "stopped")
                 {
+                    return Err(Conflict);
+                }
+                if self.db.query_row(
+                    "SELECT count(*)>=128 FROM threads WHERE venue_id=? AND state='running'",
+                    [self.id],
+                    |r| r.get::<_, bool>(0),
+                )? {
                     return Err(Conflict);
                 }
                 self.nominate(&t, &t.moderator)?;

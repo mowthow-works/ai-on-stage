@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -69,8 +69,9 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
             })
             .await
             .is_err()
+                && tick == 0
             {
-                eprintln!("venue maintenance failed");
+                audit("maintenance", 500);
             }
         }
     });
@@ -78,7 +79,7 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
         .route("/snapshot", post(snapshot))
         .route("/events", post(events_stream))
         .route("/media/{id}", post(media))
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .route("/venue/{invite}", get(waiting_room))
         .route("/admin", get(admin_page).post(admin))
         .nest_service(
@@ -99,7 +100,59 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
             "/mcp",
             post(ai).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
+        .layer(axum::middleware::from_fn(log_failures))
         .with_state(state))
+}
+
+fn audit(operation: &str, status: u16) {
+    println!(
+        "{}",
+        json!({"time_ms":crate::media::now_ms(),"operation":operation,"status":status})
+    );
+}
+
+// Never log the raw URI (it can contain the invitation), headers or body.
+async fn log_failures(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let endpoint = match req.uri().path() {
+        "/admin" => "admin",
+        "/api" => "api",
+        "/mcp" => "mcp",
+        "/health" => "health",
+        "/events" => "events",
+        "/snapshot" => "snapshot",
+        _ => "other",
+    };
+    let response = next.run(req).await;
+    if response.status().is_server_error()
+        || (endpoint == "admin" && response.status().is_client_error())
+    {
+        audit(endpoint, response.status().as_u16());
+    }
+    response
+}
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    let check = tokio::task::spawn_blocking(move || {
+        let db = app.db.lock().map_err(|_| ())?;
+        db.query_row(
+            "SELECT 1 FROM admission_settings WHERE venue_id=?",
+            [&app.id],
+            |_| Ok(()),
+        )
+        .map_err(|_| ())
+    });
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(2), check).await,
+        Ok(Ok(Ok(())))
+    ) {
+        reply(json!({"status":"ok"}))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            reply(json!({"status":"unavailable"})),
+        )
+            .into_response()
+    }
 }
 
 impl IntoResponse for Error {
@@ -286,7 +339,11 @@ async fn events_stream(
             return Some((Ok::<_, Infallible>(event), more));
         }
     });
-    let mut response = Sse::new(source)
+    // Flush the stream immediately even if the next change is minutes away.
+    // A comment carries no cursor and is ignored by EventSource-compatible readers.
+    let connected =
+        stream::once(async { Ok::<_, Infallible>(Event::default().comment("connected")) });
+    let mut response = Sse::new(connected.chain(source))
         .keep_alive(KeepAlive::default())
         .into_response();
     response
@@ -342,7 +399,8 @@ async fn admin(
     h: HeaderMap,
     Json(r): Json<Request>,
 ) -> Result<Response> {
-    run(app, move |v, app| {
+    let action = r.action.clone();
+    let response = run(app, move |v, app| {
         if r.action == "login" {
             if hash(&r.password) != app.password {
                 return Err(Error::Unauthorized);
@@ -374,7 +432,30 @@ async fn admin(
         }
         Ok(reply(v.owner(&r)?))
     })
-    .await
+    .await?;
+    if matches!(
+        action.as_str(),
+        "login"
+            | "logout"
+            | "open"
+            | "close"
+            | "delegate"
+            | "undelegate"
+            | "issue_ai"
+            | "reissue_ai"
+            | "disable_ai"
+            | "delete_venue"
+            | "delete_thread"
+            | "delete_post"
+            | "full"
+            | "observer"
+            | "reject"
+            | "revoke"
+            | "rotate_invite"
+    ) {
+        audit(&action, response.status().as_u16());
+    }
+    Ok(response)
 }
 
 #[derive(Clone)]

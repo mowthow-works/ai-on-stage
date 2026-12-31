@@ -43,7 +43,7 @@ class Admission(unittest.TestCase):
             self.assertIsNone(self.proc.poll())
             try:
                 with urlopen(self.base + "/health", timeout=1) as response:
-                    self.assertEqual(response.read(), b"ok")
+                    self.assertEqual(json.load(response), {"status":"ok"})
                 return
             except OSError:
                 time.sleep(.03)

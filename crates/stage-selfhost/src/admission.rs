@@ -156,7 +156,7 @@ impl<'a> Venue<'a> {
     }
     pub fn touch(&self, p: &str) -> Result<()> {
         self.db.execute(
-            "UPDATE credentials SET last_use=? WHERE venue_id=? AND participant_id=?",
+            "UPDATE credentials SET last_use=?1 WHERE venue_id=?2 AND participant_id=?3 AND last_use<>?1",
             params![self.now, self.id, p],
         )?;
         Ok(())
@@ -423,6 +423,15 @@ impl<'a> Venue<'a> {
                     return Err(Conflict);
                 }
                 let name = self.name(&r.display_name)?;
+                if member.is_none()
+                    && self.db.query_row(
+                        "SELECT count(*)>=1024 FROM event_members WHERE venue_id=? AND event_id=?",
+                        params![self.id, self.event],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Err(Conflict);
+                }
                 let apply = "INSERT INTO event_members
                     (venue_id, event_id, participant_id, display_name, message)
                     VALUES (?, ?, ?, ?, ?)
