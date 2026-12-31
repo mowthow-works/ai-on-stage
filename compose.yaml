@@ -1,5 +1,7 @@
 services:
   stage:
+    environment:
+      AI_ON_STAGE_ADMIN_PASSWORD: "${AI_ON_STAGE_ADMIN_PASSWORD:?Set AI_ON_STAGE_ADMIN_PASSWORD}"
     build:
       context: .
       dockerfile: crates/stage-selfhost/Dockerfile
