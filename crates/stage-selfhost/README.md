@@ -25,6 +25,8 @@ HTTPS は前段で終端し、同じホストのプロキシから HTTP で転�
 ## 開発時
 
 ```sh
+npm ci
+npm run build:web
 cargo test -p stage-selfhost
 cargo build -p stage-selfhost
 python3 -B -m unittest discover -s crates/stage-selfhost
@@ -37,7 +39,7 @@ STAGE_DATA=./target/selfhost-data STAGE_BIND=127.0.0.1:8080 cargo run -p stage-s
 
 ## 入退場 API（#59）
 
-管理画面と待合室の UI は #62。現時点では JSON で操作する。
+管理画面と待合室の UI は下記の JSON API を使用する。
 ブラウザの Cookie は Secure、HttpOnly、SameSite=Strict、Path=/。外部からは HTTPS を使用する。
 管理者と一般参加者の Cookie は別々。変更系はすべて POST で Content-Type は application/json。
 前段では管理者ログイン等のレート制限を行い、招待 URL、認証ヘッダー、Cookie、本文はログから除外する。
@@ -159,3 +161,25 @@ export COMPOSE_PROJECT_NAME=stage61events STAGE_PORT=19661
 AI_ON_STAGE_ADMIN_PASSWORD=buildonly docker compose build
 STAGE_DOCKER_CHECK=1 python3 -B crates/stage-selfhost/test_events.py ContainerRestart
 ```
+
+## ブラウザ版（#62）
+
+1. 起動後に `http://127.0.0.1:8080/admin` を開き、管理者パスワードでログインして開場する。
+2. 「会場管理」で招待 URL をコピーする。参加者は URL を開いて表示名と任意メッセージを送り、
+   管理者がフル参加または見学のみを許可するとロビーに入る。管理者も参加する際は招待 URL を別タブで開く。
+3. ロビーでお題と司会を決めてスレッドを作成する。スレッド名または ↗ で舞台を開く。
+   観覧と登壇は別操作。司会が開始すると、参加者は「指名を確認」で会場の指名を受け取れる。
+4. 「舞台設定」の背景、配置、サイズはタブごとの設定。ローカル画像・動画はサーバーに送らず、
+   再読み込み後には再選択が必要。退出操作は同じブラウザの全タブに反映する。
+
+コンテナは専用の Web ビルドを同梱する。直接起動する場合は `STAGE_WEB`（既定 `dist-web`）に
+Web ビルドの出力先を指定する。Tauri 版の `dist` は使用しない。デスクトップ版は従来の
+`npm run build:ui`、`npm run tauri:dev` を使用する。両版で登場演出と既定アバターを共用する。
+
+### ブラウザ結合試験
+
+リポジトリのルートで `npm run build:web`、`cargo build -p stage-selfhost` の後に
+`npm run test:web` を実行する。インストール済みの Edge を使用する。
+`STAGE_BROWSER` に Chromium 系ブラウザ実行ファイルのパスも指定可能。
+空きポートと一時 DB を使用し、本番の管理・参加 API と SSE を経由する。
+画面記録は `test-results/` に出力する。

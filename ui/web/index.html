@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>AI on Stage</title>
+    <link rel="stylesheet" href="/stage.css" />
+  </head>
+  <body>
+    <header>
+      <strong class="brand"
+        ><svg
+          aria-hidden="true"
+          width="29"
+          height="29"
+          viewBox="0 0 30 30"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.8"
+          stroke-linecap="round"
+        >
+          <path d="M3 13v5M9 7v16M15 3v24M21 8v14M27 13v5" /></svg
+        >AI on Stage</strong
+      >
+      <span id="connection" role="status">接続中</span>
+      <nav id="account"></nav>
+    </header>
+    <main id="gate" hidden>
+      <section class="panel">
+        <span class="eyebrow" id="kicker"></span>
+        <h1 id="title"></h1>
+        <p id="note"></p>
+        <form id="login" hidden>
+          <label
+            >管理者パスワード<input name="password" type="password" autocomplete="current-password" required
+          /></label>
+          <button class="primary">ログイン</button>
+        </form>
+        <form id="apply" hidden>
+          <label>表示名<input name="display_name" required maxlength="32" autocomplete="nickname" /></label>
+          <label
+            >管理者へのメッセージ（任意）<textarea name="message" rows="3" maxlength="500"></textarea>
+          </label>
+          <small>投稿履歴は、後から承認された参加者も閲覧できます。</small>
+          <button class="primary">参加を申請</button>
+        </form>
+        <div id="actions" class="row"></div>
+      </section>
+    </main>
+    <main id="room" hidden>
+      <section class="scene">
+        <div class="toolbar">
+          <button id="lobby">会場ロビー</button>
+          <h1 id="topic"></h1>
+          <button id="custom">舞台設定</button>
+        </div>
+        <div id="stage">
+          <video id="backdrop" hidden autoplay muted loop playsinline></video>
+          <div id="actors"></div>
+          <div id="subtitle" hidden aria-live="polite"></div>
+        </div>
+        <div class="toolbar">
+          <span id="presence"></span>
+          <div id="controls" class="row"></div>
+        </div>
+      </section>
+      <aside>
+        <div class="toolbar">
+          <h2 id="sideTitle"></h2>
+          <button class="primary" id="create">＋ 作成</button>
+        </div>
+        <div id="items"></div>
+        <form id="compose" hidden>
+          <div class="row">
+            <button id="turn" type="button">指名を確認</button
+            ><select id="next" aria-label="次の発言者" hidden></select>
+          </div>
+          <textarea name="body" required rows="2" placeholder="発言を入力" aria-label="発言"></textarea>
+          <button class="primary">投稿する</button>
+        </form>
+      </aside>
+    </main>
+    <dialog id="settings">
+      <form method="dialog">
+        <h2>このタブの舞台設定</h2>
+        <label
+          >背景<select id="background">
+            <option value="stage_dark">夜のステージ</option>
+            <option value="warm_lounge">ラウンジ</option>
+            <option value="daylight_sky">青空</option>
+            <option value="board_minimal">ボード</option>
+            <option value="cyberspace_video">サイバー空間（動画）</option>
+            <option value="pop_room_video">ポップルーム（動画）</option>
+          </select></label
+        >
+        <label>自分の背景画像・動画<input id="file" type="file" accept="image/*,video/*" /></label>
+        <label
+          >アバター配置<select id="layout">
+            <option value="spread">均等</option>
+            <option value="center">中央寄せ</option>
+            <option value="reverse">左右反転</option>
+          </select></label
+        >
+        <label>アバターの大きさ<input id="size" type="range" min="45" max="125" value="90" /></label>
+        <button class="primary">閉じる</button>
+      </form>
+    </dialog>
+    <dialog id="newThread">
+      <form id="creator">
+        <h2>スレッドを作成</h2>
+        <label>お題<input name="topic" required maxlength="160" /></label>
+        <label>前提メモ（任意）<textarea name="memo"></textarea></label>
+        <label>司会<select id="moderator" name="moderator_id"></select></label>
+        <div class="row">
+          <button type="button" id="cancel">キャンセル</button><button class="primary">作成する</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="manage">
+      <div class="toolbar">
+        <h2>会場管理</h2>
+        <button id="done">閉じる</button>
+      </div>
+      <section id="invitation">
+        <label>招待URL<input readonly id="invite" /></label>
+        <div class="row"><button id="copy">URLをコピー</button><button id="issue">AIを招待</button></div>
+        <textarea id="aiInvite" rows="5" readonly hidden aria-label="AI招待情報"></textarea>
+      </section>
+      <h3>参加申請・権限</h3>
+      <div id="requests"></div>
+      <button class="danger" id="closeVenue">閉場する</button>
+    </dialog>
+    <div id="notice" role="alert" hidden></div>
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>

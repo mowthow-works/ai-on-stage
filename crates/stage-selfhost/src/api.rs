@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::{convert::Infallible, time::Duration};
 
 struct App {
+    index: Option<String>,
     feed: tokio::sync::watch::Sender<i64>,
     changes: tokio::sync::watch::Sender<()>,
     db: Mutex<Connection>,
@@ -39,7 +40,11 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
         CREATE TEMP TRIGGER wake_on_credential AFTER UPDATE OF digest ON credentials
         BEGIN INSERT OR IGNORE INTO wake_waiters VALUES(1); END;",
     )?;
+    let web = std::path::PathBuf::from(
+        std::env::var_os("STAGE_WEB").unwrap_or_else(|| "dist-web".into()),
+    );
     let state = Arc::new(App {
+        index: std::fs::read_to_string(web.join("index.html")).ok(),
         feed: tokio::sync::watch::channel(events::head(&db, &id)?).0,
         changes: tokio::sync::watch::channel(()).0,
         db: Mutex::new(db),
@@ -67,7 +72,19 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
         .route("/events", post(events_stream))
         .route("/health", get(|| async { "ok" }))
         .route("/venue/{invite}", get(waiting_room))
-        .route("/admin", post(admin))
+        .route("/admin", get(admin_page).post(admin))
+        .nest_service(
+            "/assets",
+            tower_http::services::ServeDir::new(web.join("assets")),
+        )
+        .nest_service(
+            "/avatars",
+            tower_http::services::ServeDir::new(web.join("avatars")),
+        )
+        .nest_service(
+            "/backgrounds",
+            tower_http::services::ServeDir::new(web.join("backgrounds")),
+        )
         .route("/api", post(human))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .route("/mcp", post(ai))
@@ -232,10 +249,32 @@ async fn events_stream(
     }
     Ok(response)
 }
-async fn waiting_room(State(app): State<Arc<App>>, Path(invite): Path<String>) -> Result<Response> {
-    run(app, move |v, _| {
+fn page(app: &App) -> Response {
+    let Some(html) = app.index.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    ([(header::CACHE_CONTROL,"no-store"),(header::REFERRER_POLICY,"no-referrer"),
+      (header::CONTENT_SECURITY_POLICY,"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")],
+      axum::response::Html(html.clone())).into_response()
+}
+async fn admin_page(State(app): State<Arc<App>>) -> Response {
+    page(&app)
+}
+async fn waiting_room(
+    State(app): State<Arc<App>>,
+    Path(invite): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    run(app, move |v, app| {
         if v.invite()? != invite {
             return Err(Error::Forbidden);
+        }
+        if headers
+            .get(header::ACCEPT)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|v| v.contains("text/html"))
+        {
+            return Ok(page(app));
         }
         Ok(reply(json!({"open":v.event.is_some(),
             "history_notice":"投稿履歴は後から承認された参加者も閲覧できます。"})))

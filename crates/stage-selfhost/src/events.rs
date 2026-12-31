@@ -128,11 +128,15 @@ impl Subscription {
                 &query,
             )?;
         }
-        let mut members=v.db.prepare("SELECT participant_id,display_name,admission,online,exited
-            FROM event_members WHERE venue_id=? AND event_id=? AND admission IN ('full','observer')")?;
+        let mut members = v.db.prepare(
+            "SELECT participant_id,display_name,admission,online,exited,kind
+            FROM event_members JOIN credentials USING(venue_id,participant_id)
+            WHERE venue_id=? AND event_id=? AND admission IN ('full','observer')",
+        )?;
         let visible=members.query_map(params![v.id,v.event],|row|Ok(json!({
             "participant_id":row.get::<_,String>(0)?,"display_name":row.get::<_,String>(1)?,
-            "admission":row.get::<_,String>(2)?,"online":row.get::<_,bool>(3)?,"exited":row.get::<_,bool>(4)?
+            "admission":row.get::<_,String>(2)?,"online":row.get::<_,bool>(3)?,"exited":row.get::<_,bool>(4)?,
+            "kind":row.get::<_,String>(5)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         data["members"] = json!(visible);
         data["manager"] = json!(access.manager);

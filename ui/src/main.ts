@@ -1,3 +1,4 @@
+import { mountArrival } from "./stage/arrival";
 import { stalledSessionJob } from "./stage/stalledSession";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -624,6 +625,7 @@ function triggerParticipantArrivalFx(displayName: string, participantId: string)
   }, 100);
 }
 
+mountArrival();
 const els = {
   sidebar: document.getElementById("sidebar") as HTMLElement,
   demoModeBadge: document.getElementById("demo-mode-badge") as HTMLElement,

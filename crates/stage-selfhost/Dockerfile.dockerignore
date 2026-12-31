@@ -1,4 +1,10 @@
 **
+!package.json
+!package-lock.json
+!vite.web.config.ts
+!ui/web/**
+!ui/src/stage/**
+!ui/public/**
 !Cargo.toml
 !crates/*/Cargo.toml
 !crates/*/src/**
