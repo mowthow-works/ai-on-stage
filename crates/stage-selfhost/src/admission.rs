@@ -56,6 +56,9 @@ pub struct Request {
     pub wait_seconds: Option<u64>,
     pub turn_seconds: i64,
     pub after_res_no: Option<i64>,
+    pub post_id: String,
+    pub res_no: Option<i64>,
+    pub venue_seq: Option<i64>,
 }
 
 pub struct Venue<'a> {

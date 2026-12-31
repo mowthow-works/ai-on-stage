@@ -9,6 +9,7 @@ pub const ACTIONS: &[&str] = &[
     "join_thread",
     "leave_thread",
     "read_thread",
+    "retract_post",
     "start_relay",
     "stop_relay",
     "resume_relay",
@@ -115,6 +116,11 @@ impl Venue<'_> {
     }
 
     fn summary(&self, t: &Thread, control: bool) -> Result<Value> {
+        let updated: Option<i64> = self.db.query_row(
+            "SELECT updated_at FROM threads WHERE venue_id=? AND id=?",
+            params![self.id, t.id],
+            |row| row.get(0),
+        )?;
         let actions = if control && t.state == "stopped" {
             vec!["assign_moderator", "resume_relay"]
         } else {
@@ -124,13 +130,13 @@ impl Venue<'_> {
             json!({"thread_id":t.id,"topic":t.topic,"memo":t.memo,"creator_id":t.creator,
             "moderator_id":t.moderator,"state":t.state,"stop_reason":t.reason,
             "possible_sent":t.possible_sent,"recovery_actions":actions,"round":t.round,
-            "latest_res_no":t.res_no,"participants":self.cast(&t.id,None)?}),
+            "latest_res_no":t.res_no,"updated_at":updated,"participants":self.cast(&t.id,None)?}),
         )
     }
 
     fn history(&self, id: &str, after: i64, recent: bool) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT res_no,post_id,participant_id,display_name,body,turn_id
+            "SELECT res_no,post_id,participant_id,display_name,body,turn_id,withdrawn,created_at
             FROM posts WHERE venue_id=?1 AND thread_id=?2 AND res_no>?3
             ORDER BY CASE WHEN ?4 THEN -res_no ELSE res_no END LIMIT ?5",
         )?;
@@ -141,7 +147,8 @@ impl Venue<'_> {
                     Ok(
                         json!({"res_no":r.get::<_,i64>(0)?,"post_id":r.get::<_,String>(1)?,
             "participant_id":r.get::<_,String>(2)?,"display_name":r.get::<_,String>(3)?,
-            "body":r.get::<_,String>(4)?,"turn_id":r.get::<_,Option<String>>(5)?}),
+            "body":r.get::<_,String>(4)?,"turn_id":r.get::<_,Option<String>>(5)?,
+            "withdrawn":r.get::<_,bool>(6)?,"created_at":r.get::<_,i64>(7)?}),
                     )
                 },
             )?
@@ -386,6 +393,22 @@ impl Venue<'_> {
         }
         let t = self.thread(&r.thread_id)?;
         let control = controls(&t);
+        if action == "retract_post" {
+            let p = actor.ok_or(Forbidden)?;
+            if r.post_id.is_empty() && r.res_no.is_none() {
+                return Err(Invalid);
+            }
+            let changed = self.db.execute(
+                "UPDATE posts SET withdrawn=1,body='（撤回済み）'
+                 WHERE venue_id=?1 AND thread_id=?2 AND participant_id=?3 AND withdrawn=0
+                 AND (?4='' OR post_id=?4) AND (?5 IS NULL OR res_no=?5)",
+                params![self.id, t.id, p, r.post_id, r.res_no],
+            )?;
+            if changed != 1 {
+                return Err(Forbidden);
+            }
+            return Ok(json!({"withdrawn":true}));
+        }
         if action == "read_thread" {
             let mut data = self.summary(&t, control)?;
             data["posts"] = json!(self.history(&t.id, r.after_res_no.unwrap_or(0), false)?);

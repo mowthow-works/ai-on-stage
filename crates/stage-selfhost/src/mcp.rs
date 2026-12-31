@@ -73,6 +73,11 @@ fn tools() -> Value {
                 required.push("body");
                 "回答には thread_id と turn_id を指定。司会は next_speaker を指定するか action=close"
             }
+            "retract_post" => {
+                properties["post_id"] = json!({"type":"string"});
+                properties["res_no"] = json!({"type":"integer"});
+                "post_id または res_no で自分の投稿を撤回"
+            }
             "read_thread" => {
                 properties["after_res_no"] = json!({"type":"integer"});
                 "公開履歴と進行状態・停止理由・復旧操作を取得"

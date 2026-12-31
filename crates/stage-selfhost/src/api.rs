@@ -1,4 +1,9 @@
-use crate::{admission::*, mcp};
+use crate::{
+    admission::*,
+    events::{self, Delivery, Subscription},
+    mcp,
+};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, StatusCode},
@@ -6,11 +11,14 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures_util::stream;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::{convert::Infallible, time::Duration};
 
 struct App {
+    feed: tokio::sync::watch::Sender<i64>,
     changes: tokio::sync::watch::Sender<()>,
     db: Mutex<Connection>,
     id: String,
@@ -32,12 +40,31 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
         BEGIN INSERT OR IGNORE INTO wake_waiters VALUES(1); END;",
     )?;
     let state = Arc::new(App {
+        feed: tokio::sync::watch::channel(events::head(&db, &id)?).0,
         changes: tokio::sync::watch::channel(()).0,
         db: Mutex::new(db),
         id,
         password: hash(&password),
     });
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(app) = weak.upgrade() else { break };
+            if run(app, |v, _| {
+                events::maintain(v.db, v.id)?;
+                Ok(())
+            })
+            .await
+            .is_err()
+            {
+                eprintln!("venue maintenance failed");
+            }
+        }
+    });
     Ok(Router::new()
+        .route("/snapshot", post(snapshot))
+        .route("/events", post(events_stream))
         .route("/health", get(|| async { "ok" }))
         .route("/venue/{invite}", get(waiting_room))
         .route("/admin", post(admin))
@@ -83,10 +110,10 @@ fn with_cookie(data: Value, name: &str, value: &str, ttl: i64) -> Result<Respons
 }
 
 // Authentication, authorization and the operation see the same generation.
-async fn run(
+async fn run<T: Send + 'static>(
     app: Arc<App>,
-    f: impl FnOnce(&Venue, &App) -> Result<Response> + Send + 'static,
-) -> Result<Response> {
+    f: impl FnOnce(&Venue, &App) -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(move || {
         let mut db = app.db.lock().map_err(|_| Error::Database)?;
         crate::relay::expire(&db, &app.id)?;
@@ -94,7 +121,15 @@ async fn run(
         let v = Venue::load(&tx, &app.id)?;
         let res = f(&v, &app)?;
         let wake = tx.execute("DELETE FROM wake_waiters", [])? != 0;
+        let high = events::head(&tx, &app.id)?;
         tx.commit()?;
+        app.feed.send_if_modified(|old| {
+            if high == *old {
+                return false;
+            }
+            *old = high;
+            true
+        });
         if wake {
             app.changes.send_replace(());
         }
@@ -106,6 +141,97 @@ async fn run(
 
 const ADMIN: &str = "__Host-stage-admin";
 const HUMAN: &str = "__Host-stage";
+
+fn subscription(h: &HeaderMap, req: Request) -> Result<Subscription> {
+    let admin = h.get("x-stage-role").is_some_and(|s| s == "admin");
+    let token = cookie(h, if admin { ADMIN } else { HUMAN }).ok_or(Error::Unauthorized)?;
+    Ok(Subscription { token, req, admin })
+}
+async fn snapshot(
+    State(app): State<Arc<App>>,
+    h: HeaderMap,
+    Json(r): Json<Request>,
+) -> Result<Response> {
+    let sub = subscription(&h, r)?;
+    run(app, move |v, _| {
+        let data = sub.connect(v, true)?;
+        if sub.admin {
+            Ok(reply(data))
+        } else {
+            with_cookie(data, HUMAN, &sub.token, v.ttl)
+        }
+    })
+    .await
+}
+
+async fn events_stream(
+    State(app): State<Arc<App>>,
+    h: HeaderMap,
+    Json(r): Json<Request>,
+) -> Result<Response> {
+    let cursor = match h.get("last-event-id") {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(Error::Invalid)?,
+        None => r.venue_seq.ok_or(Error::Invalid)?,
+    };
+    let sub = Arc::new(subscription(&h, r)?);
+    let check = sub.clone();
+    let mut rx = app.feed.subscribe();
+    let ttl = run(app.clone(), move |v, _| {
+        check.connect(v, false)?;
+        Ok(v.ttl)
+    })
+    .await?;
+    let token = (!sub.admin).then(|| sub.token.clone());
+    rx.borrow_and_update();
+    // No queue of pre-authorized bytes: every pull, including replay, rechecks access.
+    let source = stream::unfold(Some((app, sub, rx, cursor)), |state| async move {
+        let (app, sub, mut rx, cursor) = state?;
+        loop {
+            rx.borrow_and_update();
+            let check = sub.clone();
+            let next = run(app.clone(), move |v, _| check.next(v, cursor)).await;
+            let (event, more) = match next {
+                Ok(Delivery::Wait) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), rx.changed()).await;
+                    continue;
+                }
+                Ok(Delivery::Change(seq, payload)) => (
+                    Event::default()
+                        .event("change")
+                        .id(seq.to_string())
+                        .data(payload.to_string()),
+                    Some((app, sub, rx, seq)),
+                ),
+                Ok(Delivery::Reset) => (Event::default().event("reset").data("snapshot"), None),
+                Err(Error::Database) => (Event::default().event("retry").data("database"), None),
+                Err(_) => (Event::default().event("end").data("access_changed"), None),
+            };
+            return Some((Ok::<_, Infallible>(event), more));
+        }
+    });
+    let mut response = Sse::new(source)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", "no".parse().unwrap());
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        "no-store, no-transform".parse().unwrap(),
+    );
+    if let Some(t) = token {
+        let cookie = with_cookie(Value::Null, HUMAN, &t, ttl)?;
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            cookie.headers()[header::SET_COOKIE].clone(),
+        );
+    }
+    Ok(response)
+}
 async fn waiting_room(State(app): State<Arc<App>>, Path(invite): Path<String>) -> Result<Response> {
     run(app, move |v, _| {
         if v.invite()? != invite {

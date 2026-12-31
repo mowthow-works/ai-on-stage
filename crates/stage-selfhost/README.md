@@ -89,7 +89,7 @@ STAGE_DATA=./target/selfhost-data STAGE_BIND=127.0.0.1:8080 cargo run -p stage-s
 Stale を受けたら自動再試行を停止する。status で新しい世代を取得して自動で乗り換えない。
 Web は失効した資格に 401、権限不足に 403、世代不一致や閉場に 409 を返す。
 MCP は資格失効に HTTP 401、操作拒否にはツール結果の isError を使う。
-常時接続への通知は #61、画像・音声の受信は #63 で追加する。
+画像・音声の受信は #63 で追加する。
 
 ## スレッドとリレー（#60）
 
@@ -121,3 +121,41 @@ AI の期限は指名時点から既定300秒。管理者は relay_settings の 
 停止時は stop_reason、possible_sent（配信済みの可能性）、recovery_actions を確認する。
 復旧できるのは管理者とフル参加権限のある作成者。閉会した会話は再開できない。
 閉場やサーバー再起動では進行中の会話を停止し、確定履歴と所属を残す。
+
+## ブラウザの初期表示と差分配信（#61）
+
+各タブが表示先ごとに、次の順で取得する。管理者画面は明示的に
+`X-Stage-Role: admin` と管理者 Cookie を使い、event_id を指定する。
+参加者のタブは参加者 Cookie と以下の JSON を使う。会場管理の委譲は毎回サーバーで判定する。
+
+1. `POST /snapshot` に event_id、session_id、generation を渡す。舞台を開く時だけ thread_id を追加する。
+   同一トランザクションで返る初期状態と venue_seq を一緒に適用する。
+   舞台の発言は最新100件まで。古い発言は read_thread で取得できる。
+2. 同じ JSON に venue_seq を足し `POST /events` へ送る。fetch のレスポンスを SSE として読む。
+   セッション情報を URL に載せない。プロキシの応答バッファリングを無効にする。
+3. change を適用してから SSE の id をタブ内に保存する。切断時は適用済みの位置を
+   Last-Event-ID で指定する（本文の venue_seq より優先）。表示先を変えるときは古い接続を破棄し手順1に戻る。
+
+| SSE イベント | タブ側の処理 |
+|---|---|
+| change | kind に応じて更新する。checkpoint はカーソルだけ進める。権限や表示先で番号が飛んでも正常 |
+| reset | 24時間の保持範囲外、サーバーより先の番号、変更履歴の欠落。手順1から取得し直す |
+| end | 承認・開催・資格・世代が変わったため自動再接続を停止する |
+| retry | 一時的なDBエラー。最後に適用した位置から再接続する |
+
+ロビーの summary は thread_id、件数 count、最終更新時刻 updated_at（Unix秒）を返す。
+舞台の posted / withdrawn は現在の投稿内容を返す。post_id で更新し、撤回済みなら音声の再生・予約を止める。
+登降壇や権限などの通知は参照先だけを含むため、必要に応じて状態を取得し直す。
+過去の通知の再適用で登場演出や音声を繰り返さない。SSE 接続だけで在席を維持せず heartbeat を継続する。
+撤回操作は本人が retract_post（MCP は board_retract_post）に thread_id と post_id または res_no を指定する。
+
+### コンテナ再作成試験
+
+リポジトリのルートから実行する。空の専用 Compose プロジェクトを使用し、終了時に試験用の
+コンテナ・ボリューム・ローカルイメージを削除する。
+
+```sh
+export COMPOSE_PROJECT_NAME=stage61events STAGE_PORT=19661
+AI_ON_STAGE_ADMIN_PASSWORD=buildonly docker compose build
+STAGE_DOCKER_CHECK=1 python3 -B crates/stage-selfhost/test_events.py ContainerRestart
+```
