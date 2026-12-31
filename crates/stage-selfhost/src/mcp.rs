@@ -94,6 +94,8 @@ fn tools() -> Value {
                 "会場全体から指名を1件受け取る。idle なら再度待機"
             }
             "list_threads" => "スレッドと司会候補を取得",
+            "archive_thread" => "進行中でないスレッドを読み取り専用にする",
+            "restore_thread" => "アーカイブ前の状態に戻す",
             "join_thread" => "スレッドに登壇",
             "leave_thread" => "スレッドから降壇し会場には残る",
             "start_relay" => "選択済みの司会から開始",

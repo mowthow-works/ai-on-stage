@@ -142,7 +142,7 @@ impl Venue<'_> {
             return Ok(None);
         }
         let end: Option<i64> = self.db.query_row(
-            "SELECT max(start_ms+duration_ms) FROM playback WHERE venue_id=? AND thread_id=?",
+            "SELECT max(start_ms+duration_ms) FROM active_playback WHERE venue_id=? AND thread_id=?",
             params![self.id, r.thread_id],
             |row| row.get(0),
         )?;
@@ -256,7 +256,7 @@ impl Venue<'_> {
     pub fn playback(&self, id: &str) -> Result<Value> {
         let mut stmt = self.db.prepare(
             "SELECT id,participant_id,post_id,start_ms,duration_ms,segments
-            FROM playback WHERE venue_id=? AND event_id=? AND thread_id=? AND start_ms+duration_ms>?
+            FROM active_playback WHERE venue_id=? AND event_id=? AND thread_id=? AND start_ms+duration_ms>?
             ORDER BY start_ms",
         )?;
         let clips=stmt.query_map(params![self.id,self.event,id,now_ms()],|row|{

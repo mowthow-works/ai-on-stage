@@ -1,4 +1,5 @@
 import * as media from "./media";
+import * as historyView from "./history";
 import { admin, call, changes, RequestError, scope, snapshot } from "./transport";
 import type { Member, Post, Session, Snapshot, Thread } from "./transport";
 import { mountArrival } from "../src/stage/arrival";
@@ -89,6 +90,7 @@ function submit(id: string, fn: (data: Record<string, string>) => Promise<void>)
   };
 }
 function renew() {
+  historyView.clear();
   media.reset();
   controller.abort();
   controller = new AbortController();
@@ -168,6 +170,20 @@ async function boot(showEntry = false) {
             "primary",
           ),
           button("ログアウト", logout),
+          button(
+            "会場を削除",
+            async () => {
+              if (
+                prompt(
+                  "参加者・設定・全履歴を削除し、招待URLを更新します。実行するには「会場を削除」と入力してください。",
+                ) === "会場を削除"
+              ) {
+                await call("delete_venue", { invite: info.invite });
+                await boot();
+              }
+            },
+            "danger",
+          ),
         );
         return;
       }
@@ -188,7 +204,9 @@ async function boot(showEntry = false) {
       gate("招待先を確認してください");
       return;
     }
-    if (!(await check.json()).open) {
+    const roomInfo = await check.json();
+    $("historyNotice").textContent = roomInfo.history_notice;
+    if (!roomInfo.open) {
       gate(
         "閉場中です",
         "開場後にもう一度お越しください。",
@@ -321,6 +339,11 @@ async function connect(enter: boolean) {
         if (event.venueSeq <= data.venue_seq) continue;
         const previous = data;
         const change = event.change;
+        if (change.kind === "withdrawn" && change.post) {
+          media.cancelPost(change.post.post_id);
+          historyView.invalidate();
+          if ($("subtitle").dataset.post === change.post.post_id) stopEffects();
+        }
         if (change.kind === "summary" && !id) {
           const t = data.threads.find((t) => t.thread_id === change.thread_id);
           if (t) {
@@ -369,6 +392,7 @@ async function connect(enter: boolean) {
     } catch (e) {
       if (signal.aborted) return;
       media.reset();
+      historyView.clear();
       stopEffects();
       if (e instanceof RequestError && e.status === 400 && id) {
         location.hash = "";
@@ -450,12 +474,14 @@ function render(data: Snapshot) {
   document.title = $("topic").textContent + " · AI on Stage";
   $("lobby").hidden = !stage;
   $("sideTitle").textContent = stage ? "発言履歴" : "スレッド";
+  $("showHistory").hidden = !stage;
+  historyView.sync(stage, auth!);
   $("create").hidden = !!stage || !full;
   const cast = stage
     ? stage.participants.map((p) => data.members.find((m) => m.participant_id === p.participant_id) ?? p)
     : data.members.filter((m) => !m.exited);
   $("presence").textContent = stage
-    ? states[stage.state] + " · 登壇 " + cast.length + "人"
+    ? (stage.archived ? "アーカイブ" : states[stage.state]) + " · 登壇 " + cast.length + "人"
     : "参加者 " + cast.length + "人";
   const actors = $("actors");
   const keep = new Set<HTMLElement>();
@@ -500,25 +526,48 @@ function render(data: Snapshot) {
     if (!stage.posts.length) items.append(element("p", "まだ発言はありません", "empty"));
     for (const p of stage.posts) {
       const line = element("article");
-      line.append(element("strong", p.display_name), element("small", "#" + p.res_no), element("p", p.body));
+      line.append(
+        element("strong", p.display_name),
+        element("small", historyView.stamp(p)),
+        element("p", p.body),
+      );
       if (p.participant_id === auth?.participant_id && !p.withdrawn)
         line.append(button("撤回", () => invoke("retract_post", { post_id: p.post_id }), "quiet"));
       items.append(line);
     }
     items.scrollTop = follow ? items.scrollHeight : oldTop;
-    if (stage.state !== "closed") {
+    if (control && stage.state !== "running")
+      $("controls").append(
+        button(stage.archived ? "アーカイブ解除" : "アーカイブ", () =>
+          invoke(stage.archived ? "restore_thread" : "archive_thread"),
+        ),
+      );
+    if (admin && stage.archived)
+      $("controls").append(
+        button(
+          "スレッドを削除",
+          async () => {
+            if (confirm("「" + stage.topic + "」と全発言を削除します。元に戻せません。")) {
+              await invoke("delete_thread");
+              location.hash = "";
+            }
+          },
+          "danger",
+        ),
+      );
+    if (!stage.archived && stage.state !== "closed") {
       if (full)
         $("controls").append(
           button(joined ? "降壇" : "登壇する", () => invoke(joined ? "leave_thread" : "join_thread")),
         );
       if (control) relayControls(stage);
     }
-    form("compose").hidden = !full || !joined || stage.state === "closed";
+    form("compose").hidden = stage.archived || !full || !joined || stage.state === "closed";
     if (stage.state !== "running" && turn?.thread_id === selected) turn = undefined;
     turnControls();
   } else {
     form("compose").hidden = true;
-    for (const t of data.threads) {
+    for (const t of [...data.threads].sort((a, b) => Number(a.archived) - Number(b.archived))) {
       const card = element("article", "", "thread");
       const link = element("a", t.topic) as HTMLAnchorElement;
       link.href = "#stage/" + t.thread_id;
@@ -529,7 +578,7 @@ function render(data: Snapshot) {
       other.title = "別タブで開く";
       const meta = element(
         "small",
-        states[t.state] +
+        (t.archived ? "アーカイブ" : states[t.state]) +
           "  ·  " +
           t.participants.length +
           "人  ·  " +
@@ -698,11 +747,13 @@ click($("copy"), async () => {
   notify("コピーしました");
 });
 click($("issue"), async () => {
-  const { token } = await call<{ token: string }>("issue_ai");
+  const { token, history_notice } = await call<{ token: string; history_notice: string }>("issue_ai");
   const area = input("aiInvite");
   area.hidden = false;
   area.value =
-    "AI on Stage に参加してください。投稿履歴は後から承認された参加者も閲覧できます。\nMCP URL " +
+    "AI on Stage に参加してください。" +
+    history_notice +
+    "\nMCP URL " +
     location.origin +
     "/mcp\nAuthorization: Bearer " +
     token;

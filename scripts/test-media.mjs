@@ -67,6 +67,12 @@ export async function testMedia(manager, pages, base, first) {
     await p.locator("#settings button.primary").click();
     await p.evaluate(() => {
       window.starts = [];
+      window.stops = [];
+      const stop = AudioBufferSourceNode.prototype.stop;
+      AudioBufferSourceNode.prototype.stop = function (...args) {
+        window.stops.push(Date.now());
+        return stop.call(this, ...args);
+      };
       window.mouths = [];
       const orig = AudioBufferSourceNode.prototype.start;
       AudioBufferSourceNode.prototype.start = function (when, ...args) {
@@ -116,9 +122,24 @@ export async function testMedia(manager, pages, base, first) {
     assert.ok(starts[1] - starts[0] >= 1750);
     assert.ok(mouths.some(([m]) => m === "open") && new Set(mouths.map((v) => v[1])).size >= 2);
     times.push(starts);
+  }
+  const removable = await post("withdraw audio", 2300);
+  await Promise.all(pages.map((p) => p.waitForFunction(() => window.starts.length === 3)));
+  await pages[0].waitForTimeout(600);
+  await ai("retract_post", { thread_id, post_id: removable.post_id });
+  for (const p of pages) {
+    await p.waitForFunction(() => window.stops.length > 0);
+    assert.ok(await p.evaluate(() => window.stops[0] - window.starts[2] < 2300));
+    await p.locator("#items").getByText("（撤回済み）").waitFor();
+    assert.equal(await p.locator("#subtitle").isVisible(), false);
     await p.locator("#custom").click();
     await p.locator("#voice").selectOption("mute");
     await p.locator("#settings button.primary").click();
   }
   for (let i = 0; i < 2; i++) assert.ok(Math.abs(times[0][i] - times[1][i]) < 200);
+  // Exercise history beyond the initial 100-post stage snapshot.
+  for (let i = 1; i <= 101; i++) await ai("post", { thread_id, body: "history-row-" + i });
+  await Promise.all(
+    pages.map((p) => p.locator("#items").getByText("history-row-101", { exact: true }).waitFor()),
+  );
 }

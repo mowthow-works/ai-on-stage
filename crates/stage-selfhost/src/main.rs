@@ -1,6 +1,7 @@
 mod admission;
 mod api;
 mod events;
+mod history;
 mod mcp;
 mod media;
 mod relay;
@@ -24,7 +25,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(include_str!("002.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
-        2..=5 => {}
+        2..=6 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 3 {
@@ -38,6 +39,10 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if version < 5 {
         tx.execute_batch(include_str!("005.sql"))?;
         tx.pragma_update(None, "user_version", 5)?;
+    }
+    if version < 6 {
+        tx.execute_batch(include_str!("006.sql"))?;
+        tx.pragma_update(None, "user_version", 6)?;
     }
     tx.commit()
 }
@@ -118,7 +123,7 @@ mod tests {
     #[test]
     fn refuses_newer_schema() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", 6).unwrap();
+        db.pragma_update(None, "user_version", 7).unwrap();
         assert!(migrate(&mut db).is_err());
     }
 }

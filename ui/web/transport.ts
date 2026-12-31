@@ -15,6 +15,7 @@ export type Member = Pick<Session, "participant_id" | "admission" | "exited" | "
   delegated?: boolean;
 };
 export type Post = {
+  created_at: number;
   post_id: string;
   participant_id: string;
   display_name: string;
@@ -23,6 +24,8 @@ export type Post = {
   res_no: number;
 };
 export type Thread = {
+  archived: boolean;
+  history_revision: number;
   thread_id: string;
   topic: string;
   memo: string;

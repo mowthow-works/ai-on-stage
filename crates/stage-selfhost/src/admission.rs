@@ -6,6 +6,7 @@ use stage_participants::{sanitize_display_name, MAX_DISPLAY_NAME_CHARS};
 use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;
+pub const NOTICE:&str="この会場では過去の開催分も含めて会話履歴を閲覧できます。あなたの発言も今後承認される参加者に公開されます。撤回後も、既に取得された内容や保存済みの HTML・録画は回収できません。";
 #[derive(Debug)]
 pub enum Error {
     Invalid,
@@ -219,6 +220,15 @@ impl<'a> Venue<'a> {
         Ok(())
     }
     pub fn owner(&self, r: &Request) -> Result<Value> {
+        if matches!(
+            r.action.as_str(),
+            "delete_thread" | "delete_post" | "delete_venue"
+        ) {
+            if r.action != "delete_venue" {
+                self.check_event(r)?;
+            }
+            return self.delete_record(r);
+        }
         if crate::relay::is_action(&r.action) {
             self.check_event(r)?;
             return self.relay(None, true, false, r);
@@ -249,7 +259,9 @@ impl<'a> Venue<'a> {
             }
             "issue_ai" => {
                 let t = secret();
-                return Ok(json!({"participant_id":self.create("ai",&t)?,"token":t}));
+                return Ok(
+                    json!({"participant_id":self.create("ai",&t)?,"token":t,"history_notice":NOTICE}),
+                );
             }
             "reissue_ai" | "disable_ai" => {
                 let t = (r.action == "reissue_ai").then(secret);
@@ -471,6 +483,7 @@ impl<'a> Venue<'a> {
                         }
                         "heartbeat" | "lobby" => {}
                         "upload_avatar" => return self.upload_avatar(p, r),
+                        "delete_thread" | "delete_post" | "delete_venue" => return Err(Forbidden),
                         _ if m.delegated => return self.manage(r),
                         _ => return Err(Forbidden),
                     }
@@ -492,7 +505,7 @@ impl<'a> Venue<'a> {
             "session_id":session,"generation":m.generation,"admission":m.state,"avatar_needed":self.avatar_needed(p)?,
             "admission_status":if approved{"approved"}else{"pending"},
             "delegated":m.delegated,"permissions":{"can_read":approved,"can_upload_avatar":approved,"can_post":full,"can_relay":full},
-            "history_notice":"投稿履歴は後から承認された参加者も閲覧できます。"}),
+            "history_notice":NOTICE}),
         )
     }
     pub fn logout(&self, p: &str, r: &Request) -> Result<()> {

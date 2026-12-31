@@ -41,6 +41,20 @@ enable.onclick = async () => {
     enable.textContent = "音声を再試行";
   }
 };
+export function cancelPost(id: string) {
+  if (reading?.post_id === id) reading = undefined;
+  for (const [node, v] of playing)
+    if (v.post === id) {
+      node.stop();
+      playing.delete(node);
+    }
+  for (const clip of current?.playback ?? [])
+    if (clip.post_id === id) {
+      buffers.get(clip.id)?.cancel.abort();
+      buffers.delete(clip.id);
+    }
+  paint();
+}
 export function reset() {
   controller.abort();
   controller = new AbortController();
@@ -208,6 +222,10 @@ export function sync(data: Snapshot, auth: Session, thread: string) {
       });
   }
   const valid = (id: string) => data.stage?.posts.some((p) => p.post_id === id && !p.withdrawn);
+  if (data.stage?.archived) {
+    clearAudio();
+    return;
+  }
   if (reading && (!valid(reading.post_id) || data.stage?.state === "stopped")) reading = undefined;
   for (const [node, v] of playing)
     if (!valid(v.post) || data.stage?.state === "stopped") {

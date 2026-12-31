@@ -10,6 +10,8 @@ pub const ACTIONS: &[&str] = &[
     "leave_thread",
     "read_thread",
     "retract_post",
+    "archive_thread",
+    "restore_thread",
     "start_relay",
     "stop_relay",
     "resume_relay",
@@ -49,13 +51,15 @@ struct Thread {
     possible_sent: bool,
     round: i64,
     res_no: i64,
+    archived: bool,
+    history_revision: i64,
 }
 
 impl Venue<'_> {
     fn thread(&self, id: &str) -> Result<Thread> {
         self.db
             .query_row(
-                "SELECT topic,memo,creator,moderator,state,reason,possible_sent,round,res_no
+                "SELECT topic,memo,creator,moderator,state,reason,possible_sent,round,res_no,archived,history_revision
             FROM threads WHERE venue_id=? AND id=?",
                 params![self.id, id],
                 |r| {
@@ -70,6 +74,8 @@ impl Venue<'_> {
                         possible_sent: r.get(6)?,
                         round: r.get(7)?,
                         res_no: r.get(8)?,
+                        archived:r.get(9)?,
+                        history_revision:r.get(10)?,
                     })
                 },
             )
@@ -121,13 +127,14 @@ impl Venue<'_> {
             params![self.id, t.id],
             |row| row.get(0),
         )?;
-        let actions = if control && t.state == "stopped" {
+        let actions = if control && !t.archived && t.state == "stopped" {
             vec!["assign_moderator", "resume_relay"]
         } else {
             vec![]
         };
         Ok(
             json!({"thread_id":t.id,"topic":t.topic,"memo":t.memo,"creator_id":t.creator,
+            "archived":t.archived,"history_revision":t.history_revision,
             "moderator_id":t.moderator,"state":t.state,"stop_reason":t.reason,
             "possible_sent":t.possible_sent,"recovery_actions":actions,"round":t.round,
             "latest_res_no":t.res_no,"updated_at":updated,"participants":self.cast(&t.id,None)?}),
@@ -432,7 +439,21 @@ impl Venue<'_> {
             data["events"] = json!(log);
             return Ok(data);
         }
-        if t.state == "closed" && action != "post" {
+        if matches!(action, "archive_thread" | "restore_thread") {
+            if !control {
+                return Err(Forbidden);
+            }
+            if t.state == "running" {
+                return Err(Conflict);
+            }
+            let archived = action == "archive_thread";
+            self.db.execute(
+                "UPDATE threads SET archived=? WHERE venue_id=? AND id=?",
+                params![archived, self.id, t.id],
+            )?;
+            return Ok(json!({"archived":archived}));
+        }
+        if t.archived || (t.state == "closed" && action != "post") {
             return Err(Conflict);
         }
         match action {

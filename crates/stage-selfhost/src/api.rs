@@ -333,7 +333,7 @@ async fn waiting_room(
             return Ok(page(app));
         }
         Ok(reply(json!({"open":v.event.is_some(),
-            "history_notice":"投稿履歴は後から承認された参加者も閲覧できます。"})))
+            "history_notice":crate::admission::NOTICE})))
     })
     .await
 }

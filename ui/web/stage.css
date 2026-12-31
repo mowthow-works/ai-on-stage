@@ -188,6 +188,34 @@ dialog::backdrop {
   background: #05091ac9;
   backdrop-filter: blur(5px);
 }
+#history {
+  width: min(760px, 94vw);
+}
+#history .row {
+  margin: 14px 0;
+  flex-wrap: wrap;
+}
+#historyQuery {
+  flex: 1;
+  min-width: 140px;
+}
+#historyCount {
+  color: var(--muted);
+}
+#historyRows,
+#historyTopic {
+  overflow-wrap: anywhere;
+}
+#historyRows {
+  max-height: 48dvh;
+  overflow: auto;
+}
+#historyRows article {
+  padding-inline: 0;
+}
+#moreHistory {
+  margin-top: 10px;
+}
 #manage {
   width: 560px;
 }
