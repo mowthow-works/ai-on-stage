@@ -42,9 +42,60 @@ fn tools() -> Value {
             vec!["event_id", "generation"],
         ),
     ];
-    Value::Array(spec.into_iter().map(|(name,description,properties,required)|json!({
+    let mut tools:Vec<Value>=spec.into_iter().map(|(name,description,properties,required)|json!({
         "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}
-    })).collect())
+    })).collect();
+    for &action in crate::relay::ACTIONS {
+        let mut properties = json!({"session_id":{"type":"string"}});
+        let mut required = vec!["session_id"];
+        if !matches!(action, "list_threads" | "create_thread" | "wait_for_turn") {
+            properties["thread_id"] = json!({"type":"string"});
+            required.push("thread_id");
+        }
+        let description = match action {
+            "create_thread" => {
+                for key in ["topic", "memo", "moderator_id"] {
+                    properties[key] = json!({"type":"string"})
+                }
+                required.push("topic");
+                "お題と司会を指定して作成。開始は board_start_relay"
+            }
+            "assign_moderator" => {
+                properties["moderator_id"] = json!({"type":"string"});
+                required.push("moderator_id");
+                "停止中に登壇者から司会を選ぶ"
+            }
+            "post" => {
+                for key in ["body", "turn_id", "next_speaker", "idempotency_key"] {
+                    properties[key] = json!({"type":"string"})
+                }
+                properties["action"] = json!({"type":"string","enum":["continue","close"]});
+                required.push("body");
+                "回答には thread_id と turn_id を指定。司会は next_speaker を指定するか action=close"
+            }
+            "read_thread" => {
+                properties["after_res_no"] = json!({"type":"integer"});
+                "公開履歴と進行状態・停止理由・復旧操作を取得"
+            }
+            "wait_for_turn" => {
+                properties["wait_seconds"] =
+                    json!({"type":"integer","minimum":1,"maximum":45,"default":20});
+                "会場全体から指名を1件受け取る。idle なら再度待機"
+            }
+            "list_threads" => "スレッドと司会候補を取得",
+            "join_thread" => "スレッドに登壇",
+            "leave_thread" => "スレッドから降壇し会場には残る",
+            "start_relay" => "選択済みの司会から開始",
+            "stop_relay" => "対象スレッドの進行を停止",
+            "resume_relay" => "作成者が停止中の会話を現司会から再開",
+            _ => continue,
+        };
+        tools.push(
+            json!({"name":format!("board_{action}"),"description":description,
+            "inputSchema":{"type":"object","properties":properties,"required":required}}),
+        );
+    }
+    Value::Array(tools)
 }
 
 pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
@@ -69,6 +120,7 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
             let mut r: Request =
                 serde_json::from_value(params.get("arguments").cloned().unwrap_or(json!({})))
                     .map_err(|_| Error::Invalid)?;
+            r.relay_action = (!r.action.is_empty()).then(|| r.action.clone());
             r.action = match params["name"].as_str() {
                 Some("board_join") => "apply",
                 Some("board_heartbeat") => "heartbeat",
@@ -76,6 +128,13 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
                 Some("board_leave") => "leave",
                 Some("board_resume") => "resume",
                 Some("board_reenter") => "reenter",
+                Some(name)
+                    if name.starts_with("board_")
+                        && crate::relay::is_action(&name[6..])
+                        && name != "board_relay_settings" =>
+                {
+                    &name[6..]
+                }
                 _ => return Err(Error::Invalid),
             }
             .to_string();

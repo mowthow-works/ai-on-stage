@@ -30,7 +30,7 @@ pub fn hash(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Request {
     pub action: String,
@@ -44,6 +44,18 @@ pub struct Request {
     pub event_id: String,
     pub generation: i64,
     pub days: i64,
+    pub thread_id: String,
+    pub moderator_id: String,
+    pub topic: String,
+    pub memo: String,
+    pub body: String,
+    pub turn_id: String,
+    pub next_speaker: Option<String>,
+    pub relay_action: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub wait_seconds: Option<u64>,
+    pub turn_seconds: i64,
+    pub after_res_no: Option<i64>,
 }
 
 pub struct Venue<'a> {
@@ -94,7 +106,7 @@ impl<'a> Venue<'a> {
             },
         )?)
     }
-    fn event(&self) -> Result<&str> {
+    pub fn event(&self) -> Result<&str> {
         self.event.as_deref().ok_or(Closed)
     }
     fn member(&self, p: &str) -> Result<Option<Member>> {
@@ -198,6 +210,10 @@ impl<'a> Venue<'a> {
         Ok(())
     }
     pub fn owner(&self, r: &Request) -> Result<Value> {
+        if crate::relay::is_action(&r.action) {
+            self.check_event(r)?;
+            return self.relay(None, true, false, r);
+        }
         let p = &r.participant_id;
         match r.action.as_str() {
             "open" => {
@@ -287,6 +303,7 @@ impl<'a> Venue<'a> {
         let p = &r.participant_id;
         match r.action.as_str() {
             "close" => {
+                crate::relay::stop_all(self.db, self.id, "venue_closed")?;
                 self.db.execute(
                     "UPDATE events SET active=0 WHERE venue_id=? AND id=?",
                     params![self.id, self.event],
@@ -436,6 +453,11 @@ impl<'a> Venue<'a> {
                         "leave" => {
                             self.exit(p)?;
                             return Ok(json!({"exited":true,"generation":m.generation+1}));
+                        }
+                        action if crate::relay::is_action(action) => {
+                            let result = self.relay(Some(p), m.delegated, m.state == "full", r)?;
+                            self.db.execute("UPDATE event_members SET seen=? WHERE venue_id=? AND event_id=? AND participant_id=?",params![self.now,self.id,self.event,p])?;
+                            return Ok(result);
                         }
                         "heartbeat" | "lobby" => {}
                         _ if m.delegated => return self.manage(r),
