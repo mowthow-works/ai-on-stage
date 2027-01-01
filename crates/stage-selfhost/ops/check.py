@@ -1,5 +1,6 @@
 """Disposable release exercise. Run with ops/check.sh only."""
 
+from contextlib import AsyncExitStack
 import asyncio
 import base64
 import json
@@ -143,7 +144,6 @@ async def run():
 
         if os.environ.get("STAGE_PROFILES") == "1":
             # Exercise separate connections, including one observer per profile.
-            from contextlib import AsyncExitStack
 
             async with AsyncExitStack() as clients:
                 viewers = []
@@ -184,6 +184,13 @@ async def run():
         opening = clock()
         await asyncio.wait_for(asyncio.gather(*(g.wait() for g in gates)), 60)
         print("32 SSE streams connected in", round(clock() - opening, 2), flush=True)
+        # HTTP/2 stream cancellation can lag behind a tab reconnect.
+        async with client() as probe, AsyncExitStack() as stack:
+            probe.cookies.update(human.cookies)
+            for i in range(9):
+                extra = await stack.enter_async_context(
+                    probe.stream("POST", "/events", json=dict(scope, venue_seq=0)))
+                assert extra.status_code == (429 if i == 8 else 200), (i, extra.status_code)
         start = clock()
         idle = await ai("wait_for_turn", session_id=aid, wait_seconds=45)
         assert idle["status"] == "idle" and clock() - start >= 44
@@ -241,8 +248,8 @@ async def run():
             .decode()
             .strip(),
         )
-        for path in ("/admin", "/api", "/mcp"):
-            responses = await asyncio.gather(*(owner.post(path, json={}) for _ in range(60)))
+        for path in ("/admin", "/api", "/mcp", "/snapshot", "/media/test"):
+            responses = await asyncio.gather(*(owner.post(path, json={}) for _ in range(180 if path.startswith("/media") else 96)))
             assert any(r.status_code == 429 for r in responses), path
         logs = execute("docker", "logs", cid) + execute("docker", "logs", os.environ["PROXY"])
         assert b'"operation":"login"' in logs

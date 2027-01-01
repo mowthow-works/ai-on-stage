@@ -92,6 +92,20 @@ class Admission(unittest.TestCase):
     def target(self, m):
         return dict(event_id=self.event, participant_id=m["participant_id"], generation=m["generation"])
 
+    def test_pending_capacity_recovered_after_rejection(self):
+        first = self.web("apply", invite=self.invite, display_name="first")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            venue = db.execute("SELECT id FROM venues").fetchone()[0]
+            for n in range(1024):
+                pid = f"fixture{n}"
+                db.execute("INSERT INTO participants VALUES (?,?)", (venue, pid))
+                db.execute("INSERT INTO event_members(venue_id,event_id,participant_id,admission) VALUES (?,?,?,?)",
+                           (venue, self.event, pid, "pending" if n < 127 else "rejected"))
+        self.human = ""
+        self.web("apply", 409, invite=self.invite, display_name="next")
+        self.owner("reject", **self.target(first))
+        self.assertEqual(self.web("apply", invite=self.invite, display_name="next")["admission"], "pending")
+
     def apply(self):
         return self.web("apply", invite=self.invite, display_name=" Lucky ", message="hello")
 

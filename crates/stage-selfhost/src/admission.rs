@@ -442,16 +442,16 @@ impl<'a> Venue<'a> {
                 {
                     return Err(Conflict);
                 }
-                let name = self.name(&r.display_name)?;
-                if member.is_none()
-                    && self.db.query_row(
-                        "SELECT count(*)>=1024 FROM event_members WHERE venue_id=? AND event_id=?",
-                        params![self.id, self.event],
-                        |r| r.get::<_, bool>(0),
-                    )?
-                {
+                if self.db.query_row(
+                    "SELECT count(*)>=1024 OR count(*) FILTER (WHERE admission='pending')>=128
+                         FROM event_members WHERE venue_id=? AND event_id=?
+                         AND admission IN ('pending','full','observer')",
+                    params![self.id, self.event],
+                    |r| r.get::<_, bool>(0),
+                )? {
                     return Err(Conflict);
                 }
+                let name = self.name(&r.display_name)?;
                 let apply = "INSERT INTO event_members
                     (venue_id, event_id, participant_id, display_name, message)
                     VALUES (?, ?, ?, ?, ?)
