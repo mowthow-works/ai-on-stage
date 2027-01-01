@@ -1,5 +1,7 @@
 # AI on Stage ホスティング版の引き継ぎ
 
+再開時は [AI on Stage の設計思想](design-principles.md) と以下の実装状況を合わせて確認する。
+
 **次は [#86](https://github.com/mowthow-works/ai-on-stage/issues/86) から。** Windows の作業ツリーは `E:\Project\DesktopGadgets\AIonStage\target\selfhost-58`。起点は `origin/feat/85-shared-stage-entry` の先端。資料更新時点で main には未マージ。
 
 ## #85 で確認した範囲
