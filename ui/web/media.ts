@@ -10,22 +10,105 @@ let controller = new AbortController();
 const urls = new Map<string, string>();
 type Clip = Snapshot["playback"][number];
 const buffers = new Map<string, { cancel: AbortController; ready: Promise<AudioBuffer | null>[] }>();
-const decoding = new Set<Clip>();
+type BufferedClip = NonNullable<ReturnType<typeof buffers.get>>;
+const wavInProgress = new Map<string, BufferedClip>();
 const scheduled = new Set<string>();
 const playing = new Map<
   AudioBufferSourceNode,
-  { pid: string; post: string; time: number; emotion: string; levels: number[] }
+  {
+    pid: string;
+    post: string;
+    time: number;
+    start: number;
+    end: number;
+    audible: boolean;
+    emotion: string;
+    levels: number[];
+  }
 >();
 let frame = 0;
-let reading: Post | undefined;
+let reading: { post: Post; requestId: string } | undefined;
+let nextRequestId = 0;
 const speechQueue: Post[] = [];
 let speaking: AudioBufferSourceNode | undefined;
+type SpeechDisplayListener = (post: Post | null, speaking: boolean) => void;
+let displayListener: SpeechDisplayListener | undefined;
+let displayed: { post: Post; speaking: boolean } | undefined;
+const TEXT_MAX_WAIT_MS = 15_000;
+type TextEntry = { post: Post; queuedAt: number; remaining: number };
+const textQueue = new Map<string, TextEntry>();
+let textStartedAt: number | undefined;
+let textTimer = 0;
+
+export function onSpeechDisplay(listener: SpeechDisplayListener) {
+  displayListener = listener;
+}
+
+function publishDisplay(post: Post | null, speaking = false) {
+  if (displayed?.post === post && displayed.speaking === speaking) return;
+  if (!displayed && !post) return;
+  displayed = post ? { post, speaking } : undefined;
+  displayListener?.(post, speaking);
+}
+
+function queueText(post: Post) {
+  const text = post.body.trim();
+  if (!text || textQueue.has(post.post_id)) return;
+  const length = Array.from(text).length;
+  textQueue.set(post.post_id, {
+    post,
+    queuedAt: performance.now(),
+    remaining: Math.min(5000, 3000 + length * 25),
+  });
+  paint();
+}
+
+function updateDisplay(time: number) {
+  const now = performance.now();
+  clearTimeout(textTimer);
+  const visibleText =
+    displayed && !displayed.speaking ? textQueue.get(displayed.post.post_id) : undefined;
+  if (visibleText && textStartedAt !== undefined) {
+    visibleText.remaining -= now - textStartedAt;
+    if (visibleText.remaining <= 0) textQueue.delete(visibleText.post.post_id);
+  }
+  textStartedAt = undefined;
+
+  // Web Audio may be suspended with scheduled nodes still in the queue.
+  const audible =
+    ctx?.state === "running" &&
+    [...playing.values()].find((slot) => slot.audible && slot.start <= time && time < slot.end);
+  if (audible) {
+    const post = current?.stage?.posts.find((p) => p.post_id === audible.post && !p.withdrawn);
+    if (post) {
+      textQueue.delete(post.post_id);
+      publishDisplay(post, true);
+      return;
+    }
+  }
+  if (displayed?.speaking && ctx?.state === "running") {
+    const id = displayed.post.post_id;
+    // Keep one display across segments, including a gap while the next segment decodes.
+    if (wavInProgress.has(id) || [...playing.values()].some((slot) => slot.post === id)) return;
+  }
+  for (const [id, entry] of textQueue) {
+    if (entry !== visibleText && now - entry.queuedAt >= TEXT_MAX_WAIT_MS) textQueue.delete(id);
+  }
+  const next = textQueue.values().next().value;
+  publishDisplay(next?.post ?? null);
+  if (next) {
+    textStartedAt = now;
+    textTimer = window.setTimeout(paint, next.remaining);
+  }
+}
+
 function clearAudio() {
   for (const node of playing.keys()) node.stop();
   playing.clear();
   for (const b of buffers.values()) b.cancel.abort();
   buffers.clear();
-  decoding.clear();
+  wavInProgress.clear();
+  textQueue.clear();
   reading = undefined;
   speaking = undefined;
   speechQueue.length = 0;
@@ -40,7 +123,13 @@ mode.onchange = () => {
 };
 enable.onclick = async () => {
   try {
-    ctx ??= new AudioContext();
+    if (!ctx) {
+      ctx = new AudioContext();
+      ctx.onstatechange = () => {
+        readNext();
+        paint();
+      };
+    }
     await ctx.resume();
     enable.textContent = "音声は有効です";
   } catch {
@@ -48,22 +137,23 @@ enable.onclick = async () => {
   }
 };
 export function cancelPost(id: string) {
+  textQueue.delete(id);
+  wavInProgress.delete(id);
   const index = speechQueue.findIndex((p) => p.post_id === id);
   if (index >= 0) speechQueue.splice(index, 1);
-  if (reading?.post_id === id) {
-    reading = undefined;
-    readNext();
-  }
+  if (reading?.post.post_id === id) reading = undefined;
   for (const [node, v] of playing)
     if (v.post === id) {
       node.stop();
       playing.delete(node);
+      if (speaking === node) speaking = undefined;
     }
   for (const clip of current?.playback ?? [])
     if (clip.post_id === id) {
       buffers.get(clip.id)?.cancel.abort();
       buffers.delete(clip.id);
     }
+  readNext();
   paint();
 }
 export function reset() {
@@ -104,7 +194,8 @@ function paint() {
     if (img.src !== src) img.src = src;
     if (img.dataset.mouth !== mouth) img.dataset.mouth = mouth;
   }
-  if (playing.size) frame = requestAnimationFrame(paint);
+  updateDisplay(time);
+  if (playing.size && ctx?.state === "running") frame = requestAnimationFrame(paint);
 }
 function play(post: string, pid: string, buffer: AudioBuffer, time: number, emotion: string) {
   const c = ctx!;
@@ -116,35 +207,53 @@ function play(post: string, pid: string, buffer: AudioBuffer, time: number, emot
   const node = c.createBufferSource();
   node.buffer = buffer;
   node.connect(c.destination);
+  const levels = computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate);
+  let audible = false;
+  for (let channel = 0; channel < buffer.numberOfChannels && !audible; channel++) {
+    audible = buffer.getChannelData(channel).some((sample) => sample !== 0);
+  }
+  const start = Math.max(time, c.currentTime);
+  if (start >= time + buffer.duration) {
+    node.disconnect();
+    return;
+  }
   playing.set(node, {
     post,
     pid,
     time,
+    start,
+    end: time + buffer.duration,
+    audible,
     emotion,
-    levels: computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate),
+    levels,
   });
   node.onended = () => {
-    playing.delete(node);
     node.disconnect();
+    if (!playing.delete(node)) return;
     if (speaking === node) speaking = undefined;
     readNext();
     paint();
   };
-  node.start(Math.max(time, c.currentTime), Math.max(0, c.currentTime - time));
+  node.start(start, start - time);
   paint();
   return node;
 }
 function synth(p: Post) {
-  if (!ctx || mode.value === "mute" || p.withdrawn) return;
-  if (reading?.post_id === p.post_id || speechQueue.some((q) => q.post_id === p.post_id)) return;
+  if (p.withdrawn) return;
+  if (ctx?.state !== "running" || mode.value === "mute") {
+    queueText(p);
+    return;
+  }
+  if (reading?.post.post_id === p.post_id || speechQueue.some((q) => q.post_id === p.post_id)) return;
   speechQueue.push(p);
   readNext();
 }
 function readNext() {
-  if (reading || speaking || playing.size || decoding.size || !ctx) return;
+  if (reading || speaking || playing.size || wavInProgress.size || ctx?.state !== "running") return;
   const p = speechQueue.shift();
   if (!p) return;
-  reading = p;
+  const requestId = String(++nextRequestId);
+  reading = { post: p, requestId };
   if (!worker) {
     worker = new Worker(new URL("../src/audio/tts.worker.ts", import.meta.url), { type: "module" });
     const active = worker;
@@ -152,13 +261,17 @@ function readNext() {
       if (active !== worker) return;
       worker.terminate();
       worker = undefined;
+      const pending = reading ? [reading.post, ...speechQueue] : [...speechQueue];
       reading = undefined;
       speechQueue.length = 0;
+      for (const post of pending) queueText(post);
       enable.textContent = "読み上げを利用できません";
     };
     worker.onmessage = ({ data }) => {
-      if (active !== worker || !reading || data.speechId !== reading.post_id) return;
-      if (data.type === "error") {
+      if (active !== worker || !reading || data.speechId !== reading.requestId) return;
+      const post = reading.post;
+      if (data.type === "error" || (data.type === "synthesized" && !data.audio.length)) {
+        queueText(post);
         reading = undefined;
         readNext();
         enable.textContent = "読み上げを利用できません";
@@ -167,17 +280,23 @@ function readNext() {
       if (data.type !== "synthesized") return;
       const b = ctx!.createBuffer(1, data.audio.length, data.sampleRate);
       b.getChannelData(0).set(data.audio);
-      const at = current?.playback.find((x) => x.post_id === reading!.post_id)?.start;
+      const at = current?.playback.find((x) => x.post_id === post.post_id)?.start;
       const delay = at ? Math.max(0, at - current!.offset - Date.now()) : 0;
-      speaking = play(reading.post_id, reading.participant_id, b, ctx!.currentTime + delay / 1000, "neutral");
+      speaking = play(
+        post.post_id, post.participant_id, b, ctx!.currentTime + delay / 1000, "neutral",
+      );
+      if (!speaking || !playing.get(speaking)?.audible) queueText(post);
       reading = undefined;
       readNext();
     };
   }
-  worker.postMessage({ type: "synthesize", speechId: p.post_id, text: p.body, voiceId: "mio" });
+  worker.postMessage({ type: "synthesize", speechId: requestId, text: p.body, voiceId: "mio" });
 }
 export function speak(p: Post) {
-  if (!current?.playback.some((x) => x.post_id === p.post_id)) synth(p);
+  if (current?.stage?.archived || current?.stage?.state === "stopped") return;
+  if (ctx?.state !== "running" || mode.value === "mute") queueText(p);
+  else if (!current?.playback.some((x) => x.post_id === p.post_id)) synth(p);
+  else if (!scheduled.has(p.post_id)) queueText(p);
 }
 function decode(clip: Clip, body: object, signal: AbortSignal) {
   // WAV boundaries are independent of the HTTP chunk boundaries.
@@ -206,7 +325,7 @@ function decode(clip: Clip, body: object, signal: AbortSignal) {
 async function schedule(
   clip: Clip,
   p: Post,
-  entry: NonNullable<ReturnType<typeof buffers.get>>,
+  entry: BufferedClip,
   start: number,
 ) {
   // The deadline selects one audio source. A late response cannot play again.
@@ -222,18 +341,23 @@ async function schedule(
   if (!decoded) {
     entry.cancel.abort();
     if (Date.now() < start + clip.duration) synth(p);
+    else queueText(p);
     return;
   }
   let time = ctx!.currentTime + (start - Date.now()) / 1000;
   for (const [node, slot] of playing) {
     if (node.buffer) time = Math.max(time, slot.time + node.buffer.duration);
   }
+  let audible = false;
   for (let i = 0; i < entry.ready.length; i++) {
     const b = i === 0 ? decoded : await entry.ready[i];
-    if (!b || buffers.get(clip.id) !== entry) return;
-    play(p.post_id, p.participant_id, b, time, clip.segments[i].emotion);
+    if (buffers.get(clip.id) !== entry) return;
+    if (!b) break;
+    const node = play(p.post_id, p.participant_id, b, time, clip.segments[i].emotion);
+    audible ||= !!node && !!playing.get(node)?.audible;
     time += b.duration;
   }
+  if (!audible) queueText(p);
 }
 export function sync(data: Snapshot, auth: Session, thread: string) {
   current = data;
@@ -260,38 +384,34 @@ export function sync(data: Snapshot, auth: Session, thread: string) {
       });
   }
   const valid = (id: string) => data.stage?.posts.some((p) => p.post_id === id && !p.withdrawn);
-  if (data.stage?.archived) {
+  if (data.stage?.archived || data.stage?.state === "stopped") {
     clearAudio();
     return;
   }
-  const stopped = data.stage?.state === "stopped";
-  for (let i = speechQueue.length - 1; i >= 0; --i)
-    if (stopped || !valid(speechQueue[i].post_id)) speechQueue.splice(i, 1);
-  if (reading && (stopped || !valid(reading.post_id))) {
-    reading = undefined;
-    readNext();
-  }
-  for (const [node, v] of playing)
-    if (!valid(v.post) || data.stage?.state === "stopped") {
-      node.stop();
-      playing.delete(node);
-    }
-  paint();
+  for (const id of textQueue.keys()) if (!valid(id)) textQueue.delete(id);
+  const pending = new Set([
+    ...speechQueue.map((p) => p.post_id),
+    ...(reading ? [reading.post.post_id] : []),
+    ...[...playing.values()].map((slot) => slot.post),
+    ...wavInProgress.keys(),
+  ]);
+  for (const id of pending) if (!valid(id)) cancelPost(id);
   for (const [id, b] of buffers)
     if (!data.playback.some((c) => c.id === id)) {
       b.cancel.abort();
       buffers.delete(id);
     }
   for (const id of scheduled) if (!valid(id)) scheduled.delete(id);
-  if (!ctx || mode.value === "mute") return;
+  paint();
+  if (ctx?.state !== "running" || mode.value === "mute") return;
   for (const clip of data.playback) {
     if (!clip.segments.length) continue;
     const p = data.stage?.posts.find((p) => p.post_id === clip.post_id && !p.withdrawn);
     if (clip.post_id && (!p || scheduled.has(clip.post_id))) continue;
     const start = clip.start - data.offset;
     if (p) {
-      scheduled.add(p.post_id);
       if (start < Date.now() - 300) continue;
+      scheduled.add(p.post_id);
     }
     if (mode.value === "chibi") {
       if (p) synth(p);
@@ -302,10 +422,13 @@ export function sync(data: Snapshot, auth: Session, thread: string) {
       buffers.set(clip.id, { cancel, ready: decode(clip, body, cancel.signal) });
     }
     if (p) {
-      decoding.add(clip);
-      void schedule(clip, p, buffers.get(clip.id)!, start).finally(() => {
-        decoding.delete(clip);
+      const entry = buffers.get(clip.id)!;
+      wavInProgress.set(p.post_id, entry);
+      void schedule(clip, p, entry, start).finally(() => {
+        if (wavInProgress.get(p.post_id) !== entry) return;
+        wavInProgress.delete(p.post_id);
         readNext();
+        paint();
       });
     }
   }

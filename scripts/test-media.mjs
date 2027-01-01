@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-function wav(ms) {
+function wav(ms, silent = false) {
   const b = Buffer.alloc(44 + 48 * ms);
   b.write("RIFF");
   b.writeUInt32LE(b.length - 8, 4);
@@ -14,10 +14,13 @@ function wav(ms) {
   b.write("data", 36);
   b.writeUInt32LE(b.length - 44, 40);
   for (let i = 44; i < b.length; i += 2)
-    if (i % 24000 < 14000) b.writeInt16LE(Math.round(Math.sin(i * 0.04) * 5200), i);
+    if (!silent && i % 24000 < 14000) b.writeInt16LE(Math.round(Math.sin(i * 0.04) * 5200), i);
   return { wav_base64: b.toString("base64"), emotion: "neutral" };
 }
-export async function testMedia(manager, pages, base, first) {
+const speechSelector = ".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text";
+const speech = (page) => page.locator(speechSelector);
+
+export async function testMedia(manager, pages, base, first, otherStage) {
   const owner = async (action, args = {}) => {
     const r = await manager.request.post(base + "/admin", {
       data: { action, ...args },
@@ -67,17 +70,40 @@ export async function testMedia(manager, pages, base, first) {
     await p.locator("#settings button.primary").click();
     await p.evaluate(() => {
       window.starts = [];
+      window.audioSlots = [];
+      window.speechChanges = [];
+      let last = null;
+      new MutationObserver(() => {
+        const text = document.querySelector(".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text")
+          ?.textContent ?? null;
+        if (last === text) return;
+        last = text;
+        window.speechChanges.push({ text, audioTime: window.stageAudioContext?.currentTime });
+      }).observe(document.querySelector("#stage"), {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+        childList: true,
+      });
       window.stops = [];
+      window.withdrawnEnds = [];
       const stop = AudioBufferSourceNode.prototype.stop;
       AudioBufferSourceNode.prototype.stop = function (...args) {
         window.stops.push(Date.now());
+        if (window.stops.length === 1) {
+          // Deliver this cancelled source's completion while the next source is playing.
+          const ended = this.onended;
+          this.onended = (event) => window.withdrawnEnds.push(() => ended.call(this, event));
+        }
         return stop.call(this, ...args);
       };
       window.mouths = [];
       const orig = AudioBufferSourceNode.prototype.start;
-      AudioBufferSourceNode.prototype.start = function (when, ...args) {
+      AudioBufferSourceNode.prototype.start = function (when, offset = 0) {
+        window.stageAudioContext = this.context;
+        window.audioSlots.push({ start: when, end: when + this.buffer.duration - offset });
         window.starts.push(Math.round(Date.now() + 1000 * (when - this.context.currentTime)));
-        return orig.call(this, when, ...args);
+        return orig.call(this, when, offset);
       };
       new MutationObserver(() => {
         const img = document.querySelector('.actor img[src^="blob:"]');
@@ -125,17 +151,53 @@ export async function testMedia(manager, pages, base, first) {
   }
   const removable = await post("withdraw audio", 2300);
   await Promise.all(pages.map((p) => p.waitForFunction(() => window.starts.length === 3)));
-  await pages[0].waitForTimeout(600);
+  await Promise.all(pages.map((p) => speech(p).filter({ hasText: "withdraw audio" }).waitFor()));
   await ai("retract_post", { thread_id, post_id: removable.post_id });
   for (const p of pages) {
     await p.waitForFunction(() => window.stops.length > 0);
     assert.ok(await p.evaluate(() => window.stops[0] - window.starts[2] < 2300));
     await p.locator("#items").getByText("（撤回済み）").waitFor();
-    assert.equal(await p.locator("#subtitle").isVisible(), false);
+    await speech(p).waitFor({ state: "hidden" });
+  }
+
+  const long = "長い発話の途中で次の投稿が届いても字幕を表示し続けます。".repeat(3);
+  const longSegments = [wav(450, true), ...[1200, 3000, 3000, 3200].map((ms) => wav(ms))];
+  await ai("post", { thread_id, body: long, audio_segments: longSegments });
+  await Promise.all(pages.map(async (p) => {
+    await speech(p).filter({ hasText: long }).waitFor();
+    await p.waitForFunction(() => window.withdrawnEnds.length > 0);
+    await p.evaluate(() => window.withdrawnEnds.splice(0).forEach((ended) => ended()));
+    assert.equal(await speech(p).textContent(), long);
+  }));
+  const queued = await ai("post", { thread_id, body: "長い発話の途中に到着した投稿" });
+  for (const p of pages) {
+    await p.locator("#items").getByText("長い発話の途中に到着した投稿").waitFor();
+    assert.equal(await speech(p).textContent(), long);
+  }
+  await ai("retract_post", { thread_id, post_id: queued.post_id });
+  assert.equal((await post("次の音声", 1700)).pending, true);
+  await Promise.all(pages.map(async (p) => {
+    await p.waitForFunction(() => window.stageAudioContext.currentTime >= window.audioSlots[4].start + 8.8);
+    assert.equal(await speech(p).textContent(), long);
+    await speech(p).filter({ hasText: "次の音声" }).waitFor();
+    await speech(p).waitFor({ state: "hidden" });
+    const { slots, changes } = await p.evaluate(() => ({
+      slots: window.audioSlots,
+      changes: window.speechChanges,
+    }));
+    const firstDisplay = changes.findIndex((change) => change.text === long);
+    const nextDisplay = changes.find((change) => change.text === "次の音声");
+    const aligns = (actual, expected, label) => {
+      assert.ok(actual - expected >= -0.025 && actual - expected < 0.3, `${label}: ${actual} vs ${expected}`);
+    };
+    aligns(changes[firstDisplay].audioTime, slots[4].start, "subtitle skips the silent lead-in");
+    assert.ok(changes[firstDisplay + 1].audioTime >= slots[7].end - 0.025, "no display gap between WAV segments");
+    aligns(nextDisplay.audioTime, slots[8].start, "next bubble aligns to audio start");
+    aligns(changes.at(-1).audioTime, slots[8].end, "bubble clears at end");
     await p.locator("#custom").click();
     await p.locator("#voice").selectOption("mute");
     await p.locator("#settings button.primary").click();
-  }
+  }));
   for (let i = 0; i < 2; i++) assert.ok(Math.abs(times[0][i] - times[1][i]) < 200);
   if (process.env.STAGE_TEST_TTS === "1") {
     const p = pages[0];
@@ -168,6 +230,7 @@ export async function testMedia(manager, pages, base, first) {
     await ai("post", { thread_id, body: "次のお話です。" });
     await p.waitForFunction(() => window.tts.length >= 2 || document.querySelector("#enableVoice").textContent.includes("できません"), null, { timeout: 30000 });
     assert.ok(await p.evaluate(() => window.tts[0]?.audible), "cold chibi synthesis failed");
+    await p.waitForFunction(() => window.speechChanges.some((change) => change.text === "次のお話です。"));
     await mode("original");
     await p.route("**/media/*", async (route) => {
       await new Promise((resolve) => setTimeout(resolve, 1350));
@@ -180,6 +243,7 @@ export async function testMedia(manager, pages, base, first) {
     const results = await p.evaluate(() => window.tts);
     assert.equal(results.length, 3);
     assert.ok(results[1].audible && results[2].audible && results[2].duration !== 3);
+    await p.waitForFunction(() => window.speechChanges.some((change) => change.text === "読み上げの確認です。"));
     console.log("Cold chibi and delayed WAV fallback", results);
     await post("本人音声", 2400);
     await p.waitForFunction(() => window.tts.length === 4);
@@ -196,4 +260,30 @@ export async function testMedia(manager, pages, base, first) {
   await Promise.all(
     pages.map((p) => p.locator("#items").getByText("history-row-101", { exact: true }).waitFor()),
   );
+
+  // Stop a separate thread during a long source, keeping the first thread available
+  // for the reconnect and history checks that follow.
+  const stopThread = otherStage.url().split("#stage/")[1];
+  await ai("join_thread", { thread_id: stopThread });
+  const click = (name) => otherStage.getByRole("button", { name, exact: true }).click();
+  await otherStage.locator("#custom").click();
+  await otherStage.locator("#enableVoice").click();
+  await otherStage.locator("#settings button.primary").click();
+  await otherStage.evaluate(() => {
+    window.stopCalls = 0;
+    const stop = AudioBufferSourceNode.prototype.stop;
+    AudioBufferSourceNode.prototype.stop = function (...args) {
+      window.stopCalls++;
+      return stop.apply(this, args);
+    };
+  });
+  await click("開始");
+  await otherStage.getByRole("button", { name: "停止", exact: true }).waitFor();
+  await ai("post", { thread_id: stopThread, body: "停止で表示を終了", audio_segments: [wav(6000)] });
+  await speech(otherStage).filter({ hasText: "停止で表示を終了" }).waitFor();
+  await click("停止");
+  await otherStage.locator("#presence").filter({ hasText: "停止中" }).waitFor();
+  await speech(otherStage).waitFor({ state: "hidden" });
+  assert.ok(await otherStage.evaluate(() => window.stopCalls > 0));
+  console.log("Long WAV, multi-segment display, queued post, withdrawal and relay stop OK");
 }

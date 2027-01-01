@@ -6,7 +6,7 @@ import {
 import * as media from "./media";
 import * as historyView from "./history";
 import { admin, call, changes, RequestError, scope, snapshot } from "./transport";
-import type { Member, Post, Session, Snapshot, Thread } from "./transport";
+import type { Member, Session, Snapshot, Thread } from "./transport";
 import { mountArrival } from "../src/stage/arrival";
 import { resolveDefaultAvatar } from "../src/stage/defaultAvatar";
 import { shouldTriggerArrivalFxOnCurrentStage } from "../src/stage/phase1Helpers";
@@ -24,11 +24,10 @@ let controller = new AbortController();
 let inRoom = false;
 let selected = "";
 let timer = 0,
-  animation = 0,
-  speech = 0;
+  animation = 0;
 type Turn = { thread_id: string; turn_id: string; is_moderator: boolean; available_targets: Member[] };
 let turn: Turn | undefined;
-let activeSpeech: (StageSpeechDisplayView & { postId: string }) | null = null;
+let activeSpeech: StageSpeechDisplayView | null = null;
 const speechElements = {
   stageGrid: $("actors"),
   stageSubtitle: $("subtitle"),
@@ -111,10 +110,7 @@ function renew() {
 }
 function stopEffects() {
   clearTimeout(animation);
-  clearTimeout(speech);
   fx.classList.add("hidden");
-  activeSpeech = null;
-  renderStageSpeechDisplay(speechElements, activeSpeech);
 }
 function gate(title: string, note = "", mode = "", ...actions: HTMLElement[]) {
   inRoom = false;
@@ -351,10 +347,9 @@ async function connect(enter: boolean) {
         if (event.venueSeq <= data.venue_seq) continue;
         const previous = data;
         const change = event.change;
-        if (change.kind === "withdrawn" && change.post) {
+        if (change.kind === "withdrawn" && change.thread_id === id && change.post) {
           media.cancelPost(change.post.post_id);
           historyView.invalidate();
-          if (activeSpeech?.postId === change.post.post_id) stopEffects();
         }
         if (change.kind === "summary" && !id) {
           const t = data.threads.find((t) => t.thread_id === change.thread_id);
@@ -395,10 +390,9 @@ async function connect(enter: boolean) {
           );
           if (newcomer) entrance(newcomer);
         } else {
-          const last = data.stage?.posts.at(-1);
-          if (last && !last.withdrawn && last.res_no > (previous.stage?.latest_res_no ?? 0)) say(last);
-          if (data.stage?.posts.some((p) => p.withdrawn && p.post_id === activeSpeech?.postId))
-            stopEffects();
+          for (const post of data.stage?.posts ?? []) {
+            if (!post.withdrawn && post.res_no > (previous.stage?.latest_res_no ?? 0)) media.speak(post);
+          }
         }
       }
     } catch (e) {
@@ -619,28 +613,27 @@ function render(data: Snapshot) {
   }
   renderManagement(data);
 }
-function say(p: Post) {
-  media.speak(p);
-  stopEffects();
-  const text = p.body.trim();
-  if (!text) return;
-  const { mode, overflowedToSubtitle } = resolveEffectiveSpeechMode("bubble", text);
-  const card = speechElements.stageGrid.querySelector<HTMLElement>(
-    `.actor[data-pid="${CSS.escape(p.participant_id)}"]`,
-  );
-  activeSpeech = {
-    postId: p.post_id,
-    speakerId: p.participant_id,
-    speakerName: p.display_name,
-    accentColor: card?.style.getPropertyValue("--accent") ?? "",
-    text,
-    mode,
-    overflowed: overflowedToSubtitle,
-    speaking: false,
-  };
+media.onSpeechDisplay((post, speaking) => {
+  const text = post?.body.trim();
+  if (!post || !text) {
+    activeSpeech = null;
+  } else {
+    const { mode, overflowedToSubtitle } = resolveEffectiveSpeechMode("bubble", text);
+    const card = speechElements.stageGrid.querySelector<HTMLElement>(
+      `.actor[data-pid="${CSS.escape(post.participant_id)}"]`,
+    );
+    activeSpeech = {
+      speakerId: post.participant_id,
+      speakerName: post.display_name,
+      accentColor: card?.style.getPropertyValue("--accent") ?? "",
+      text,
+      mode,
+      overflowed: overflowedToSubtitle,
+      speaking,
+    };
+  }
   renderStageSpeechDisplay(speechElements, activeSpeech);
-  speech = window.setTimeout(stopEffects, 8500);
-}
+});
 function choices(target: string, members: Member[]) {
   const sel = $<HTMLSelectElement>(target);
   sel.replaceChildren(...members.map((m) => new Option(m.display_name, m.participant_id)));

@@ -75,11 +75,33 @@ async function post(p, text) {
   await p.locator("[name=body]").fill(text);
   await click(p, "投稿する");
   await p.locator("#items").getByText(text, { exact: true }).last().waitFor();
-  await p
-    .locator(".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text")
-    .filter({ hasText: text })
-    .waitFor();
 }
+
+async function checkSilentQueue(browser, context, sender, url) {
+  const isolated = await browser.newContext({ storageState: await context.storageState() });
+  try {
+    const viewer = await page(isolated, url);
+    await visible(viewer, "#compose");
+    const initialTime = new Date();
+    await viewer.clock.install({ time: initialTime });
+    await viewer.clock.pauseAt(new Date(initialTime.getTime() + 1000));
+    const bubble = viewer.locator(".char-bubble:not(.hidden) .char-bubble-text");
+    for (let i = 1; i <= 7; i++) await post(sender, "無音の連投 " + i);
+    const last = viewer.locator("#items").getByText("無音の連投 7", { exact: true });
+    // SSE runs normally while the presentation timers are paused.
+    for (let i = 0; i < 100 && !(await last.count()); i++) await delay(25);
+    assert.equal(await last.count(), 1);
+    assert.equal(await bubble.textContent(), "無音の連投 1");
+    await viewer.clock.runFor(3500);
+    assert.equal(await bubble.textContent(), "無音の連投 2");
+    await viewer.clock.runFor(16_000);
+    assert.equal(await bubble.count(), 0);
+    assert.equal(await last.count(), 1);
+  } finally {
+    await isolated.close();
+  }
+}
+
 try {
   await start();
   browser = await chromium.launch({
@@ -110,6 +132,10 @@ try {
   const b = await page(ctx, venue);
   const second = await create(b, "旅の話");
   assert.notEqual(first, second);
+  await checkSilentQueue(browser, ctx, b, second);
+  // Start the existing two-stage checks with the second stage's queue cleared.
+  await b.reload();
+  await visible(b, "#compose");
   await post(a, "ジャズが好きです");
   await post(b, "京都に行きたい");
   assert.doesNotMatch(await a.locator("#room").innerText(), /京都/);
@@ -138,13 +164,22 @@ try {
   await visible(observer, ".char-bubble:not(.hidden)");
   assert.equal(await observer.locator(".char-bubble:not(.hidden)").textContent(), "次の曲です");
   assert.equal(await observer.locator("#subtitle").isVisible(), false);
+  const shortVisibleAt = Date.now();
   const longSpeech = "長い発言の字幕表示を確認します。".repeat(5);
   await post(a, longSpeech);
+  assert.equal(await observer.locator(".char-bubble:not(.hidden)").textContent(), "次の曲です");
+  assert.equal(await observer.locator("#subtitle").isVisible(), false);
   await visible(observer, "#subtitle");
+  const shortShownFor = Date.now() - shortVisibleAt;
+  assert.ok(shortShownFor >= 2600 && shortShownFor < 3800);
+  const longVisibleAt = Date.now();
   assert.equal(await observer.locator("#subtitle-text").textContent(), longSpeech);
   assert.equal(await observer.locator("#subtitle-speaker").textContent(), "くも");
   assert.equal(await observer.locator(".char-bubble:not(.hidden)").count(), 0);
   await a.screenshot({ path: "test-results/stage.png" });
+  await observer.locator("#subtitle").waitFor({ state: "hidden" });
+  const longShownFor = Date.now() - longVisibleAt;
+  assert.ok(longShownFor >= 4500 && longShownFor <= 5600 && longShownFor > shortShownFor);
   await click(a, "会場ロビー");
   await visible(a, ".thread:first-child");
   await a.screenshot({ path: "test-results/lobby.png" });
@@ -152,7 +187,7 @@ try {
   await visible(a, "#compose");
   assert.equal(await a.locator(".actor").count(), 1);
   const { testMedia } = await import("./test-media.mjs");
-  await testMedia(manager, [a, observer], base, first);
+  await testMedia(manager, [a, observer], base, first, b);
   const testVoice = process.env.STAGE_TEST_TTS === "1";
   async function voiceMode(value) {
     await a.locator("#custom").click();
