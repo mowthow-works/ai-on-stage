@@ -3,3 +3,4 @@
 // module nor that client belongs in the cookie-authenticated Web entry point.
 export { invoke } from "@tauri-apps/api/core";
 export { listen } from "@tauri-apps/api/event";
+export const reader: import("./reader").StageReader | undefined = undefined;

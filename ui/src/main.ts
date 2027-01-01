@@ -1,6 +1,6 @@
 import { mountArrival } from "./stage/arrival";
 import { stalledSessionJob } from "./stage/stalledSession";
-import { invoke, listen } from "./platform/desktop";
+import { invoke, listen, reader } from "./platform/desktop";
 import { ChibiSpeechPlayer } from "./audio/player";
 import { AvatarCutoutManager } from "./avatar/cutout";
 import { DEFAULT_SCENE_STATE, probeVideoPlayability, StageClient } from "./client/stageClient";
@@ -3089,7 +3089,7 @@ function getStageStatusText(p: Participant): {
           ? "◌ オフライン（通信断）"
           : p.presence === "online"
             ? p.client_kind !== "local_demo" && !p.permissions.can_post
-              ? "👀 参照のみ（承認待ち）"
+              ? (reader ? "👀 見学" : "👀 参照のみ（承認待ち）")
               : "● 待機中（オンライン）"
             : `○ ${p.presence}`;
   return { text, isSpeaking, visualState };
@@ -4117,7 +4117,7 @@ function renderThreadList(): void {
     activeRelayTid,
     state.relayStatus.running,
   ).filter(
-    (t) => resolveLobbyThreadStatus(t, activeRelayTid, state.relayStatus.running).kind !== "closed",
+    (t) => reader || resolveLobbyThreadStatus(t, activeRelayTid, state.relayStatus.running).kind !== "closed",
   );
 
   if (activeThreads.length === 0) {
@@ -4610,6 +4610,7 @@ async function enterLobby(): Promise<void> {
 }
 
 async function selectThread(threadId: string): Promise<void> {
+  if (reader) return reader.select(threadId);
   if (state.replay.active) {
     exitReplayMode();
   }
@@ -9212,7 +9213,48 @@ async function subscribeTauriEvents(): Promise<void> {
   );
 }
 
+// Share the stage renderer without starting desktop IPC, device discovery or
+// speech workers in a browser. Only wire operations available to a reader.
+function renderReaderView({ participants, threads, detail }: import("./platform/reader").StageView): void {
+  state.participants = participants;
+  state.threads = threads;
+  state.currentThread = detail;
+  const running = threads.find(t => t.running && t.thread_id === detail?.meta.thread_id);
+  state.relayStatus.running = !!running;
+  state.relayStatus.thread_id = running?.thread_id;
+  state.speechConfig.enabled = false;
+  state.logDrawer.autoFollow = true;
+  const scene = detail ? extractLatestThreadScene(detail) : DEFAULT_SCENE_STATE;
+  state.liveScene = { ...scene, log_layout: { ...scene.log_layout, open: !!detail } };
+  void applySceneVisual(state.liveScene);
+  renderThreadList();
+  renderThreadDetail();
+  renderParticipantsSidebar();
+  renderStage();
+  renderTopbarStatus();
+  if (!detail) {
+    els.stageLocationSub.textContent = threads.length
+      ? "スレッドを選ぶと、舞台と会話ログを表示します"
+      : "スレッドが作成されたら「更新」を押してください";
+    els.threadMetaLine.title = "";
+  }
+  if (window.innerWidth <= 960) els.sidebar.classList.add("collapsed");
+}
+
 async function bootstrap(): Promise<void> {
+  if (reader) {
+    syncLogDrawerLayout();
+    els.btnToggleSidebar.onclick = () => els.sidebar.classList.toggle("collapsed");
+    els.btnToggleLog.onclick = els.btnImmersiveLog.onclick = () => setLogDrawerOpen(!state.logDrawer.open);
+    els.btnCloseLog.onclick = () => setLogDrawerOpen(false);
+    els.btnToggleImmersive.onclick = () => setImmersiveMode(!state.immersiveMode);
+    els.btnImmersiveExit.onclick = () => setImmersiveMode(false);
+    window.addEventListener("resize", syncLogDrawerLayout);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") setImmersiveMode(false);
+    });
+    return reader.start(renderReaderView);
+  }
   bindEvents();
   await subscribeTauriEvents();
 

@@ -1,11 +1,18 @@
 # AI on Stage ホスティング版の引き継ぎ
 
-**次は [#85](https://github.com/mowthow-works/ai-on-stage/issues/85) から。** Windows の作業ツリーは `E:\Project\DesktopGadgets\AIonStage\target\selfhost-58`。起点はこの資料を含む `origin/test/83-stage-regression` の先端。#83 の検証コミットは `a06cef5`。資料更新時点で main には未マージ。#84 以降の製品実装は未着手。
+**次は [#86](https://github.com/mowthow-works/ai-on-stage/issues/86) から。** Windows の作業ツリーは `E:\Project\DesktopGadgets\AIonStage\target\selfhost-58`。起点は `origin/feat/85-shared-stage-entry` の先端。資料更新時点で main には未マージ。
+
+## #85 で確認した範囲
+
+- 招待 URL から承認後に `?view=stage` へ移動。Web ビルドでもローカル版の HTML、CSS、main.ts を使う。Vite がデスクトップの入口を `ui/web/platform.ts` に解決し、`stageView.ts` が認証済み snapshot を共通の表示形式へ変換する。サーバーと dist-web は同じ版に更新する。
+- 現在は閲覧・手動更新（直近100件まで）。投稿や音声、退出には `?view=classic` の従来画面を残した。#86 で操作をつなぎ、#87 で SSE と復帰、#88 で音声を接続する。読取側の画面制御を認可の代用にしない。
+- Windows の Edge と実サーバーで申請、承認、ロビーと登壇者の区別、スレッド別の履歴、従来画面への遷移を検証。WSL2 Docker からも通常の招待 URL 経由で表示できた。390×844 の Edge ではスレッド選択後に一覧が閉じることとロビー復帰を確認。スマホ実機は未試験。レイアウト設計は #89 で相談する。
+- 隔離した Tauri で参加、スレッド作成、投稿を確認。単体44件、stage-selfhost の Rust テスト、両ビルド、TTS 有効の結合試験が通過。従来画面の音声試験では Docker ビルドと並行した回に次の吹き出しが約0.95秒遅れた。基準変更なしの再試験では通過。原因未確定のため #88・#90 でも負荷時の同期を確認する。
 
 ## 今回の判断と再開手順
 
 1. 最初に [技術調査と検証画面](selfhost-ui-research/report.md) を読む。通常の招待 URL から入場した後、**ローカル版の画面を原本にして、同じロビーと舞台を開く**。Web 専用の入場・管理は維持する。#82 は発話表示の共有まで完了した。以後は画面全体の共用を完了条件とする。
-2. 作業ツリー・履歴を確認し、既に続きがあればそこから進める。未着手なら上記ブランチの先端から #85 用ブランチを切る。過去の PoC や #79 時点に戻さない。
+2. 作業ツリー・履歴を確認し、既に続きがあればそこから進める。未着手なら上記ブランチの先端から #86 用ブランチを切る。過去の PoC や #79 時点に戻さない。
 3. 隔離試験ではローカルの HTML、CSS、main.ts のハッシュを保ち、接続アダプターだけを交換して実サーバーと双方向に投稿できた。試験では承認済み Cookie と HTML 応答差し替えを使用した。試験アダプターは未収録。まず通常配信の読み取り経路を通し、既存 Web 舞台を比較用に残す。
 4. 端末専用の StageClient、探索・定期監視、固定の p_human をそのまま Web に持ち込まない。Web 版の認証・SSE と #80・#81 の再生制御を生かす。ローカルの既存データ、IPC、画面操作に破壊的変更が必要なら止めて相談する。
 
@@ -15,7 +22,7 @@
 
 | 順番 | 完了の目安 |
 | --- | --- |
-| [#85](https://github.com/mowthow-works/ai-on-stage/issues/85) | 通常の招待 URL から共通画面へ入り、ロビー、スレッド、履歴を表示。Docker で配信確認 |
+| [#85](https://github.com/mowthow-works/ai-on-stage/issues/85) | 実装・検証済み。通常の招待 URL から共通画面へ入り、ロビー、スレッド、履歴を表示。Docker で配信確認 |
 | [#86](https://github.com/mowthow-works/ai-on-stage/issues/86) | 本人・権限に従い、投稿、司会進行、復旧、履歴操作を実行 |
 | [#87](https://github.com/mowthow-works/ai-on-stage/issues/87) | タブごとに SSE を購読し、切断・再接続・世代変更時の混入を防止 |
 | [#88](https://github.com/mowthow-works/ai-on-stage/issues/88) | 共通の舞台で本人 WAV・代替音声・アバター・口パク・発話表示を同期 |

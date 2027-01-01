@@ -317,6 +317,10 @@ submit("apply", async (data) => {
 });
 
 async function connect(enter: boolean) {
+  if (!admin && new URLSearchParams(location.search).get("view") !== "classic") {
+    location.replace(location.pathname + "?view=stage" + location.hash);
+    return;
+  }
   const signal = renew();
   const session = auth!;
   const id = thread();

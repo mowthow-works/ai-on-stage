@@ -1,0 +1,30 @@
+/* Loaded only by the browser entry for the desktop stage. */
+body:not(.reader-ready) { visibility: hidden; }
+body.reader-error .topbar { visibility: visible; }
+body.reader-error .top-actions > :not(.reader-refresh),
+body.reader-error .top-info > :not([role=status]) { display: none !important; }
+
+/* #85 exposes navigation and reading. Keep unsupported device and write
+   controls out of both the visual layout and keyboard navigation. */
+#btn-open-settings, #create-thread-form, #data-dir-details, #btn-open-thread-history,
+.participant-head-actions, .participant-row-actions, .participant-perms-row,
+#participant-list button, .voice-chip, .stage-card-voice, .stage-voice-wave,
+#participant-connection-status, #invite-empty-state, #bulk-leave-sidebar-area,
+#stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
+.top-actions > button[id]:not(#btn-back-to-lobby, #btn-toggle-log, #btn-toggle-immersive),
+#btn-export-html, #post-form, .stop-banner-actions, .lobby-open-history-btn,
+#btn-immersive-record, #btn-immersive-stop, #btn-immersive-edit,
+#log-dock-resizer, .card-resize-handle, .stage-empty-step, .lobby-intro-desc,
+.stage-empty-guide > :not(.stage-empty-title) {
+  display: none !important;
+}
+.top-actions a { text-decoration: none; }
+@media (max-width: 960px) {
+  #sidebar { max-width: calc(100vw - 58px); }
+  #sidebar:not(.collapsed) ~ .center #btn-toggle-sidebar {
+    position: fixed;
+    top: 10px;
+    right: 10px;
+    z-index: 31;
+  }
+}

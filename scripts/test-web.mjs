@@ -113,7 +113,8 @@ try {
   await click(manager, "ログイン");
   await click(manager, "開場する");
   await click(manager, "会場管理");
-  const venue = await manager.locator("#invite").inputValue();
+  const invite = await manager.locator("#invite").inputValue();
+  const venue = invite + "?view=classic";
   const ctx = await browser.newContext();
   const a = await page(ctx, venue);
   await a.locator("#historyNotice").filter({ hasText: "回収できません" }).waitFor();
@@ -151,11 +152,31 @@ try {
   assert.equal(await b.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await mkdir("test-results", { recursive: true });
   await b.screenshot({ path: "test-results/mobile.png" });
-  const observer = await page(await browser.newContext(), venue);
+  const observer = await page(await browser.newContext(), invite);
   await observer.locator("[name=display_name]").fill("見学者");
   await click(observer, "参加を申請");
+  await observer.getByRole("heading", { name: "承認待ち" }).waitFor();
+  assert.equal(await observer.locator("#stage-grid").count(), 0);
   await manager.locator("#requests article").filter({ hasText: "見学者" }).getByText("見学のみ").click();
-  await observer.getByRole("link", { name: "音楽の話" }).click();
+  await observer.locator("#stage-grid .stage-card").nth(1).waitFor();
+  assert.equal(await observer.locator("#stage-grid .stage-card").count(), 2);
+  assert.equal(await observer.evaluate(() => typeof window.__TAURI_INTERNALS__), "undefined");
+  for (const id of ["btn-open-settings", "post-form", "btn-live-record-toggle", "btn-start-relay"]) {
+    assert.equal(await observer.locator("#" + id).isVisible(), false);
+  }
+  await observer.locator(".thread-item").filter({ hasText: "音楽の話" }).click();
+  await observer.locator("#res-list").getByText("ジャズが好きです").waitFor();
+  assert.equal(await observer.locator("#stage-grid .stage-card").count(), 1);
+  assert.doesNotMatch(await observer.locator("#res-list").innerText(), /京都/);
+  await observer.locator("#btn-back-to-lobby").click();
+  await observer.locator("#stage-grid .stage-card").nth(1).waitFor();
+  await observer.setViewportSize({ width: 390, height: 844 });
+  await observer.locator("#btn-toggle-sidebar").click();
+  await observer.locator(".thread-item").filter({ hasText: "音楽の話" }).click();
++  await observer.locator("#res-list").getByText("ジャズが好きです").waitFor();
+  assert.equal(await observer.locator("#sidebar.collapsed").count(), 1);
+  await observer.setViewportSize({ width: 1280, height: 720 });
+  await observer.getByRole("link", { name: "音声を聴く" }).click();
   await observer.locator("#items").getByText("ジャズが好きです").waitFor();
   assert.equal(await observer.locator("#compose").isVisible(), false);
   assert.equal(await observer.locator(".actor").count(), 1);

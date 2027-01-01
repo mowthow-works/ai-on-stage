@@ -35,6 +35,7 @@ export type Thread = {
   creator_id: string;
   moderator_id: string;
   latest_res_no: number;
+  round?: number;
   updated_at?: number;
   stop_reason?: string;
   possible_sent: boolean;

@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -19,6 +19,7 @@ use std::{convert::Infallible, time::Duration};
 
 struct App {
     index: Option<String>,
+    stage_page: Option<String>,
     feed: tokio::sync::watch::Sender<i64>,
     changes: tokio::sync::watch::Sender<()>,
     db: Mutex<Connection>,
@@ -45,7 +46,8 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
         std::env::var_os("STAGE_WEB").unwrap_or_else(|| "dist-web".into()),
     );
     let state = Arc::new(App {
-        index: std::fs::read_to_string(web.join("index.html")).ok(),
+        index: std::fs::read_to_string(web.join("web/index.html")).ok(),
+        stage_page: std::fs::read_to_string(web.join("index.html")).ok(),
         feed: tokio::sync::watch::channel(events::head(&db, &id)?).0,
         changes: tokio::sync::watch::channel(()).0,
         db: Mutex::new(db),
@@ -363,8 +365,8 @@ async fn events_stream(
     }
     Ok(response)
 }
-fn page(app: &App) -> Response {
-    let Some(html) = app.index.as_ref() else {
+fn page(html: &Option<String>) -> Response {
+    let Some(html) = html.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     ([(header::CACHE_CONTROL,"no-store"),(header::REFERRER_POLICY,"no-referrer"),
@@ -372,11 +374,12 @@ fn page(app: &App) -> Response {
       axum::response::Html(html.clone())).into_response()
 }
 async fn admin_page(State(app): State<Arc<App>>) -> Response {
-    page(&app)
+    page(&app.index)
 }
 async fn waiting_room(
     State(app): State<Arc<App>>,
     Path(invite): Path<String>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response> {
     run(app, move |v, app| {
@@ -388,7 +391,11 @@ async fn waiting_room(
             .and_then(|h| h.to_str().ok())
             .is_some_and(|v| v.contains("text/html"))
         {
-            return Ok(page(app));
+            return Ok(page(if query.as_deref() == Some("view=stage") {
+                &app.stage_page
+            } else {
+                &app.index
+            }));
         }
         Ok(reply(json!({"open":v.event.is_some(),
             "history_notice":crate::admission::NOTICE})))
