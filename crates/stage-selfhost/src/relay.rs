@@ -168,7 +168,7 @@ impl Venue<'_> {
 
     pub(crate) fn stop(&self, id: &str, reason: &str) -> Result<()> {
         self.db.execute("UPDATE threads SET state='stopped',reason=?,
-            possible_sent=(SELECT delivered FROM turns WHERE venue_id=threads.venue_id AND thread_id=threads.id)
+            possible_sent=coalesce((SELECT delivered FROM turns WHERE venue_id=threads.venue_id AND thread_id=threads.id),0)
             WHERE venue_id=? AND id=? AND state='running'",params![reason,self.id,id])?;
         Ok(())
     }
@@ -274,6 +274,7 @@ impl Venue<'_> {
         if t.state == "closed" {
             return Err(Conflict);
         }
+        let mut next_unavailable = false;
         let close = r.relay_action.as_deref() == Some("close");
         let next = r.next_speaker.as_deref().unwrap_or(&t.moderator);
         if answer {
@@ -290,8 +291,13 @@ impl Venue<'_> {
                 if p != t.moderator || r.next_speaker.is_some() {
                     return Err(Forbidden);
                 }
-            } else if next == p || !self.eligible(&t.id, next)? {
+            } else if next == p {
                 return Err(Invalid);
+            } else if !self.eligible(&t.id, next)? {
+                if r.promoting.is_none() {
+                    return Err(Invalid);
+                }
+                next_unavailable = true;
             }
         }
         let post = simple_id();
@@ -320,10 +326,19 @@ impl Venue<'_> {
                     "UPDATE threads SET round=round+1 WHERE venue_id=? AND id=?",
                     params![self.id, t.id],
                 )?;
-                self.nominate(t, next)?;
+                if next_unavailable {
+                    // The answer is final. Stop before issuing another turn and discard reserved audio.
+                    self.stop(&t.id, "next_speaker_unavailable")?;
+                } else {
+                    self.nominate(t, next)?;
+                }
             }
         }
-        let audio_id = self.attach_audio(p, r, &post)?;
+        let audio_id = if next_unavailable {
+            None
+        } else {
+            self.attach_audio(p, r, &post)?
+        };
         Ok(
             json!({"post_id":post,"res_no":no,"thread_id":t.id,"turn_id":r.turn_id,"closed":close,"audio_id":audio_id}),
         )

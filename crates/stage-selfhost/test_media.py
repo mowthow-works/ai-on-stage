@@ -147,6 +147,26 @@ class Media(unittest.TestCase):
             self.assertEqual(db.execute("SELECT speaker FROM turns WHERE thread_id=?", (t,)).fetchall(),
                              [(self.pid("Alice"),)])
 
+    def test_next_speaker_leaves_before_promotion(self):
+        t = self.create("Alice", "departure")
+        self.call("Bob", "join_thread", t)
+        self.call("Muse", "post", t, body="voice", audio_segments=[audio(1600)])
+        self.call("Alice", "start_relay", t)
+        turn = self.call("Muse", "wait_for_turn", wait_seconds=1)
+        reply = self.call("Muse", "post", t, body="accepted", turn_id=turn["turn_id"],
+                          next_speaker=self.pid("Bob"), audio_segments=[audio(300)])
+        self.assertTrue(reply["queued_for_speech"])
+        self.call("Bob", "leave_thread", t)
+        time.sleep(2)
+        stage = self.snap(t)["stage"]
+        self.assertEqual([p["body"] for p in stage["posts"]], ["voice", "accepted"])
+        self.assertEqual(stage["stop_reason"], "next_speaker_unavailable")
+        self.assertFalse(stage["possible_sent"])
+        self.get(reply["audio_id"], t, 403)
+        self.call("Alice", "resume_relay", t)
+        self.assertNotEqual(self.call("Muse", "wait_for_turn", wait_seconds=1)["turn_id"],
+                            turn["turn_id"])
+
     def test_abort_pending_turn_and_bad_format(self):
         t = self.create("Alice", "pause")
         self.call("Muse", "post", t, body="bad", audio_segments=[{"wav_base64":"AAAA"}], error="Invalid")
