@@ -23,6 +23,7 @@ export type Post = {
   withdrawn: boolean;
   res_no: number;
 };
+export type StagePost = Post & { speech_text: string };
 export type Thread = {
   archived: boolean;
   history_revision: number;
@@ -55,7 +56,7 @@ export type Snapshot = {
   manager: boolean;
   members: Member[];
   threads: Thread[];
-  stage?: Thread;
+  stage?: Omit<Thread, "posts"> & { posts: StagePost[] };
   moderator_candidates: Member[];
   management?: { members: Member[] };
 };

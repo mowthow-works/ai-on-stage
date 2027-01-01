@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-function wav(ms, silent = false) {
+function wav(ms, silent = false, emotion = "neutral") {
   const b = Buffer.alloc(44 + 48 * ms);
   b.write("RIFF");
   b.writeUInt32LE(b.length - 8, 4);
@@ -15,7 +15,7 @@ function wav(ms, silent = false) {
   b.writeUInt32LE(b.length - 44, 40);
   for (let i = 44; i < b.length; i += 2)
     if (!silent && i % 24000 < 14000) b.writeInt16LE(Math.round(Math.sin(i * 0.04) * 5200), i);
-  return { wav_base64: b.toString("base64"), emotion: "neutral" };
+  return { wav_base64: b.toString("base64"), emotion };
 }
 const speechSelector = ".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text";
 const speech = (page) => page.locator(speechSelector);
@@ -51,14 +51,14 @@ export async function testMedia(manager, pages, base, first, otherStage) {
   const { event_id, participant_id, generation } = m;
   await owner("full", { event_id, participant_id, generation });
   const sprites = await manager.evaluate(() =>
-    ["closed", "open"].map((mouth) => {
+    ["neutral", "serious"].flatMap((emotion) => ["closed", "open"].map((mouth) => {
       const canvas = document.createElement("canvas");
       canvas.width = canvas.height = 32;
       const c = canvas.getContext("2d");
-      c.fillStyle = mouth === "closed" ? "blue" : "red";
+      c.fillStyle = emotion === "serious" ? "lime" : mouth === "closed" ? "blue" : "red";
       c.fillRect(0, 0, 32, 32);
-      return { mouth, emotion: "neutral", data_base64: canvas.toDataURL().split(",")[1] };
-    }),
+      return { mouth, emotion, data_base64: canvas.toDataURL().split(",")[1] };
+    })),
   );
   await ai("upload_avatar", { revision: "r1", sprites });
   const thread_id = first.split("#stage/")[1];
@@ -215,6 +215,12 @@ export async function testMedia(manager, pages, base, first, otherStage) {
     });
     await p.evaluate(() => {
       window.tts = [];
+      window.ttsInputs = [];
+      const send = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (message, ...options) {
+        if (message.type === "synthesize") window.ttsInputs.push(message.text);
+        return send.call(this, message, ...options);
+      };
       const start = AudioBufferSourceNode.prototype.start;
       AudioBufferSourceNode.prototype.start = function (...args) {
         window.tts.push({
@@ -226,33 +232,80 @@ export async function testMedia(manager, pages, base, first, otherStage) {
       };
     });
     await mode("chibi");
-    await ai("post", { thread_id, body: "こんにちは。" });
+    const tagsOnly = "[gentle] [serious]";
+    const skipped = await ai("post", { thread_id, body: tagsOnly });
+    await speech(p).filter({ hasText: tagsOnly }).waitFor();
+    const normalBody = "[serious] こんにちは。[happy] 確認します。";
+    const normalText = "こんにちは。 確認します。";
+    const normal = await ai("post", { thread_id, body: normalBody });
     await ai("post", { thread_id, body: "次のお話です。" });
     await p.waitForFunction(() => window.tts.length >= 2 || document.querySelector("#enableVoice").textContent.includes("できません"), null, { timeout: 30000 });
     assert.ok(await p.evaluate(() => window.tts[0]?.audible), "cold chibi synthesis failed");
+    assert.deepEqual(await p.evaluate(() => window.ttsInputs), [normalText, "次のお話です。"]);
     await p.waitForFunction(() => window.speechChanges.some((change) => change.text === "次のお話です。"));
+    await p.locator("#items").getByText(normalBody, { exact: true }).waitFor();
+
     await mode("original");
     await p.route("**/media/*", async (route) => {
       await new Promise((resolve) => setTimeout(resolve, 1350));
       await route.continue().catch(() => {});
     });
-    await post("読み上げの確認です。", 3000);
+    const fallbackBody = "[serious] 読み上げの確認です。[gentle]";
+    const fallbackText = "読み上げの確認です。";
+    const fallback = await post(fallbackBody, 3000);
     await p.waitForFunction(() => window.tts.length >= 3, null, { timeout: 30000 });
     await p.unroute("**/media/*");
     await p.waitForTimeout(3300);
     const results = await p.evaluate(() => window.tts);
     assert.equal(results.length, 3);
     assert.ok(results[1].audible && results[2].audible && results[2].duration !== 3);
-    await p.waitForFunction(() => window.speechChanges.some((change) => change.text === "読み上げの確認です。"));
-    console.log("Cold chibi and delayed WAV fallback", results);
-    await post("本人音声", 2400);
-    await p.waitForFunction(() => window.tts.length === 4);
+    assert.deepEqual(await p.evaluate(() => window.ttsInputs), [normalText, "次のお話です。", fallbackText]);
+    await p.waitForFunction((body) => window.speechChanges.some((change) => change.text === body), fallbackBody);
+    await p.locator("#items").getByText(fallbackBody, { exact: true }).waitFor();
+
+    const originalBody = "[serious] 本人音声";
+    const originalWav = wav(2400, false, "serious");
+    const posting = ai("post", { thread_id, body: originalBody, audio_segments: [originalWav] });
+    const wavResponse = await p.waitForResponse(async (response) => {
+      const path = new URL(response.url()).pathname;
+      return path.startsWith("/media/") && path === "/media/" + (await posting).audio_id;
+    });
+    assert.deepEqual(await wavResponse.body(), Buffer.from(originalWav.wav_base64, "base64"));
+    await speech(p).filter({ hasText: originalBody }).waitFor();
+    await p.waitForFunction((pid) => {
+      const actor = [...document.querySelectorAll(".actor")].find((card) => card.dataset.pid === pid);
+      const img = actor?.querySelector("img");
+      if (!img?.complete || !img.naturalWidth) return false;
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const c = canvas.getContext("2d");
+      c.drawImage(img, 0, 0, 1, 1);
+      const [r, g, b] = c.getImageData(0, 0, 1, 1).data;
+      return r === 0 && g === 255 && b === 0;
+    }, participant_id);
+    assert.equal(await p.evaluate(() => window.ttsInputs.length), 3);
     await ai("post", { thread_id, body: "本人音声のあとで読みます。" });
     await p.waitForFunction(() => window.tts.length >= 5, null, { timeout: 15000 });
-    const [wavClip, speech] = await p.evaluate(() => window.tts.slice(3));
+    const [wavClip, synthesized] = await p.evaluate(() => window.tts.slice(3));
     assert.ok(Math.abs(wavClip.duration - 2.4) < 0.01);
-    assert.ok(speech.audible && speech.at >= wavClip.at + wavClip.duration - 0.03);
-    console.log("WAV then speech OK", wavClip.at, speech.at);
+    assert.ok(synthesized.audible && synthesized.at >= wavClip.at + wavClip.duration - 0.03);
+
+    const refreshed = p.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/snapshot" && response.request().postDataJSON().thread_id === thread_id,
+    );
+    await ai("retract_post", { thread_id, post_id: skipped.post_id });
+    const snapshot = await (await refreshed).json();
+    const snapshotPost = (id) => snapshot.stage.posts.find((item) => item.post_id === id);
+    assert.equal(snapshotPost(normal.post_id).speech_text, normalText);
+    assert.equal(snapshotPost(normal.post_id).body, normalBody);
+    assert.equal(snapshotPost(fallback.post_id).speech_text, fallbackText);
+    assert.equal(snapshotPost(skipped.post_id).speech_text, "");
+    assert.equal(snapshotPost(skipped.post_id).withdrawn, true);
+    const history = await ai("read_thread", { thread_id });
+    const saved = history.posts.find((item) => item.post_id === normal.post_id);
+    assert.equal(saved.body, normalBody);
+    assert.equal(Object.hasOwn(saved, "speech_text"), false);
+    console.log("Tag-free chibi and delayed WAV fallback, raw history, original WAV and expression OK");
     await mode("mute");
   }
   // Exercise history beyond the initial 100-post stage snapshot.

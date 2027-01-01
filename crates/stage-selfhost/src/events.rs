@@ -2,6 +2,16 @@
 use crate::admission::{Error::*, Request, Result, Venue};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use stage_core::emotion::strip_emotion_tags_for_speech;
+
+fn add_speech_text(post: &mut Value) {
+    let speech_text = if post["withdrawn"].as_bool() == Some(false) {
+        strip_emotion_tags_for_speech(post["body"].as_str().unwrap_or_default())
+    } else {
+        String::new()
+    };
+    post["speech_text"] = Value::String(speech_text);
+}
 
 pub fn head(db: &Connection, id: &str) -> rusqlite::Result<i64> {
     db.query_row(
@@ -135,12 +145,18 @@ impl Subscription {
                 |row| row.get(0),
             )?;
             query.after_res_no = Some((last - 100).max(0));
-            data["stage"] = v.relay(
+            let mut stage = v.relay(
                 access.participant.as_deref(),
                 access.manager,
                 access.full,
                 &query,
             )?;
+            if let Some(posts) = stage["posts"].as_array_mut() {
+                for post in posts {
+                    add_speech_text(post);
+                }
+            }
+            data["stage"] = stage;
         }
         let mut members = v.db.prepare(
             "SELECT participant_id,display_name,admission,online,exited,kind
@@ -228,9 +244,10 @@ impl Subscription {
                             "display_name":r.get::<_,String>(2)?,"body":r.get::<_,String>(3)?,
                             "withdrawn":r.get::<_,bool>(4)?,"created_at":r.get::<_,i64>(5)?
                         }))).optional()?;
-                    let Some(post) = post else {
+                    let Some(mut post) = post else {
                         return Ok(Delivery::Reset);
                     };
+                    add_speech_text(&mut post);
                     return Ok(Delivery::Change(
                         seq,
                         json!({"kind":kind,"thread_id":id,"post":post,"playback":v.playback(id)?,

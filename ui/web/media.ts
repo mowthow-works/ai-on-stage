@@ -1,4 +1,4 @@
-import { scope, send, type Post, type Session, type Snapshot } from "./transport";
+import { scope, send, type Post, type Session, type Snapshot, type StagePost } from "./transport";
 import { computeLipSyncEnvelope } from "../src/audio/envelope";
 
 const mode = document.querySelector<HTMLSelectElement>("#voice")!;
@@ -27,9 +27,9 @@ const playing = new Map<
   }
 >();
 let frame = 0;
-let reading: { post: Post; requestId: string } | undefined;
+let reading: { post: StagePost; requestId: string } | undefined;
 let nextRequestId = 0;
-const speechQueue: Post[] = [];
+const speechQueue: StagePost[] = [];
 let speaking: AudioBufferSourceNode | undefined;
 type SpeechDisplayListener = (post: Post | null, speaking: boolean) => void;
 let displayListener: SpeechDisplayListener | undefined;
@@ -238,9 +238,9 @@ function play(post: string, pid: string, buffer: AudioBuffer, time: number, emot
   paint();
   return node;
 }
-function synth(p: Post) {
+function synth(p: StagePost) {
   if (p.withdrawn) return;
-  if (ctx?.state !== "running" || mode.value === "mute") {
+  if (!p.speech_text || ctx?.state !== "running" || mode.value === "mute") {
     queueText(p);
     return;
   }
@@ -290,9 +290,9 @@ function readNext() {
       readNext();
     };
   }
-  worker.postMessage({ type: "synthesize", speechId: requestId, text: p.body, voiceId: "mio" });
+  worker.postMessage({ type: "synthesize", speechId: requestId, text: p.speech_text, voiceId: "mio" });
 }
-export function speak(p: Post) {
+export function speak(p: StagePost) {
   if (current?.stage?.archived || current?.stage?.state === "stopped") return;
   if (ctx?.state !== "running" || mode.value === "mute") queueText(p);
   else if (!current?.playback.some((x) => x.post_id === p.post_id)) synth(p);
@@ -324,7 +324,7 @@ function decode(clip: Clip, body: object, signal: AbortSignal) {
 }
 async function schedule(
   clip: Clip,
-  p: Post,
+  p: StagePost,
   entry: BufferedClip,
   start: number,
 ) {
