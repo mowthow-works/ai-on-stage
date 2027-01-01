@@ -74,13 +74,11 @@ async function create(p, topic) {
 async function post(p, text) {
   await p.locator("[name=body]").fill(text);
   await click(p, "投稿する");
-  for (const sel of ["#subtitle", ".bubble", "#items"])
-    await p
-      .locator(sel)
-      .getByText(text, { exact: false })
-      .or(p.locator(sel).filter({ hasText: text }))
-      .first()
-      .waitFor();
+  await p.locator("#items").getByText(text, { exact: true }).last().waitFor();
+  await p
+    .locator(".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text")
+    .filter({ hasText: text })
+    .waitFor();
 }
 try {
   await start();
@@ -137,7 +135,15 @@ try {
   assert.equal(await observer.locator(".actor").count(), 1);
   assert.equal(await observer.locator("#actors").getAttribute("data-layout"), "spread");
   await post(a, "次の曲です");
+  await visible(observer, ".char-bubble:not(.hidden)");
+  assert.equal(await observer.locator(".char-bubble:not(.hidden)").textContent(), "次の曲です");
+  assert.equal(await observer.locator("#subtitle").isVisible(), false);
+  const longSpeech = "長い発言の字幕表示を確認します。".repeat(5);
+  await post(a, longSpeech);
   await visible(observer, "#subtitle");
+  assert.equal(await observer.locator("#subtitle-text").textContent(), longSpeech);
+  assert.equal(await observer.locator("#subtitle-speaker").textContent(), "くも");
+  assert.equal(await observer.locator(".char-bubble:not(.hidden)").count(), 0);
   await a.screenshot({ path: "test-results/stage.png" });
   await click(a, "会場ロビー");
   await visible(a, ".thread:first-child");

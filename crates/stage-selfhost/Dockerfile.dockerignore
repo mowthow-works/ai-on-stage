@@ -5,6 +5,7 @@
 !ui/web/**
 !ui/src/audio/**
 !ui/src/stage/**
+!ui/src/scene/speechDisplay.ts
 !ui/public/**
 !Cargo.toml
 !Cargo.lock

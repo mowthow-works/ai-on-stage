@@ -1,3 +1,8 @@
+import {
+  renderStageSpeechDisplay,
+  resolveEffectiveSpeechMode,
+  type StageSpeechDisplayView,
+} from "../src/scene/speechDisplay";
 import * as media from "./media";
 import * as historyView from "./history";
 import { admin, call, changes, RequestError, scope, snapshot } from "./transport";
@@ -23,6 +28,14 @@ let timer = 0,
   speech = 0;
 type Turn = { thread_id: string; turn_id: string; is_moderator: boolean; available_targets: Member[] };
 let turn: Turn | undefined;
+let activeSpeech: (StageSpeechDisplayView & { postId: string }) | null = null;
+const speechElements = {
+  stageGrid: $("actors"),
+  stageSubtitle: $("subtitle"),
+  stageSubtitleSpeaker: $("subtitle-speaker"),
+  stageSubtitleTag: $("subtitle-tag"),
+  stageSubtitleText: $("subtitle-text"),
+};
 const thread = () => (location.hash.startsWith("#stage/") ? location.hash.slice(7) : "");
 const me = () => current?.members.find((m) => m.participant_id === auth?.participant_id);
 const status = (text: string) => {
@@ -100,9 +113,8 @@ function stopEffects() {
   clearTimeout(animation);
   clearTimeout(speech);
   fx.classList.add("hidden");
-  $("subtitle").hidden = true;
-  $("subtitle").textContent = "";
-  document.querySelectorAll(".bubble").forEach((el) => el.remove());
+  activeSpeech = null;
+  renderStageSpeechDisplay(speechElements, activeSpeech);
 }
 function gate(title: string, note = "", mode = "", ...actions: HTMLElement[]) {
   inRoom = false;
@@ -342,7 +354,7 @@ async function connect(enter: boolean) {
         if (change.kind === "withdrawn" && change.post) {
           media.cancelPost(change.post.post_id);
           historyView.invalidate();
-          if ($("subtitle").dataset.post === change.post.post_id) stopEffects();
+          if (activeSpeech?.postId === change.post.post_id) stopEffects();
         }
         if (change.kind === "summary" && !id) {
           const t = data.threads.find((t) => t.thread_id === change.thread_id);
@@ -385,7 +397,7 @@ async function connect(enter: boolean) {
         } else {
           const last = data.stage?.posts.at(-1);
           if (last && !last.withdrawn && last.res_no > (previous.stage?.latest_res_no ?? 0)) say(last);
-          if (data.stage?.posts.some((p) => p.withdrawn && p.post_id === $("subtitle").dataset.post))
+          if (data.stage?.posts.some((p) => p.withdrawn && p.post_id === activeSpeech?.postId))
             stopEffects();
         }
       }
@@ -501,7 +513,10 @@ function render(data: Snapshot) {
       img.dataset.default = img.src;
       img.alt = "";
       card.style.setProperty("--accent", avatar.accentColor);
-      card.append(img, element("span"));
+      const bubble = element("div", "", "char-bubble hidden");
+      bubble.dataset.bubbleFor = m.participant_id;
+      bubble.append(element("div", "", "char-bubble-text"));
+      card.append(img, element("span"), bubble);
       actors.append(card);
     }
     card.classList.toggle("offline", !m.online || !!m.exited);
@@ -513,6 +528,7 @@ function render(data: Snapshot) {
   }
   for (const el of Array.from(actors.children)) if (!keep.has(el as HTMLElement)) el.remove();
   if (!cast.length) actors.append(element("p", "参加者の登場を待っています"));
+  renderStageSpeechDisplay(speechElements, activeSpeech);
   media.sync(data, auth!, thread());
   const items = $("items");
   const follow = items.scrollTop + items.clientHeight >= items.scrollHeight - 32;
@@ -606,14 +622,23 @@ function render(data: Snapshot) {
 function say(p: Post) {
   media.speak(p);
   stopEffects();
-  const caption = $("subtitle");
-  caption.textContent = p.display_name + "　" + p.body;
-  caption.dataset.post = p.post_id;
-  caption.hidden = false;
-  const card = Array.from($("actors").children).find(
-    (c) => (c as HTMLElement).dataset.pid === p.participant_id,
+  const text = p.body.trim();
+  if (!text) return;
+  const { mode, overflowedToSubtitle } = resolveEffectiveSpeechMode("bubble", text);
+  const card = speechElements.stageGrid.querySelector<HTMLElement>(
+    `.actor[data-pid="${CSS.escape(p.participant_id)}"]`,
   );
-  card?.append(element("div", p.body, "bubble"));
+  activeSpeech = {
+    postId: p.post_id,
+    speakerId: p.participant_id,
+    speakerName: p.display_name,
+    accentColor: card?.style.getPropertyValue("--accent") ?? "",
+    text,
+    mode,
+    overflowed: overflowedToSubtitle,
+    speaking: false,
+  };
+  renderStageSpeechDisplay(speechElements, activeSpeech);
   speech = window.setTimeout(stopEffects, 8500);
 }
 function choices(target: string, members: Member[]) {

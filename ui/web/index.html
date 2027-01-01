@@ -60,7 +60,11 @@
         <div id="stage">
           <video id="backdrop" hidden autoplay muted loop playsinline></video>
           <div id="actors"></div>
-          <div id="subtitle" hidden aria-live="polite"></div>
+          <div id="subtitle" class="hidden" aria-live="polite">
+            <span id="subtitle-speaker"></span>
+            <span id="subtitle-tag" class="hidden">長文→字幕</span>
+            <div id="subtitle-text"></div>
+          </div>
         </div>
         <div class="toolbar">
           <span id="presence"></span>

@@ -91,6 +91,8 @@ import {
 } from "./scene/luminance";
 import {
   computeAutoImmersiveTransition,
+  renderStageSpeechDisplay,
+  type StageSpeechDisplayView,
   resolveEffectiveSpeechMode,
   resolveLogDrawerPlacement,
 } from "./scene/speechDisplay";
@@ -182,15 +184,8 @@ interface ReplayUiState {
   audioProgressRafId: number | null;
 }
 
-interface ActiveSpeechDisplay {
+interface ActiveSpeechDisplay extends StageSpeechDisplayView {
   postId: string | null;
-  speakerId: string | null;
-  speakerName: string;
-  accentColor: string;
-  text: string;
-  mode: SpeechDisplayMode;
-  overflowed: boolean;
-  speaking: boolean;
 }
 
 interface LogDrawerState {
@@ -1939,41 +1934,7 @@ function syncAutoImmersiveState(): void {
 }
 
 function renderSpeechDisplay(): void {
-  const allBubbles = els.stageGrid.querySelectorAll<HTMLElement>(".char-bubble");
-  for (const b of allBubbles) {
-    b.classList.add("hidden");
-  }
-
-  const display = state.activeSpeechDisplay;
-  if (!display) {
-    els.stageSubtitle.classList.add("hidden");
-    els.stageSubtitle.classList.remove("speaking");
-    return;
-  }
-
-  if (display.mode === "bubble" && display.speakerId) {
-    const bubble = els.stageGrid.querySelector<HTMLElement>(
-      `.char-bubble[data-bubble-for="${CSS.escape(display.speakerId)}"]`,
-    );
-    if (bubble) {
-      const textEl = bubble.querySelector<HTMLElement>(".char-bubble-text");
-      if (textEl) {
-        textEl.textContent = display.text;
-      }
-      bubble.classList.remove("hidden");
-      els.stageSubtitle.classList.add("hidden");
-      els.stageSubtitle.classList.remove("speaking");
-      return;
-    }
-  }
-
-  els.stageSubtitle.style.setProperty("--subtitle-accent", display.accentColor || "#fb923c");
-  els.stageSubtitle.classList.remove("hidden");
-  els.stageSubtitle.classList.toggle("speaking", display.speaking);
-  els.stageSubtitleSpeaker.style.color = display.accentColor || "#fb923c";
-  els.stageSubtitleSpeaker.textContent = display.speakerName;
-  els.stageSubtitleTag.classList.toggle("hidden", !display.overflowed);
-  els.stageSubtitleText.textContent = display.text;
+  renderStageSpeechDisplay(els, state.activeSpeechDisplay);
 }
 
 function setLiveSpeechDisplay(

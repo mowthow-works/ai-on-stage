@@ -317,7 +317,7 @@ aside {
   filter: grayscale(1);
   opacity: 0.72;
 }
-.bubble,
+.char-bubble,
 #subtitle {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -327,7 +327,7 @@ aside {
   max-height: 92px;
   overflow: auto;
 }
-.bubble {
+.char-bubble {
   bottom: 100%;
   background: #fff;
   color: #13213d;
@@ -344,6 +344,11 @@ aside {
   text-align: center;
   background: #040b1acf;
   border-radius: 12px;
+  border-top: 2px solid var(--subtitle-accent, #fb923c);
+}
+#subtitle-tag {
+  font-size: 0.8em;
+  margin-inline-start: 0.5em;
 }
 #items {
   overflow-y: auto;
@@ -457,12 +462,12 @@ article p {
     max-height: 20dvh;
   }
   .actor span,
-  .bubble,
+  .char-bubble,
   #subtitle {
     font-size: 12px;
     padding: 4px 6px;
   }
-  .bubble {
+  .char-bubble {
     max-height: 56px;
   }
   aside {
