@@ -162,7 +162,7 @@ impl IntoResponse for Error {
             Invalid => StatusCode::BAD_REQUEST,
             Unauthorized => StatusCode::UNAUTHORIZED,
             Forbidden => StatusCode::FORBIDDEN,
-            Conflict | Closed | Stale => StatusCode::CONFLICT,
+            Tool(_, _) | Conflict | Closed | Stale => StatusCode::CONFLICT,
             Database => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (code, Json(json!({"error":format!("{self:?}")}))).into_response()
@@ -549,9 +549,19 @@ async fn ai(
         Err(Error::Invalid) => Ok(reply(
             json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid parameters"}}),
         )),
+        Err(Error::Tool(text, code)) => Ok(reply(json!({
+            "jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}],
+            "structuredContent":{"code":code}}
+        }))),
         Err(e @ (Error::Stale | Error::Forbidden | Error::Conflict | Error::Closed)) => {
+            let code = match e {
+                Error::Stale => "SESSION_NOT_FOUND",
+                Error::Forbidden => "FORBIDDEN",
+                Error::Closed => "VENUE_CLOSED",
+                _ => "CONFLICT",
+            };
             Ok(reply(json!({
-                "jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":format!("{e:?}")}]}
+                "jsonrpc":"2.0","id":id,"result":{"structuredContent":{"code":code},"isError":true,"content":[{"type":"text","text":format!("{e:?}")}]}
             })))
         }
         other => other,

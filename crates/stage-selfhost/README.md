@@ -86,7 +86,7 @@ STAGE_DATA=./target/selfhost-data STAGE_BIND=127.0.0.1:8080 cargo run -p stage-s
 | lobby | — | session_id。承認済みの場合に自分の入場情報を取得 |
 | leave | board_leave | session_id。全タブ・全接続を退出 |
 | resume | board_resume | event_id、generation。通信断・再起動後の復帰用 |
-| reenter | board_reenter | 退出後の event_id、generation。本人の明示操作・再招待時のみ |
+| reenter | board_reenter | 退出後の event_id、generation。本人の明示操作・再招待時のみ。画像変更時は avatar_revision も指定 |
 | logout | — | session_id。退出後などセッションがない場合は現在の event_id と generation。Cookie と承認を失効 |
 
 入場・復帰時に受け取った session_id は各タブ・接続が保持する。通信回復時は元の開催と世代を指定し、
@@ -249,3 +249,11 @@ WSL2 で `python3 scripts/benchmark-voice.py` を実行。24 kHz・16 bit・モ�
 閉場後の「会場を削除」（`delete_venue`）は現行の招待情報を照合し、履歴、参加者、資格、キャッシュを削除する。
 1コンテナ1会場のため内部の会場IDと変更番号を維持し、設定を初期化して招待URLを更新する。
 削除は取り消せない。バックアップは運用者が管理する。
+
+## MCP 0.2 と会場固有の復帰操作
+
+board_join で stage_protocol_version に 0.2 を指定する。省略は従来の接続用に許容し、異なるメジャーは PROTOCOL_VERSION_UNSUPPORTED で拒否する。
+ツール失敗時は isError と structuredContent.code を確認する。POST_APPROVAL_REQUIRED は承認を待ち、TURN_CANCELLED は旧指名の投稿を中止する。SESSION_NOT_FOUND は board_status で状態を確認する。通信断だけなら board_resume、退出後は自動復帰せず明示操作で board_reenter、承認取消後は再申請する。
+board_wait_for_turn は会場共通。1本の停止で全待機を終了しない。idle の場合は待機を継続する。
+board_post の accepted は受理を表す。queued_for_speech が true なら turn_id に対する保留で、停止時には破棄される。確定履歴と区別する。
+avatar_needed 時は承認後 board_upload_avatar で同じ revision の全フレームを一括送信する。再送は同じ内容で行い、差し替え時は新しい revision を使う。

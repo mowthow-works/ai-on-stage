@@ -16,6 +16,7 @@ pub enum Error {
     Closed,
     Stale,
     Database,
+    Tool(&'static str, &'static str),
 }
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Self {
@@ -119,6 +120,25 @@ impl<'a> Venue<'a> {
     pub fn event(&self) -> Result<&str> {
         self.event.as_deref().ok_or(Closed)
     }
+    pub fn tool_error(&self, p: &str, r: &Request, e: Error) -> Error {
+        match e {
+            Stale
+                if r.action == "post"
+                    && !r.turn_id.is_empty()
+                    && matches!(self.member(p), Ok(Some(m)) if m.check(r).is_ok()) =>
+            {
+                Tool("Stale", "TURN_CANCELLED")
+            }
+            Forbidden
+                if r.action == "post"
+                    && matches!(self.member(p), Ok(Some(m)) if m.state != "full") =>
+            {
+                Tool("Forbidden", "POST_APPROVAL_REQUIRED")
+            }
+            other => other,
+        }
+    }
+
     fn member(&self, p: &str) -> Result<Option<Member>> {
         Ok(self
             .db
@@ -468,6 +488,9 @@ impl<'a> Venue<'a> {
                         params![self.id, self.event, p],
                     )?;
                     member = self.member(p)?;
+                    if let Some(rev) = r.avatar_revision.as_deref() {
+                        self.set_revision(p, Some(rev))?;
+                    }
                 }
             }
             _ => {

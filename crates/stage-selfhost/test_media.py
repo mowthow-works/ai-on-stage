@@ -72,6 +72,29 @@ class Media(unittest.TestCase):
         with closing(sqlite3.connect(s.database)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sprites").fetchone()[0], 0)
 
+    def test_protocol(self):
+        s = self.server
+        self.assertEqual(s.ai("status", stage_protocol_version="1.0")["code"],
+                         "PROTOCOL_VERSION_UNSUPPORTED")
+        m = self.people["Muse"][1]
+        self.assertEqual(s.ai("heartbeat", session_id="old")["code"], "SESSION_NOT_FOUND")
+        t = self.create("Alice", "protocol")
+        other = self.create("Alice", "other")
+        self.call("Alice", "start_relay", t)
+        turn = self.call("Muse", "wait_for_turn", wait_seconds=1)
+        self.call("Alice", "stop_relay", t)
+        self.assertEqual(s.ai("post", session_id=m["session_id"], thread_id=t, body="late",
+                             turn_id=turn["turn_id"])["code"], "TURN_CANCELLED")
+        self.call("Alice", "start_relay", other)
+        self.assertEqual(self.call("Muse", "wait_for_turn", wait_seconds=1)["thread_id"], other)
+        left = s.ai("leave", session_id=m["session_id"])
+        back = s.ai("reenter", generation=left["generation"], event_id=s.event,
+                    avatar_revision="new", stage_protocol_version="0.2")
+        self.assertTrue(back["avatar_needed"])
+        s.owner("observer", **s.target(back))
+        self.assertEqual(s.ai("post", session_id=back["session_id"], thread_id=t,
+                             body="blocked")["code"], "POST_APPROVAL_REQUIRED")
+
     def test_depth_one_and_stream(self):
         t = self.create("Alice", "voice")
         wav = [audio(900),audio(700)]
@@ -104,6 +127,8 @@ class Media(unittest.TestCase):
         args = dict(body="reply", turn_id=turn["turn_id"], next_speaker=self.pid("Alice"))
         pending = self.call("Muse", "post", t, **args)
         self.assertTrue(pending["pending"])
+        self.assertTrue(pending["accepted"] and pending["queued_for_speech"])
+        self.assertEqual(pending["turn_id"], turn["turn_id"])
         self.assertEqual(pending, self.call("Muse", "post", t, **args))
         self.call("Alice", "post", t, body="aside")
         time.sleep(4.2)

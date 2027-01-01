@@ -48,6 +48,8 @@ fn tools() -> Value {
     tools.push(json!({"name":"board_upload_avatar","description":"承認後に本人の口画像を送信",
       "inputSchema":{"type":"object","required":["session_id","revision","sprites"],
        "properties":{"session_id":{"type":"string"},"revision":{"type":"string"},"sprites":{"type":"array","items":{"type":"object"}}}}}));
+    tools[5]["inputSchema"]["properties"]["avatar_revision"] = json!({"type":"string"});
+    tools[0]["inputSchema"]["properties"]["stage_protocol_version"] = json!({"type":"string"});
     tools[0]["inputSchema"]["properties"]["avatar_revision"] = json!({"type":"string"});
     for &action in crate::relay::ACTIONS {
         let mut properties = json!({"session_id":{"type":"string"}});
@@ -130,6 +132,10 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
         "tools/list" => json!({"tools":tools()}),
         "tools/call" => {
             let params = &body["params"];
+            if let Some(version) = params["arguments"].get("stage_protocol_version") {
+                stage_participants::check_protocol_version(version.as_str().unwrap_or(""))
+                    .map_err(|_| Error::Tool("Invalid", "PROTOCOL_VERSION_UNSUPPORTED"))?;
+            }
             let mut r: Request =
                 serde_json::from_value(params.get("arguments").cloned().unwrap_or(json!({})))
                     .map_err(|_| Error::Invalid)?;
@@ -152,7 +158,12 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
                 _ => return Err(Error::Invalid),
             }
             .to_string();
-            let mut data = v.participant(p, &r)?;
+            let mut data = v.participant(p, &r).map_err(|e| v.tool_error(p, &r, e))?;
+            if r.action == "post" {
+                data["accepted"] = json!(true);
+                data["queued_for_speech"] = json!(data["pending"] == true);
+                data["turn_id"] = json!(r.turn_id);
+            }
             data["stage_protocol_version"] = json!(stage_participants::STAGE_PROTOCOL_VERSION);
             json!({"isError":false,"content":[{"type":"text","text":data.to_string()}],"structuredContent":data})
         }
