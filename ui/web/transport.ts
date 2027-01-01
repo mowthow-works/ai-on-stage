@@ -100,8 +100,8 @@ export async function snapshot(auth: Session, thread: string, signal: AbortSigna
 
 // A new tab or a reconnect starts with a consistent snapshot. Never replay past
 // entrance animations or speech on a new connection.
-export async function* changes(auth: Session, thread: string, venue_seq: number, signal: AbortSignal) {
-  const response = await send("/events", { ...scope(auth, thread), venue_seq }, signal);
+export async function* changes(auth: Session, thread: string, venue_seq: number, signal: AbortSignal, summaries = false) {
+  const response = await send("/events", { ...scope(auth, thread), venue_seq, thread_summaries: summaries }, signal);
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
   let pending = "";
   try {

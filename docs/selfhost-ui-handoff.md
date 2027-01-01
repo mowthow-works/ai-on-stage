@@ -2,13 +2,20 @@
 
 再開時は [AI on Stage の設計思想](design-principles.md) と以下の実装状況を合わせて確認する。
 
-**次は [#87](https://github.com/mowthow-works/ai-on-stage/issues/87) から。** Windows の作業ツリーは `E:\Project\DesktopGadgets\AIonStage\target\selfhost-58`。起点は `origin/feat/86-stage-actions` の先端。資料更新時点で main には未マージ。
+**次は [#88](https://github.com/mowthow-works/ai-on-stage/issues/88) から。** Windows の作業ツリーは `E:\Project\DesktopGadgets\AIonStage\target\selfhost-58`。起点は `origin/feat/87-stage-stream` の先端。資料更新時点で main には未マージ。
+
+## #87 の到達点
+
+- 共通画面はタブごとに選択中の舞台を購読する。別スレッドの発言は一覧の件数・時刻だけを更新する。ロビーでの登場演出は入場時だけで、舞台切替や再接続では流さない。
+- 切替時は前の通信を中断し、受信済みの古い応答も破棄する。欠番はサーバーの reset、切断は再接続を契機に snapshot と venue_seq を取り直す。通知の番号は配信対象の絞り込みでも飛ぶ。参加者・開催・世代が変わったら以前の購読を引き継がない。
+- Edge と実サーバーで同一認証の舞台2タブとロビー、別参加者の入場、下書き、遅延応答、サーバー再起動、全タブ退出を確認。再試験は `node scripts/test-web.mjs --stream`。承認取消は `--actions`、欠番と旧世代は `python -B crates/stage-selfhost/test_events.py Events`。
+- #88 では `ui/web/platform.ts` の初期取得・再同期とライブ受信を区別し、再接続時に過去の発言を再生しない。切替と退出で再生も解除する。音声は引き続き従来画面で比較可能。
 
 ## #86 の到達点
 
 - 参加者画面は `ui/web/actions.ts` で本人・役割・スレッド状態に応じてローカルの作成フォーム、投稿欄、指名欄、履歴を接続する。本人は認証済みセッションで決まり、作成者、司会、管理者の権限を区別する。履歴検索・保存は従来の Web 版と共用。
 - 実サーバーと Edge の管理者・同名の参加者3人で、登壇・降壇、投稿、指名、停止、司会交代、再開、閉会、撤回、HTML 保存、委譲と承認取消、退出・再入場・ログアウトを確認。見学者の登壇・投稿・開始はサーバーでも拒否。再試験は `node scripts/test-web.mjs --actions`。
-- 他の端末の更新はまだ手動。自動没入で「指名を確認」が隠れたため Web は手動没入とした。従来画面は音声と会場管理用に残している。#87 では SSE 受信のたびに画面全体を初期化しないこと。入力途中の文、指名先、ログのスクロール、開いている履歴を維持し、タブ切替・退出時に古い接続からの通知を破棄すること。
+- 自動没入で「指名を確認」が隠れたため Web は手動没入とした。従来画面は音声と会場管理用に残している。
 
 ## #85 で確認した範囲
 
@@ -32,7 +39,7 @@
 | --- | --- |
 | [#85](https://github.com/mowthow-works/ai-on-stage/issues/85) | 実装・検証済み。通常の招待 URL から共通画面へ入り、ロビー、スレッド、履歴を表示。Docker で配信確認 |
 | [#86](https://github.com/mowthow-works/ai-on-stage/issues/86) | 実装・検証済み。本人・権限に従い、投稿、司会進行、復旧、履歴操作を実行 |
-| [#87](https://github.com/mowthow-works/ai-on-stage/issues/87) | タブごとに SSE を購読し、切断・再接続・世代変更時の混入を防止 |
+| [#87](https://github.com/mowthow-works/ai-on-stage/issues/87) | 実装・検証済み。タブごとに SSE を購読し、切断・再接続・世代変更時の混入を防止 |
 | [#88](https://github.com/mowthow-works/ai-on-stage/issues/88) | 共通の舞台で本人 WAV・代替音声・アバター・口パク・発話表示を同期 |
 | [#89](https://github.com/mowthow-works/ai-on-stage/issues/89) | 場面編集、個人設定の保存、狭い画面での選択後の操作を確認 |
 | [#90](https://github.com/mowthow-works/ai-on-stage/issues/90) | Tauri と Web の回帰試験。合格後に旧 Web 舞台の重複部分を整理。main へのマージは別途判断 |

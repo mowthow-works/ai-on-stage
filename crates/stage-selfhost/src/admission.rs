@@ -61,6 +61,7 @@ pub struct Request {
     pub post_id: String,
     pub res_no: Option<i64>,
     pub venue_seq: Option<i64>,
+    pub thread_summaries: bool,
     pub avatar_revision: Option<String>,
     pub revision: String,
     pub sprites: Vec<stage_participants::avatar_cache::AvatarSpriteInput>,

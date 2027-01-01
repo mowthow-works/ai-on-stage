@@ -5926,6 +5926,32 @@ async function applyPermissionUpdate(
   });
 }
 
+function bindLogFollow(): void {
+  els.boardScroll.addEventListener("scroll", () => {
+    const dist =
+      els.boardScroll.scrollHeight -
+      els.boardScroll.scrollTop -
+      els.boardScroll.clientHeight;
+    if (dist > 40) {
+      if (state.logDrawer.autoFollow) {
+        state.logDrawer.autoFollow = false;
+        els.btnJumpLatest.classList.remove("hidden");
+      }
+    } else if (dist <= 20) {
+      if (!state.logDrawer.autoFollow) {
+        state.logDrawer.autoFollow = true;
+        els.btnJumpLatest.classList.add("hidden");
+      }
+    }
+  });
+
+  els.btnJumpLatest.addEventListener("click", () => {
+    state.logDrawer.autoFollow = true;
+    els.btnJumpLatest.classList.add("hidden");
+    els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
+  });
+}
+
 function bindEvents(): void {
   els.btnToggleSidebar.addEventListener("click", () => {
     els.sidebar.classList.toggle("collapsed");
@@ -8682,29 +8708,7 @@ function bindEvents(): void {
     els.logFloatResizer.addEventListener("pointercancel", onEnd);
   });
 
-  els.boardScroll.addEventListener("scroll", () => {
-    const dist =
-      els.boardScroll.scrollHeight -
-      els.boardScroll.scrollTop -
-      els.boardScroll.clientHeight;
-    if (dist > 40) {
-      if (state.logDrawer.autoFollow) {
-        state.logDrawer.autoFollow = false;
-        els.btnJumpLatest.classList.remove("hidden");
-      }
-    } else if (dist <= 20) {
-      if (!state.logDrawer.autoFollow) {
-        state.logDrawer.autoFollow = true;
-        els.btnJumpLatest.classList.add("hidden");
-      }
-    }
-  });
-
-  els.btnJumpLatest.addEventListener("click", () => {
-    state.logDrawer.autoFollow = true;
-    els.btnJumpLatest.classList.add("hidden");
-    els.boardScroll.scrollTop = els.boardScroll.scrollHeight;
-  });
+  bindLogFollow();
 
   window.addEventListener("resize", () => {
     if (state.resizeTimer !== null) {
@@ -9217,7 +9221,15 @@ async function subscribeTauriEvents(): Promise<void> {
 
 // Share the stage renderer without starting desktop IPC, device discovery or
 // speech workers in a browser. Only wire operations available to a reader.
-function renderReaderView({ participants, threads, detail }: import("./platform/reader").StageView): void {
+function renderReaderView({ participants, threads, detail }: import("./platform/reader").StageView, sidebarOnly = false): void {
+  const switched = !document.body.classList.contains("reader-ready") ||
+    state.currentThread?.meta.thread_id !== detail?.meta.thread_id;
+  if (sidebarOnly) {
+    state.threads = threads;
+    renderThreadList();
+    return;
+  }
+  const scroll = els.boardScroll.scrollTop;
   state.participants = participants;
   state.threads = threads;
   state.currentThread = detail;
@@ -9225,12 +9237,15 @@ function renderReaderView({ participants, threads, detail }: import("./platform/
   state.relayStatus.running = !!running;
   state.relayStatus.thread_id = running?.thread_id;
   state.speechConfig.enabled = false;
-  state.logDrawer.autoFollow = true;
-  const scene = detail ? extractLatestThreadScene(detail) : DEFAULT_SCENE_STATE;
-  state.liveScene = { ...scene, log_layout: { ...scene.log_layout, open: !!detail } };
-  void applySceneVisual(state.liveScene);
+  if (switched) {
+    state.logDrawer.autoFollow = true;
+    const scene = detail ? extractLatestThreadScene(detail) : DEFAULT_SCENE_STATE;
+    state.liveScene = { ...scene, log_layout: { ...scene.log_layout, open: !!detail } };
+    void applySceneVisual(state.liveScene);
+  }
   renderThreadList();
   renderThreadDetail();
+  if (!state.logDrawer.autoFollow) els.boardScroll.scrollTop = scroll;
   renderParticipantsSidebar();
   renderStage();
   renderTopbarStatus();
@@ -9240,11 +9255,12 @@ function renderReaderView({ participants, threads, detail }: import("./platform/
       : "まだスレッドがありません";
     els.threadMetaLine.title = "";
   }
-  if (window.innerWidth <= 960) els.sidebar.classList.add("collapsed");
+  if (switched && window.innerWidth <= 960) els.sidebar.classList.add("collapsed");
 }
 
 async function bootstrap(): Promise<void> {
   if (reader) {
+    bindLogFollow();
     syncLogDrawerLayout();
     els.btnToggleSidebar.onclick = () => els.sidebar.classList.toggle("collapsed");
     els.btnToggleLog.onclick = els.btnImmersiveLog.onclick = () => setLogDrawerOpen(!state.logDrawer.open);

@@ -114,6 +114,12 @@ async function run() {
   await click(manager, "開場する");
   await click(manager, "会場管理");
   const invite = await manager.locator("#invite").inputValue();
+  if (process.argv.includes("--stream")) {
+    const { testStream } = await import("./test-stream.mjs");
+    await testStream(browser, manager, invite, page, stop, start);
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (process.argv.includes("--actions")) {
     await mkdir("test-results", { recursive: true });
     const { testActions } = await import("./test-actions.mjs");

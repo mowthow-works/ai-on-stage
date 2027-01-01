@@ -42,11 +42,11 @@ class Events(unittest.TestCase):
         return self.server.request("/snapshot", self.args(thread, who),
                                    Cookie=self.people[who][0])[0]
 
-    def stream(self, cursor, thread="", last=None):
+    def stream(self, cursor, thread="", last=None, summaries=False):
         headers = {"Content-Type": "application/json", "Cookie": self.people["Alice"][0]}
         if last is not None:
             headers["Last-Event-ID"] = str(last)
-        data = dict(self.args(thread), venue_seq=cursor)
+        data = dict(self.args(thread), venue_seq=cursor, thread_summaries=summaries)
         response = urlopen(Request(self.server.base + "/events", json.dumps(data).encode(),
                                    headers), timeout=5)
         self.addCleanup(response.close)
@@ -61,6 +61,16 @@ class Events(unittest.TestCase):
         data = json.loads(event["data"])
         self.assertEqual(data["kind"], kind)
         return int(event["id"]), data
+
+    def test_optional_sidebar_summary_excludes_other_post_and_playback(self):
+        a, b = self.create("Alice", "music"), self.create("Bob", "travel")
+        stream = self.stream(self.snap(a)["venue_seq"], a, summaries=True)
+        self.call("Bob", "post", b, body="Kyoto")
+        _, summary = self.change(stream, "summary")
+        self.assertEqual(set(summary), {"kind", "thread_id", "count", "updated_at"})
+        self.assertEqual((summary["thread_id"], summary["count"]), (b, 1))
+        self.call("Alice", "post", a, body="Jazz")
+        self.assertEqual(self.change(stream, "posted")[1]["post"]["body"], "Jazz")
 
     def test_multiple_tabs_and_replay(self):
         a, b = self.create("Alice", "music"), self.create("Bob", "travel")

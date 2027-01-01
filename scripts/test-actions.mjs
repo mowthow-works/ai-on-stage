@@ -124,7 +124,6 @@ export async function testActions(browser, manager, invite, page) {
   assert.equal(await viewer.locator("#post-form").isVisible(), false);
   await click(row("見学テスト"), "承認取消");
   await button(row("見学テスト"), "フル参加").waitFor({ state: "hidden" });
-  await click(viewer, "更新");
   await viewer.locator("#apply").waitFor();
   await click(peer, "退出");
   await click(peer, "再入場する");

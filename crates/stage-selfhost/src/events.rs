@@ -216,14 +216,15 @@ impl Subscription {
                 continue;
             }
             if let Some(id) = &thread {
-                if !lobby
-                    && id != &self.req.thread_id
+                let other = !lobby && id != &self.req.thread_id;
+                if other
+                    && !self.req.thread_summaries
                     && !matches!(kind.as_str(), "thread_created" | "closed")
                 {
                     continue;
                 }
                 if matches!(kind.as_str(), "posted" | "withdrawn") {
-                    if lobby {
+                    if lobby || other {
                         let (count, updated): (i64, i64) = v.db.query_row(
                             "SELECT res_no,updated_at
                              FROM threads WHERE venue_id=?1 AND id=?2",
@@ -252,6 +253,17 @@ impl Subscription {
                         seq,
                         json!({"kind":kind,"thread_id":id,"post":post,"playback":v.playback(id)?,
                             "server_ms":crate::media::now_ms()}),
+                    ));
+                }
+                // An adjacent stage needs fresh sidebar metadata, never the
+                // other thread's cast changes, playback or message bodies.
+                if other && self.req.thread_summaries {
+                    if matches!(kind.as_str(), "prefetch" | "discard") {
+                        continue;
+                    }
+                    return Ok(Delivery::Change(
+                        seq,
+                        json!({"kind":"thread_changed","thread_id":id}),
                     ));
                 }
             }

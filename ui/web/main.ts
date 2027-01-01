@@ -7,15 +7,13 @@ import * as media from "./media";
 import * as historyView from "./history";
 import { admin, call, changes, RequestError, scope, snapshot } from "./transport";
 import type { Member, Session, Snapshot, Thread } from "./transport";
-import { mountArrival } from "../src/stage/arrival";
+import { entrance, stopEffects } from "./entrance";
 import { resolveDefaultAvatar } from "../src/stage/defaultAvatar";
-import { shouldTriggerArrivalFxOnCurrentStage } from "../src/stage/phase1Helpers";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const input = (id: string) => $<HTMLInputElement>(id);
 const dialog = (id: string) => $<HTMLDialogElement>(id);
 const form = (id: string) => $<HTMLFormElement>(id);
-const fx = mountArrival();
 const invite = location.pathname.split("/").pop()!;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 let auth: Session | undefined;
@@ -23,8 +21,7 @@ let current: Snapshot | undefined;
 let controller = new AbortController();
 let inRoom = false;
 let selected = "";
-let timer = 0,
-  animation = 0;
+let timer = 0;
 type Turn = { thread_id: string; turn_id: string; is_moderator: boolean; available_targets: Member[] };
 let turn: Turn | undefined;
 let activeSpeech: StageSpeechDisplayView | null = null;
@@ -108,10 +105,6 @@ function renew() {
   controller = new AbortController();
   return controller.signal;
 }
-function stopEffects() {
-  clearTimeout(animation);
-  fx.classList.add("hidden");
-}
 function gate(title: string, note = "", mode = "", ...actions: HTMLElement[]) {
   inRoom = false;
   stopEffects();
@@ -132,30 +125,6 @@ function gate(title: string, note = "", mode = "", ...actions: HTMLElement[]) {
   turn = undefined;
   status(title);
 }
-function entrance(member: Member) {
-  if (
-    !shouldTriggerArrivalFxOnCurrentStage({
-      isPendingPushDnd: false,
-      clientKind: member.kind === "human" ? "human" : "agent",
-      isOnCurrentStage: !selected,
-      alreadyPlayed: false,
-      isNewlyJoined: true,
-      canPost: member.admission === "full",
-      hasActiveDropSummon: false,
-    })
-  )
-    return;
-  clearTimeout(animation);
-  $("stage-drop-arrival-text").textContent = member.display_name + " が登場！";
-  fx.querySelector(".stage-cyclone-wrap")!.classList.add("is-positioned");
-  fx.classList.remove("hidden");
-  fx.classList.add("is-summoning");
-  animation = window.setTimeout(() => {
-    fx.classList.remove("is-summoning");
-    animation = window.setTimeout(() => fx.classList.add("hidden"), 2250);
-  }, 850);
-}
-
 type Settings = { invite: string; event_id: string | null };
 async function boot(showEntry = false) {
   const signal = renew();
@@ -318,7 +287,7 @@ submit("apply", async (data) => {
 
 async function connect(enter: boolean) {
   if (!admin && new URLSearchParams(location.search).get("view") !== "classic") {
-    location.replace(location.pathname + "?view=stage" + location.hash);
+    location.replace(location.pathname + "?view=stage" + (enter && !thread() ? "#arrival" : location.hash));
     return;
   }
   const signal = renew();
@@ -344,7 +313,7 @@ async function connect(enter: boolean) {
       $("gate").hidden = true;
       render(data);
       status("接続中 • LIVE");
-      if (enter && me()) entrance(me()!);
+      if (enter && me()) entrance(me()!, selected);
       enter = false;
       for await (const event of changes(session, id, data.venue_seq, signal)) {
         if (signal.aborted) return;
@@ -392,7 +361,7 @@ async function connect(enter: boolean) {
               !m.exited &&
               !previous.members.some((old) => old.participant_id === m.participant_id && !old.exited),
           );
-          if (newcomer) entrance(newcomer);
+          if (newcomer) entrance(newcomer, selected);
         } else {
           for (const post of data.stage?.posts ?? []) {
             if (!post.withdrawn && post.res_no > (previous.stage?.latest_res_no ?? 0)) media.speak(post);

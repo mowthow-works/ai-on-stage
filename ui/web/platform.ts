@@ -1,7 +1,8 @@
 import type { StageReader } from "../src/platform/reader";
-import { call, RequestError, snapshot, type Session } from "./transport";
+import { call, changes, RequestError, snapshot, type Session } from "./transport";
 import { stageView } from "./stageView";
 import { mountActions } from "./actions";
+import { entrance, stopEffects } from "./entrance";
 import "./reader.css";
 
 // Build-time replacement for the desktop entry point. Never forward IPC by name.
@@ -28,7 +29,7 @@ export const reader: StageReader = {
     const classic = document.createElement("a");
     classic.className = "btn-secondary";
     classic.textContent = "音声を聴く";
-    classic.title = "自動更新と音声再生を使う従来の舞台を開く";
+    classic.title = "音声再生を使う従来の舞台を開く";
     const refresh = document.createElement("button");
     refresh.className = "btn-secondary";
     refresh.textContent = "更新";
@@ -46,6 +47,7 @@ export const reader: StageReader = {
     const panels = document.querySelectorAll<HTMLElement>(".center, #sidebar");
 
     function reset() {
+      stopEffects();
       actions.clear();
       panels.forEach(panel => panel.inert = false);
       active?.abort();
@@ -54,62 +56,125 @@ export const reader: StageReader = {
       document.body.classList.remove("reader-ready");
     }
 
-    function fail(error: unknown) {
+    let arrival = location.hash === "#arrival";
+    if (arrival) history.replaceState(null, "", location.pathname + location.search);
+
+    function ended() {
       reset();
-      if (error instanceof RequestError && [401, 403, 409].includes(error.status)) return gate();
+      window.removeEventListener("hashchange", load);
       document.body.classList.remove("immersive-mode");
-      status.textContent = "接続できません。更新して再試行してください";
+      status.textContent = "参加状態が変わりました";
       document.body.classList.add("reader-error");
+      refresh.textContent = "現在の会場を開く";
+      refresh.onclick = gate;
     }
 
     async function heartbeat(auth: Session) {
       try {
         const s = await call("heartbeat", { session_id: auth.session_id });
         if (session === auth && (!approved(s) || s.generation !== auth.generation ||
-            s.event_id !== auth.event_id || s.admission !== auth.admission)) {
-          reset();
-          gate();
-        }
+            s.event_id !== auth.event_id || s.admission !== auth.admission)) void load();
       } catch (e) {
-        if (session === auth) fail(e);
+        if (session === auth && e instanceof RequestError) void load();
       }
     }
 
     async function load() {
       active?.abort();
+      stopEffects();
       const { signal } = active = new AbortController();
       const id = selected();
+      const current = () => !signal.aborted && selected() === id;
       panels.forEach(panel => panel.inert = true);
       classic.href = location.pathname + "?view=classic" + location.hash;
       status.textContent = "読み込み中";
-      try {
-        if (!session) {
-          const s = await call("status");
-          if (signal.aborted) return;
-          if (!approved(s)) return gate();
-          const auth = await call("resume", { event_id: s.event_id, generation: s.generation });
-          if (signal.aborted) return;
-          if (!approved(auth)) return gate();
-          session = auth;
-          timer = window.setInterval(() => void heartbeat(auth), 15000);
+      let resume = !session;
+      while (current()) {
+        try {
+          if (!session || resume) {
+            const s = await call("status");
+            if (!current()) return;
+            if (!approved(s)) {
+              reset();
+              return gate();
+            }
+            if (session && (session.generation !== s.generation || session.event_id !== s.event_id ||
+                session.participant_id !== s.participant_id)) return ended();
+            const auth = await call("resume", { event_id: s.event_id, generation: s.generation });
+            if (!current()) return;
+            if (!approved(auth) || auth.participant_id !== s.participant_id) return ended();
+            window.clearInterval(timer);
+            session = auth;
+            timer = window.setInterval(() => void heartbeat(auth), 15000);
+            resume = false;
+          }
+          const auth = session;
+          let data = await snapshot(auth, id, signal);
+          if (!current()) return;
+          render(stageView(data));
+          actions.render(auth, data);
+          status.textContent = "接続中 • LIVE";
+          document.body.classList.remove("reader-error");
+          document.body.classList.add("reader-ready");
+          panels.forEach(panel => panel.inert = false);
+          const me = data.members.find(m => m.participant_id === auth.participant_id);
+          if (arrival && me) entrance(me, id);
+          arrival = false;
+
+          for await (const { venueSeq, change } of changes(auth, id, data.venue_seq, signal, true)) {
+            if (!current()) return;
+            // Filtered events can skip numbers. The server signals actual gaps with reset.
+            if (venueSeq <= data.venue_seq) continue;
+            const thread = data.threads.find(t => t.thread_id === change.thread_id);
+            if (change.kind === "summary" && thread) {
+              thread.latest_res_no = change.count;
+              thread.updated_at = change.updated_at;
+              data.venue_seq = venueSeq;
+              render(stageView(data), true);
+              continue;
+            }
+            const previous = data;
+            if (change.kind === "posted" && thread && data.stage && change.thread_id === id &&
+                change.post.res_no === data.stage.latest_res_no + 1) {
+              thread.latest_res_no = change.post.res_no;
+              thread.updated_at = change.post.created_at;
+              data = { ...data, venue_seq: venueSeq, server_ms: change.server_ms, playback: change.playback,
+                stage: { ...data.stage, latest_res_no: thread.latest_res_no,
+                  posts: [...data.stage.posts, change.post].slice(-100) } };
+            } else {
+              data = await snapshot(auth, id, signal);
+              if (!current()) return;
+            }
+            render(stageView(data));
+            actions.render(auth, data);
+            if (!id && previous.members !== data.members) {
+              const newcomer = data.members.find(m => m.online && !m.exited &&
+                !previous.members.some(old => old.participant_id === m.participant_id && !old.exited));
+              if (newcomer) entrance(newcomer, id);
+            }
+          }
+        } catch (e) {
+          if (!current()) return;
+          stopEffects();
+          arrival = false;
+          if (e instanceof RequestError && id && [400, 404].includes(e.status)) return reader.select("");
+          if (e instanceof Error && e.message === "reset") continue;
+          if (e instanceof RequestError && [401, 403, 409].includes(e.status)) {
+            if (resume) {
+              reset();
+              return gate();
+            }
+            resume = true;
+          }
+          if (e instanceof Error && e.message === "end") resume = true;
+          if (resume) {
+            window.clearInterval(timer);
+            document.body.classList.remove("reader-ready");
+          }
+          status.textContent = "再接続中…";
+          document.body.classList.add("reader-error");
+          await new Promise(resolve => setTimeout(resolve, 1000));
         }
-        const data = await snapshot(session, id, signal);
-        if (signal.aborted) return;
-        render(stageView(data));
-        actions.render(session, data);
-        status.textContent = id && (data.stage?.latest_res_no ?? 0) > 100
-          ? "手動更新・最新100件" : "手動更新";
-        document.body.classList.remove("reader-error");
-        document.body.classList.add("reader-ready");
-      } catch (e) {
-        if (signal.aborted) return;
-        if (id && e instanceof RequestError && [403, 404].includes(e.status)) {
-          reader.select("");
-          return;
-        }
-        fail(e);
-      } finally {
-        if (!signal.aborted) panels.forEach(panel => panel.inert = false);
       }
     }
 

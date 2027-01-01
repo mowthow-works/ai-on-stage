@@ -247,8 +247,10 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
     body.placeholder = active ? "指名への返答" : "発言を入力";
     body.disabled = submit.disabled = !canPost;
     submit.textContent = active ? "返答する" : "投稿する";
-    if (active) {
-      options(next, active.available_targets, next.value);
+    if (!active) delete next.dataset.turn;
+    if (active && next.dataset.turn !== active.turn_id) {
+      next.dataset.turn = active.turn_id;
+      options(next, active.available_targets, "");
       if (active.is_moderator) next.add(new Option("閉会する", "close"));
       else next.add(new Option("司会に戻す", "", true, true), 0);
     }

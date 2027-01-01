@@ -7,6 +7,6 @@ export interface StageView {
 }
 
 export interface StageReader {
-  start(render: (view: StageView) => void): Promise<void>;
+  start(render: (view: StageView, sidebarOnly?: boolean) => void): Promise<void>;
   select(id: string): void;
 }
