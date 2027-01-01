@@ -156,6 +156,7 @@ export async function testMedia(manager, pages, base, first) {
       const start = AudioBufferSourceNode.prototype.start;
       AudioBufferSourceNode.prototype.start = function (...args) {
         window.tts.push({
+          at: Math.max(args[0] ?? 0, this.context.currentTime),
           duration: this.buffer.duration,
           audible: this.buffer.getChannelData(0).some((x) => Math.abs(x) > 0.001),
         });
@@ -180,6 +181,14 @@ export async function testMedia(manager, pages, base, first) {
     assert.equal(results.length, 3);
     assert.ok(results[1].audible && results[2].audible && results[2].duration !== 3);
     console.log("Cold chibi and delayed WAV fallback", results);
+    await post("本人音声", 2400);
+    await p.waitForFunction(() => window.tts.length === 4);
+    await ai("post", { thread_id, body: "本人音声のあとで読みます。" });
+    await p.waitForFunction(() => window.tts.length >= 5, null, { timeout: 15000 });
+    const [wavClip, speech] = await p.evaluate(() => window.tts.slice(3));
+    assert.ok(Math.abs(wavClip.duration - 2.4) < 0.01);
+    assert.ok(speech.audible && speech.at >= wavClip.at + wavClip.duration - 0.03);
+    console.log("WAV then speech OK", wavClip.at, speech.at);
     await mode("mute");
   }
   // Exercise history beyond the initial 100-post stage snapshot.

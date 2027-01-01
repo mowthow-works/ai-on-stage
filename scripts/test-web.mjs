@@ -159,10 +159,10 @@ try {
   await start();
   await Promise.all([a, b].map((p) => p.getByText("接続中 • LIVE").waitFor()));
   if (testVoice) {
-    assert.equal(await a.evaluate(() => window.tts.length), 3);
+    assert.equal(await a.evaluate(() => window.tts.length), 5);
     await post(a, "再接続後の音声です。");
-    await a.waitForFunction(() => window.tts.length >= 4, null, { timeout: 30000 });
-    assert.deepEqual(await a.evaluate(() => window.tts.slice(3).map((v) => v.audible)), [true]);
+    await a.waitForFunction(() => window.tts.length >= 6, null, { timeout: 30000 });
+    assert.deepEqual(await a.evaluate(() => window.tts.slice(5).map((v) => v.audible)), [true]);
     await voiceMode("mute");
     console.log("Reconnected voice OK");
   }

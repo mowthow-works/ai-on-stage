@@ -10,6 +10,7 @@ let controller = new AbortController();
 const urls = new Map<string, string>();
 type Clip = Snapshot["playback"][number];
 const buffers = new Map<string, { cancel: AbortController; ready: Promise<AudioBuffer | null>[] }>();
+const decoding = new Set<Clip>();
 const scheduled = new Set<string>();
 const playing = new Map<
   AudioBufferSourceNode,
@@ -24,6 +25,7 @@ function clearAudio() {
   playing.clear();
   for (const b of buffers.values()) b.cancel.abort();
   buffers.clear();
+  decoding.clear();
   reading = undefined;
   speaking = undefined;
   speechQueue.length = 0;
@@ -106,6 +108,10 @@ function paint() {
 }
 function play(post: string, pid: string, buffer: AudioBuffer, time: number, emotion: string) {
   const c = ctx!;
+  // A synthesis reply can arrive after WAV scheduling (and vice versa).
+  for (const [node, slot] of playing) {
+    if (slot.post !== post && node.buffer) time = Math.max(time, slot.time + node.buffer.duration);
+  }
   if (time + buffer.duration <= c.currentTime) return;
   const node = c.createBufferSource();
   node.buffer = buffer;
@@ -120,10 +126,8 @@ function play(post: string, pid: string, buffer: AudioBuffer, time: number, emot
   node.onended = () => {
     playing.delete(node);
     node.disconnect();
-    if (speaking === node) {
-      speaking = undefined;
-      readNext();
-    }
+    if (speaking === node) speaking = undefined;
+    readNext();
     paint();
   };
   node.start(Math.max(time, c.currentTime), Math.max(0, c.currentTime - time));
@@ -137,7 +141,7 @@ function synth(p: Post) {
   readNext();
 }
 function readNext() {
-  if (reading || speaking || !ctx) return;
+  if (reading || speaking || playing.size || decoding.size || !ctx) return;
   const p = speechQueue.shift();
   if (!p) return;
   reading = p;
@@ -221,6 +225,9 @@ async function schedule(
     return;
   }
   let time = ctx!.currentTime + (start - Date.now()) / 1000;
+  for (const [node, slot] of playing) {
+    if (node.buffer) time = Math.max(time, slot.time + node.buffer.duration);
+  }
   for (let i = 0; i < entry.ready.length; i++) {
     const b = i === 0 ? decoded : await entry.ready[i];
     if (!b || buffers.get(clip.id) !== entry) return;
@@ -294,6 +301,12 @@ export function sync(data: Snapshot, auth: Session, thread: string) {
       const cancel = new AbortController();
       buffers.set(clip.id, { cancel, ready: decode(clip, body, cancel.signal) });
     }
-    if (p) void schedule(clip, p, buffers.get(clip.id)!, start);
+    if (p) {
+      decoding.add(clip);
+      void schedule(clip, p, buffers.get(clip.id)!, start).finally(() => {
+        decoding.delete(clip);
+        readNext();
+      });
+    }
   }
 }
