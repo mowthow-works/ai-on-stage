@@ -1,4 +1,6 @@
 """End-to-end relay tests."""
+import sqlite3
+from contextlib import closing
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -59,6 +61,40 @@ class Relay(unittest.TestCase):
 
     def wait(self, name="Muse"):
         return self.call(name, "wait_for_turn", wait_seconds=1)
+
+    def test_natural_credential_expiry(self):
+        self.check_expiry(False)
+
+    def test_shortened_credential_expiry(self):
+        self.check_expiry(True)
+
+    def check_expiry(self, shorten):
+        s = self.server
+        a = self.create("Bob", "speaker", "Alice")
+        b = self.create("Bob", "moderator", "Alice")
+        c = self.create("Bob", "independent")
+        for thread in (a, b, c):
+            self.call("Bob", "start_relay", thread)
+        self.wait("Alice")
+        turn = self.wait("Alice")
+        self.call("Alice", "post", b, body="next", turn_id=turn["turn_id"],
+                  next_speaker=self.pid("Bob"))
+        with closing(sqlite3.connect(s.database)) as db, db:
+            db.execute("UPDATE credentials SET last_use=unixepoch()-? WHERE participant_id=?",
+                       (86400 if shorten else 30*86400, self.pid("Alice")))
+        if shorten:
+            s.owner("ttl", event_id=s.event, days=1)
+        else:
+            time.sleep(1.6)
+        for thread in (a, b):
+            info = self.call("Bob", "read_thread", thread)
+            self.assertEqual(info["stop_reason"], "participant_unavailable")
+        self.assertEqual(self.call("Bob", "read_thread", c)["state"], "running")
+        s.owner("ttl", event_id=s.event, days=60)
+        s.request("/api", dict(action="status"), 401, Cookie=self.people["Alice"][0])
+        self.call("Bob", "assign_moderator", a, moderator_id=self.pid("Bob"))
+        self.call("Bob", "resume_relay", a)
+        self.assertEqual(self.wait("Bob")["thread_id"], a)
 
     def test_reverse_order_and_close_isolation(self):
         a = self.create("Alice", "音楽")

@@ -61,6 +61,7 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
             tick = (tick + 1) % 10;
             if run(app, move |v, _| {
                 if tick == 0 {
+                    v.expire_credentials(v.ttl)?;
                     events::maintain(v.db, v.id)?;
                     v.db.execute("DELETE FROM playback WHERE expires<=unixepoch()", [])?;
                 }

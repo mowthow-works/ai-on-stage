@@ -229,6 +229,25 @@ impl<'a> Venue<'a> {
         Err(Conflict)
     }
 
+    pub fn expire_credentials(&self, ttl: i64) -> Result<()> {
+        // Invalidate the active membership in the same transaction as its credential.
+        // This also runs member_departure for every affected speaker/moderator.
+        let cutoff = self.now - ttl;
+        self.db.execute(
+            "UPDATE event_members SET admission='revoked', delegated=0, session=NULL,
+                seen=NULL, generation=generation+1
+             WHERE venue_id=?1 AND event_id=?2 AND admission IN ('pending','observer','full')
+             AND participant_id IN (SELECT participant_id FROM credentials
+                WHERE venue_id=?1 AND (digest IS NULL OR last_use<=?3))",
+            params![self.id, self.event, cutoff],
+        )?;
+        self.db.execute(
+            "UPDATE credentials SET digest=NULL WHERE venue_id=? AND digest IS NOT NULL AND last_use<=?",
+            params![self.id, cutoff],
+        )?;
+        Ok(())
+    }
+
     fn invalidate(&self, p: &str) -> Result<()> {
         self.db.execute(
             "UPDATE event_members
@@ -362,10 +381,7 @@ impl<'a> Venue<'a> {
                     return Err(Invalid);
                 }
                 // A longer lifetime must never bring an expired credential back.
-                self.db.execute(
-                    "UPDATE credentials SET digest=NULL WHERE venue_id=? AND last_use<=?",
-                    params![self.id, self.now - self.ttl.min(r.days * 86400)],
-                )?;
+                self.expire_credentials(self.ttl.min(r.days * 86400))?;
                 self.db.execute(
                     "UPDATE admission_settings SET ttl_days=? WHERE venue_id=?",
                     params![r.days, self.id],
