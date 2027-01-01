@@ -4,21 +4,56 @@ body.reader-error .topbar { visibility: visible; }
 body.reader-error .top-actions > :not(.reader-refresh),
 body.reader-error .top-info > :not([role=status]) { display: none !important; }
 
-/* #85 exposes navigation and reading. Keep unsupported device and write
-   controls out of both the visual layout and keyboard navigation. */
-#btn-open-settings, #create-thread-form, #data-dir-details, #btn-open-thread-history,
+/* Device and recording controls are only available on desktop. */
+#btn-open-settings, #data-dir-details, #btn-open-thread-history,
 .participant-head-actions, .participant-row-actions, .participant-perms-row,
 #participant-list button, .voice-chip, .stage-card-voice, .stage-voice-wave,
 #participant-connection-status, #invite-empty-state, #bulk-leave-sidebar-area,
 #stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
 .top-actions > button[id]:not(#btn-back-to-lobby, #btn-toggle-log, #btn-toggle-immersive),
-#btn-export-html, #post-form, .stop-banner-actions, .lobby-open-history-btn,
+#create-thread-form[hidden], #post-form[hidden], #btn-export-html:disabled,
+#relay-advanced-details, .create-thread-sub-row, #relay-ready-hint, .human-turn-actions,
+.stop-banner-actions, .lobby-open-history-btn,
 #btn-immersive-record, #btn-immersive-stop, #btn-immersive-edit,
 #log-dock-resizer, .card-resize-handle, .stage-empty-step, .lobby-intro-desc,
 .stage-empty-guide > :not(.stage-empty-title) {
   display: none !important;
 }
 .top-actions a { text-decoration: none; }
+.web-account, .web-controls, #history .row, #history .toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.web-account strong { overflow-wrap: anywhere; }
+.web-account a { margin-right: auto; }
+.web-controls:not(:empty), .web-notice:not(:empty) { padding: 6px 14px; }
+.web-controls select, #human-target-chips select { max-width: 16em; padding: 4px; }
+.web-notice:not(:empty) { background: #fff4d7; color: #724304; }
+.web-sending :is(.web-controls, .web-account, #create-thread-form, #post-form, #res-list) {
+  pointer-events: none;
+  opacity: .7;
+}
+body.immersive-mode .web-controls { display: none; }
+#history {
+  width: min(760px, 94vw);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+#history::backdrop { background: #0f172a80; }
+#history .toolbar { justify-content: space-between; }
+#historyQuery { flex: 1; min-width: 140px; }
+#historyRows { max-height: 48dvh; overflow: auto; }
+#historyRows article { border-top: 1px solid var(--border); padding: 10px 0; }
+#historyRows small { margin-left: 12px; }
+#historyRows p { white-space: pre-wrap; }
+#history :is(button, input) { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; }
+#history button { cursor: pointer; }
+.res-head .btn-mini { margin-left: auto; }
 @media (max-width: 960px) {
   #sidebar { max-width: calc(100vw - 58px); }
   #sidebar:not(.collapsed) ~ .center #btn-toggle-sidebar {

@@ -1,6 +1,7 @@
 import type { StageReader } from "../src/platform/reader";
 import { call, RequestError, snapshot, type Session } from "./transport";
 import { stageView } from "./stageView";
+import { mountActions } from "./actions";
 import "./reader.css";
 
 // Build-time replacement for the desktop entry point. Never forward IPC by name.
@@ -26,8 +27,8 @@ export const reader: StageReader = {
     status.role = "status";
     const classic = document.createElement("a");
     classic.className = "btn-secondary";
-    classic.textContent = "従来の舞台へ";
-    classic.title = "音声再生や投稿、退出などは従来の舞台で利用できます";
+    classic.textContent = "音声を聴く";
+    classic.title = "自動更新と音声再生を使う従来の舞台を開く";
     const refresh = document.createElement("button");
     refresh.className = "btn-secondary";
     refresh.textContent = "更新";
@@ -38,8 +39,15 @@ export const reader: StageReader = {
     let active: AbortController | undefined;
     let session: Session | undefined;
     let timer: number | undefined;
+    const actions = mountActions(() => void load(), id => reader.select(id), () => {
+      reset();
+      gate();
+    });
+    const panels = document.querySelectorAll<HTMLElement>(".center, #sidebar");
 
     function reset() {
+      actions.clear();
+      panels.forEach(panel => panel.inert = false);
       active?.abort();
       window.clearInterval(timer);
       session = undefined;
@@ -71,6 +79,7 @@ export const reader: StageReader = {
       active?.abort();
       const { signal } = active = new AbortController();
       const id = selected();
+      panels.forEach(panel => panel.inert = true);
       classic.href = location.pathname + "?view=classic" + location.hash;
       status.textContent = "読み込み中";
       try {
@@ -87,9 +96,9 @@ export const reader: StageReader = {
         const data = await snapshot(session, id, signal);
         if (signal.aborted) return;
         render(stageView(data));
-        classic.textContent = session.admission === "full" ? "投稿・音声を使う" : "音声を聴く";
+        actions.render(session, data);
         status.textContent = id && (data.stage?.latest_res_no ?? 0) > 100
-          ? "閲覧版・最新100件" : "閲覧版・手動更新";
+          ? "手動更新・最新100件" : "手動更新";
         document.body.classList.remove("reader-error");
         document.body.classList.add("reader-ready");
       } catch (e) {
@@ -99,6 +108,8 @@ export const reader: StageReader = {
           return;
         }
         fail(e);
+      } finally {
+        if (!signal.aborted) panels.forEach(panel => panel.inert = false);
       }
     }
 

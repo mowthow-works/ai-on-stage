@@ -1911,6 +1911,8 @@ function setImmersiveMode(active: boolean, auto = false): void {
 }
 
 function syncAutoImmersiveState(): void {
+  // Manual turn checks and replies must stay reachable on the hosted stage.
+  if (reader) return;
   // Issue #57: 会場ロビー表示中（スレッド未選択）は自動没入へ切り替えない
   const sessionStarted =
     Boolean(state.currentThread) &&
@@ -9235,7 +9237,7 @@ function renderReaderView({ participants, threads, detail }: import("./platform/
   if (!detail) {
     els.stageLocationSub.textContent = threads.length
       ? "スレッドを選ぶと、舞台と会話ログを表示します"
-      : "スレッドが作成されたら「更新」を押してください";
+      : "まだスレッドがありません";
     els.threadMetaLine.title = "";
   }
   if (window.innerWidth <= 960) els.sidebar.classList.add("collapsed");

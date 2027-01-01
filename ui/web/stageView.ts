@@ -24,7 +24,7 @@ type Summary = Omit<Thread, "posts">;
 
 function summary(t: Summary): ThreadSummary {
   return {
-    thread_id: t.thread_id, title: t.topic, topic: t.topic, mode: "normal",
+    thread_id: t.thread_id, title: t.archived ? "【アーカイブ】" + t.topic : t.topic, topic: t.topic, mode: "normal",
     member_count: t.participants.length, post_count: t.latest_res_no,
     completed_rounds: t.round ?? 0, max_rounds: 0,
     running: t.state === "running",
@@ -67,7 +67,7 @@ function detail(t: NonNullable<Snapshot["stage"]>): ThreadDetail {
 export function stageView(data: Snapshot): StageView {
   return {
     participants: data.members.filter(m => !m.exited).map(participant),
-    threads: data.threads.filter(t => !t.archived).map(summary),
+    threads: data.threads.map(summary),
     detail: data.stage ? detail(data.stage) : null,
   };
 }

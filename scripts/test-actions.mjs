@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+const button = (p, name) => p.getByRole("button", { name, exact: true });
+const click = (p, name) => button(p, name).click();
+const entry = (p, title) => p.locator(".thread-item").filter({ hasText: title }).click();
+const loaded = p => p.waitForFunction(() => document.body.classList.contains("reader-ready") &&
+  !document.querySelector(".center").inert && !document.body.classList.contains("web-sending"));
+async function change(p, fn) {
+  const [update] = await Promise.all([
+    p.waitForResponse(r => new URL(r.url()).pathname === "/snapshot"),
+    fn(),
+  ]);
+  assert.equal(update.status(), 200);
+  await loaded(p);
+}
+const refresh = p => change(p, () => click(p, "更新"));
+async function post(p, text, reply = false) {
+  await p.fill("#post-body-input", text);
+  await change(p, () => click(p, reply ? "返答する" : "投稿する"));
+  await p.locator("#res-list").getByText(text, { exact: true }).first().waitFor();
+}
+
+export async function testActions(browser, manager, invite, page) {
+  const row = label => manager.locator("#requests article").filter({ hasText: label });
+  async function join(label, full = true) {
+    const p = await page(await browser.newContext(), invite);
+    await p.fill("[name=display_name]", "そら");
+    await p.fill("[name=message]", label);
+    await click(p, "参加を申請");
+    await click(row(label), full ? "フル参加" : "見学のみ");
+    await loaded(p);
+    return p;
+  }
+  const owner = await join("作成者テスト");
+  const peer = await join("次の司会テスト");
+  const viewer = await join("見学テスト", false);
+  const account = p => p.locator(".web-account strong").innerText();
+  assert.notEqual(await account(owner), await account(peer));
+  assert.equal(await viewer.locator("#create-thread-form").isVisible(), false);
+  const topic = "星空の話";
+  await owner.fill("#topic-input", topic);
+  await owner.locator("#topic-premise-details summary").click();
+  await owner.fill("#topic-premise-input", "一番星");
+  await change(owner, () => click(owner, "スレッド作成"));
+  const id = owner.url().split("#stage/")[1];
+  assert.ok(id);
+  await post(owner, "最初の投稿");
+  for (const p of [peer, viewer]) {
+    await refresh(p);
+    await change(p, () => entry(p, topic));
+    assert.equal(await p.locator("#post-form").isVisible(), false);
+    assert.equal(await button(p, "撤回").count(), 0);
+    assert.equal(await button(p, "開始").count(), 0);
+  }
+  assert.equal(await button(viewer, "登壇する").count(), 0);
+  const denied = await viewer.evaluate(async thread_id => {
+    const api = async request => fetch("/api", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
+    });
+    const { event_id, generation } = await (await api({ action: "status" })).json();
+    const { session_id } = await (await api({ action: "resume", event_id, generation })).json();
+    const codes = [];
+    for (const action of ["join_thread", "post", "start_relay"]) {
+      codes.push((await api({ action, session_id, thread_id, body: "許可なし" })).status);
+    }
+    return codes;
+  }, id);
+  assert.deepEqual(denied, [403, 403, 403]);
+  await change(peer, () => click(peer, "登壇する"));
+  await post(peer, "参加しました");
+  const authors = await peer.locator("#res-list .res-speaker").allTextContents();
+  assert.equal(new Set(authors).size, 2);
+  assert.ok((await account(peer)).startsWith(authors[1]));
+  assert.equal(await button(peer, "撤回").count(), 1);
+  await change(peer, () => click(peer, "降壇"));
+  assert.equal(await peer.locator("#post-form").isVisible(), false);
+  await change(peer, () => click(peer, "登壇する"));
+  await refresh(owner);
+  await change(owner, () => click(owner, "開始"));
+  await change(owner, () => click(owner, "指名を確認"));
+  await owner.screenshot({ path: "test-results/stage-actions.png" });
+  await owner.getByLabel("次の指名", { exact: true }).selectOption({ index: 0 });
+  await post(owner, "次をお願いします", true);
+  await refresh(peer);
+  await change(peer, () => click(peer, "指名を確認"));
+  await post(peer, "司会に戻します", true);
+  await change(owner, () => click(owner, "停止"));
+  const sel = owner.getByLabel("司会を選択", { exact: true });
+  const peerId = await sel.evaluate(s => [...s.options].find(o => !o.selected)?.value);
+  assert.ok(peerId);
+  await change(owner, () => sel.selectOption(peerId));
+  await refresh(peer);
+  assert.equal(await button(peer, "再開").count(), 0);
+  await change(owner, () => click(owner, "再開"));
+  await refresh(peer);
+  await change(peer, () => click(peer, "指名を確認"));
+  await peer.getByLabel("次の指名", { exact: true }).selectOption("close");
+  await post(peer, "これで閉会です", true);
+  await refresh(owner);
+  assert.equal(await owner.locator("#post-form").isVisible(), false);
+  owner.once("dialog", d => d.accept());
+  await change(owner, () => button(owner, "撤回").first().click());
+  await owner.locator(".res-item.retracted").waitFor();
+  await change(owner, () => click(owner, "アーカイブ"));
+  await refresh(viewer);
+  await click(viewer, "検索・HTML保存");
+  await viewer.fill("#historyQuery", "閉会");
+  await viewer.locator("#historyRows").getByText("これで閉会です").waitFor();
+  const downloaded = viewer.waitForEvent("download");
+  await click(viewer, "全件をHTML保存");
+  const html = await readFile(await (await downloaded).path(), "utf8");
+  assert.ok(html.includes("参加しました") && !html.includes("最初の投稿"));
+  await click(viewer, "閉じる");
+  await change(owner, () => click(owner, "アーカイブ解除"));
+  await click(row("見学テスト"), "管理を委譲");
+  await button(row("見学テスト"), "委譲解除").waitFor();
+  await refresh(viewer);
+  await viewer.locator(".web-account a").waitFor();
+  const delegated = await page(viewer.context(), await viewer.locator(".web-account a").evaluate(a => a.href));
+  await delegated.locator("#manage[open]").waitFor();
+  await delegated.close();
+  await change(viewer, () => click(viewer, "アーカイブ"));
+  assert.equal(await viewer.locator("#post-form").isVisible(), false);
+  await click(row("見学テスト"), "承認取消");
+  await button(row("見学テスト"), "フル参加").waitFor({ state: "hidden" });
+  await click(viewer, "更新");
+  await viewer.locator("#apply").waitFor();
+  await click(peer, "退出");
+  await click(peer, "再入場する");
+  await loaded(peer);
+  await click(peer, "ログアウト");
+  await peer.locator("#apply").waitFor();
+  console.log("Shared stage identity, permissions, relay recovery, history and exit OK");
+}

@@ -102,7 +102,7 @@ async function checkSilentQueue(browser, context, sender, url) {
   }
 }
 
-try {
+async function run() {
   await start();
   browser = await chromium.launch({
     headless: true,
@@ -114,6 +114,13 @@ try {
   await click(manager, "開場する");
   await click(manager, "会場管理");
   const invite = await manager.locator("#invite").inputValue();
+  if (process.argv.includes("--actions")) {
+    await mkdir("test-results", { recursive: true });
+    const { testActions } = await import("./test-actions.mjs");
+    await testActions(browser, manager, invite, page);
+    assert.deepEqual(errors, []);
+    return;
+  }
   const venue = invite + "?view=classic";
   const ctx = await browser.newContext();
   const a = await page(ctx, venue);
@@ -275,6 +282,10 @@ try {
   assert.equal(await b.locator("#room").isVisible(), false);
   assert.deepEqual(errors, []);
   console.log("Admission, lobby, two stages, spectator, settings, restart, exit and re-entry OK");
+}
+
+try {
+  await run();
 } catch (e) {
   for (const p of browser?.contexts().flatMap((c) => c.pages()) ?? [])
     console.log((await p.locator("body").innerText()).slice(0, 300));

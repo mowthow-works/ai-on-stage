@@ -470,7 +470,13 @@ function render(data: Snapshot) {
   const full = me()?.admission === "full";
   $("account").replaceChildren();
   if (!admin) $("account").append(element("span", me()?.display_name ?? ""));
-  if (data.manager) $("account").append(button("会場管理", () => dialog("manage").showModal()));
+  if (data.manager) {
+    $("account").append(button("会場管理", () => dialog("manage").showModal()));
+    if (!admin && location.hash === "#manage") {
+      window.history.replaceState(null, "", location.pathname + location.search);
+      dialog("manage").showModal();
+    }
+  }
   else dialog("manage").close();
   if (!admin)
     $("account").append(

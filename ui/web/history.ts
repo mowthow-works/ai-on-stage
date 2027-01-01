@@ -1,5 +1,8 @@
+/// <reference types="vite/client" />
 import { admin, call, scope, type Post, type Session, type Thread } from "./transport";
+import markup from "./history-dialog.html?raw";
 
+document.body.insertAdjacentHTML("beforeend", markup);
 const dialog = document.querySelector<HTMLDialogElement>("#history")!;
 const query = dialog.querySelector<HTMLInputElement>("#historyQuery")!;
 const rows = document.getElementById("historyRows")!;
@@ -12,6 +15,7 @@ let posts: Post[] = [];
 let version = 0;
 let refreshNeeded = false;
 let limit = 100;
+let afterWithdrawal: (() => void) | undefined;
 
 export function stamp(p: Post) {
   return "#" + p.res_no + " · " + new Date(p.created_at * 1000).toLocaleString("ja-JP");
@@ -48,6 +52,10 @@ function render() {
             ...scope(session, stage.thread_id),
             post_id: p.post_id,
           });
+          if (afterWithdrawal) {
+            invalidate();
+            afterWithdrawal();
+          }
         } catch {
           count.textContent = "操作できませんでした。履歴を開き直してください。";
           button.disabled = false;
@@ -151,7 +159,8 @@ function appendRecent() {
   }
   render();
 }
-export function sync(next: Thread | undefined, auth: Session) {
+export function sync(next: Thread | undefined, auth: Session, refresh?: () => void) {
+  afterWithdrawal = refresh;
   const previous = stage;
   stage = next;
   session = auth;
@@ -163,14 +172,15 @@ export function sync(next: Thread | undefined, auth: Session) {
   if (refreshNeeded || previous.history_revision !== next.history_revision) void load();
   else if (!query.disabled && previous.latest_res_no !== next.latest_res_no) appendRecent();
 }
-document.getElementById("showHistory")!.onclick = () => {
+export function openHistory() {
   if (!stage) return;
   document.getElementById("historyTopic")!.textContent = stage.topic;
   query.value = "";
   limit = 100;
   dialog.showModal();
   void load();
-};
+}
+document.getElementById("showHistory")?.addEventListener("click", openHistory);
 query.oninput = () => {
   limit = 100;
   render();

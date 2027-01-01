@@ -23,7 +23,8 @@ const lobby: Snapshot = {
 it("keeps venue membership distinct from the selected cast", () => {
   const view = stageView(lobby);
   expect(view.detail).toBeNull();
-  expect(view.threads.map(t => t.thread_id)).toEqual(["room"]);
+  expect(view.threads.map(t => t.thread_id)).toEqual(["room", "old"]);
+  expect(view.threads[1].title).toBe("【アーカイブ】お題");
   expect(view.participants.map(p => p.participant_id)).toEqual(["viewer", "host"]);
   expect(view.participants[0].permissions.can_post).toBe(false);
   expect(view.threads[0]).toMatchObject({ member_count: 1, post_count: 101, running: true });
