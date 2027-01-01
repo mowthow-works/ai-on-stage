@@ -1,6 +1,7 @@
 # Rust / Tauri
 target/
 Cargo.lock
+!/Cargo.lock
 src-tauri/binaries/
 
 # Node / Vite

@@ -25,10 +25,10 @@ curl -fsS "http://127.0.0.1:$STAGE_PORT/health"
 - 初回は会場が空で閉場中。管理者は1人。長く固有のランダムなパスワードを秘密管理機能で保管し、
   シェル履歴、リポジトリ、スクリーンショットには残さない。環境変数は Docker 管理者から見える。
   `docker inspect` や `docker compose config` の出力を共有しない。
-- Web アセットを同梱。実行時は UID/GID 10001、書き込みは `/data`。同じボリュームを
+- Web アセットを同梱。実行時は UID/GID 10001、永続書き込みは `/data`。同じボリュームを
   複数のサーバーから開かない。SQLite のロックと永続化を保証するローカルディスクを用いる。
   音声キャッシュを含むのでディスクの余裕を確認する。通常運用で `down -v` を使わない。
-- 再起動ポリシーは `unless-stopped`。マイグレーション失敗時は再起動ループを止め、
+- 再起動ポリシーは `on-failure:3`。マイグレーション失敗時は停止を確認し、
   更新前のデータとイメージの組で復旧する。コンテナを複数に増やして負荷分散しない。
 
 ## 2. 前段 HTTPS を設定する
@@ -81,7 +81,15 @@ HTTPS で `/admin` にログインし、開場する。人間に招待 URL を�
 エラーログは試験用に抑制する。本番では URL や資格が残らないように秘匿処理を確認し、
 必要なエラー情報を制限付きで保存する。通知機能はアプリに含めない。
 
+### 起動失敗と認証情報の変更
+
+Compose は異常終了を最大3回再試行する。Docker デーモン再起動後は運用者が起動を確認する。障害時は `docker compose stop stage` で停止し、ログを確認する。パスワードを失った場合も既存コンテナのIDを確認し `docker stop <ID>` で停止できる。十分長いランダムな新パスワードを環境に設定し、同じプロジェクト名で `docker compose up -d --no-build --force-recreate` を実行する。管理セッションは再ログインが必要。ログは既定で10 MiB×3、SQLite 用の一時領域は64 MiBの tmpfs。負荷に合わせて運用者が調整する。
+
+依存は Cargo.lock と package-lock.json で固定する。ベースタグはセキュリティ更新を受けるため可変。配布時には検証済みイメージIDとアーカイブを保管し、同一成果物が必要な場合に使う。独自にベースを固定する場合は FROM にダイジェストを指定し、更新ごとに再検証する。
+
 ## 4. 更新前の停止バックアップ
+
+定期バックアップにも同じ手順を用いる。実環境のプロキシ設定、TLS鍵・証明書、環境設定と秘密情報は運用者の秘密管理先に別途保管し、復旧時に戻す。以下に含む nginx.example.conf はリポジトリの例のみ。
 
 会話を止め、利用者にメンテナンスを告知して前段を一時停止する。必要に応じて閉場する。
 次の例では新しい空の保管ディレクトリを作る。機密情報を含むため、暗号化した保管先を用いる。
@@ -94,6 +102,8 @@ backup=$(mktemp -d "$HOME/stage-backup.XXXXXXXX")
 cid=$(docker compose ps -q stage)
 test -n "$cid"
 image=$(docker inspect --format '{{.Image}}' "$cid")
+cp compose.yaml "$backup/"
+cp crates/stage-selfhost/ops/nginx.conf "$backup/nginx.example.conf"
 docker image save "$image" > "$backup/image.tar"
 printf '%s\n' "$image" > "$backup/image-id"
 git rev-parse HEAD > "$backup/revision"
@@ -101,7 +111,7 @@ docker compose stop stage
 test -z "$(docker compose ps --status running -q stage)"
 docker compose run --rm -T --no-deps --entrypoint tar stage -C /data -cf - . > "$backup/data.tar"
 tar -tf "$backup/data.tar" | grep -Fx ./stage.sqlite3
-(cd "$backup" && sha256sum image.tar data.tar image-id revision > SHA256SUMS)
+(cd "$backup" && sha256sum compose.yaml nginx.example.conf image.tar data.tar image-id revision > SHA256SUMS)
 printf 'Backup: %s\n' "$backup"
 ```
 

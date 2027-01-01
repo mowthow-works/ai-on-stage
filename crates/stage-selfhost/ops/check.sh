@@ -23,7 +23,8 @@ cleanup(){
   for project in "$COMPOSE_PROJECT_NAME" "${COMPOSE_PROJECT_NAME}restore"; do
     docker compose -p "$project" down -v || true
   done
-  rm -f "$RUN_DIR"/{image.yaml,cert.pem,key.pem}
+  docker image rm "${COMPOSE_PROJECT_NAME}restore-stage:latest" >/dev/null 2>&1 || true
+  rm -f "$RUN_DIR"/{image.yaml,restore.yaml,cert.pem,key.pem}
   rmdir "$RUN_DIR"
 }
 trap cleanup EXIT

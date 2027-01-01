@@ -8,10 +8,10 @@ RUN npm run build:web
 
 FROM rust:1.99-trixie AS builder
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY src-tauri src-tauri
-RUN cargo build --release -p stage-selfhost
+RUN cargo build --locked --release -p stage-selfhost
 
 FROM debian:trixie-slim
 RUN install -d -m 0700 -o 10001 -g 10001 /data

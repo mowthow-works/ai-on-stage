@@ -255,22 +255,28 @@ async def run():
         assert b'"operation":"login"' in logs
         assert all(x.encode() not in logs for x in sensitive)
         print("429 and log redaction OK", flush=True)
-        compose("stop", "stage")
-        backup = compose(
-            "run",
-            "--rm",
-            "-T",
-            "--no-deps",
-            "--entrypoint",
-            "tar",
-            "stage",
-            "-C",
-            "/data",
-            "-cf",
-            "-",
-            ".",
-        )
-        print("backup bytes", len(backup), flush=True)
+        assert execute("docker", "inspect", "-f", "{{.State.Health.Status}}", cid).strip() == b"healthy"
+        image = execute("docker", "inspect", "-f", "{{.Image}}", cid).decode().strip()
+        import tempfile
+        import shutil
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder)
+            shutil.copyfile("compose.yaml", dest / "compose.yaml")
+            shutil.copyfile("crates/stage-selfhost/ops/nginx.conf", dest / "nginx.example.conf")
+            (dest / "image-id").write_text(image)
+            with (dest / "image.tar").open("wb") as output:
+                subprocess.run(["docker", "image", "save", image], stdout=output, check=True)
+            compose("stop", "stage")
+            backup = compose("run", "--rm", "-T", "--no-deps", "--entrypoint", "tar",
+                             "stage", "-C", "/data", "-cf", "-", ".")
+            (dest / "data.tar").write_bytes(backup)
+            files = ["compose.yaml", "nginx.example.conf", "image-id", "image.tar", "data.tar"]
+            (dest / "SHA256SUMS").write_bytes(execute("sha256sum", *files, cwd=dest))
+            execute("sha256sum", "-c", "SHA256SUMS", cwd=dest)
+            execute("docker", "image", "load", "-i", str(dest / "image.tar"))
+            backup = (dest / "data.tar").read_bytes()
+            restored_config = (dest / "compose.yaml").read_bytes()
+            print("verified image and backup bytes", len(backup), flush=True)
         compose("up", "-d", "--force-recreate", "--no-build")
         await ready()
         assert (await human.post("/snapshot", json=scope)).status_code == 409
@@ -283,6 +289,11 @@ async def run():
         compose("stop", "stage")
         # Separate empty volume. Never overwrite the original.
         os.environ["COMPOSE_PROJECT_NAME"] += "restore"
+        tag = os.environ["COMPOSE_PROJECT_NAME"] + "-stage:latest"
+        execute("docker", "tag", image, tag)
+        config = root / "restore.yaml"
+        config.write_bytes(restored_config)
+        os.environ["COMPOSE_FILE"] = str(config)
         compose(
             "run",
             "--rm",
