@@ -1,8 +1,9 @@
 import type { StageReader } from "../src/platform/reader";
-import { call, changes, RequestError, snapshot, type Session } from "./transport";
+import { call, changes, RequestError, snapshot, type Session, type Snapshot } from "./transport";
 import { stageView } from "./stageView";
 import { mountActions } from "./actions";
 import { entrance, stopEffects } from "./entrance";
+import * as media from "./media";
 import "./reader.css";
 
 // Build-time replacement for the desktop entry point. Never forward IPC by name.
@@ -22,20 +23,55 @@ export const reader: StageReader = {
     location.hash = id ? "stage/" + id : "";
   },
 
-  async start(render) {
+  async start(render, speech) {
     const status = document.createElement("span");
     status.className = "pill";
     status.role = "status";
     const classic = document.createElement("a");
     classic.className = "btn-secondary";
-    classic.textContent = "音声を聴く";
-    classic.title = "音声再生を使う従来の舞台を開く";
+    classic.textContent = "従来画面";
+    const voice = document.createElement("select");
+    voice.id = "voice";
+    voice.className = "btn-secondary";
+    voice.setAttribute("aria-label", "音声モード");
+    voice.title = "本人音声が遅れた場合は chibi-tts を使用します。読み上げモデルは初回に外部から取得します。";
+    voice.add(new Option("本人音声優先", "original"));
+    voice.add(new Option("chibi-tts のみ", "chibi"));
+    voice.add(new Option("音声なし", "mute"));
+    const enable = document.createElement("button");
+    enable.className = "btn-secondary";
+    enable.id = "enableVoice";
+    enable.textContent = "音声を有効にする";
+    media.bind(voice, enable, () =>
+      Array.from(document.querySelectorAll<HTMLElement>("#stage-grid .stage-card[data-participant-id]"), card => ({
+        pid: card.dataset.participantId!,
+        img: card.querySelector<HTMLImageElement>(".stage-avatar img")!,
+        offline: card.dataset.visualState === "offline",
+      })),
+    );
+    media.onSpeechDisplay(speech);
+    let playback: { id: string; historyThrough: number; latest: number } | undefined;
+    function stopPlayback() {
+      playback = undefined;
+      media.reset();
+    }
+    function syncPlayback(data: Snapshot, auth: Session, id: string) {
+      const latest = data.stage?.latest_res_no ?? 0;
+      // First snapshot after navigation or reconnect is history. A refresh
+      // after a local action, however, can beat the SSE for that same post.
+      playback ??= { id, historyThrough: latest, latest };
+      media.sync(data, auth, id, playback.historyThrough);
+      for (const post of data.stage?.posts ?? []) {
+        if (!post.withdrawn && post.res_no > playback.latest) media.speak(post);
+      }
+      playback.latest = latest;
+    }
     const refresh = document.createElement("button");
     refresh.className = "btn-secondary";
     refresh.textContent = "更新";
     refresh.classList.add("reader-refresh");
     document.querySelector(".top-info")!.append(status);
-    document.querySelector(".top-actions")!.prepend(classic, refresh);
+    document.querySelector(".top-actions")!.prepend(voice, enable, classic, refresh);
 
     let active: AbortController | undefined;
     let session: Session | undefined;
@@ -48,6 +84,7 @@ export const reader: StageReader = {
 
     function reset() {
       stopEffects();
+      stopPlayback();
       actions.clear();
       panels.forEach(panel => panel.inert = false);
       active?.abort();
@@ -87,6 +124,7 @@ export const reader: StageReader = {
       const current = () => !signal.aborted && selected() === id;
       panels.forEach(panel => panel.inert = true);
       classic.href = location.pathname + "?view=classic" + location.hash;
+      if (playback?.id !== id) stopPlayback();
       status.textContent = "読み込み中";
       let resume = !session;
       while (current()) {
@@ -113,6 +151,7 @@ export const reader: StageReader = {
           if (!current()) return;
           render(stageView(data));
           actions.render(auth, data);
+          syncPlayback(data, auth, id);
           status.textContent = "接続中 • LIVE";
           document.body.classList.remove("reader-error");
           document.body.classList.add("reader-ready");
@@ -133,6 +172,8 @@ export const reader: StageReader = {
               render(stageView(data), true);
               continue;
             }
+            if (change.kind === "withdrawn" && change.thread_id === id && change.post)
+              media.cancelPost(change.post.post_id);
             const previous = data;
             if (change.kind === "posted" && thread && data.stage && change.thread_id === id &&
                 change.post.res_no === data.stage.latest_res_no + 1) {
@@ -147,6 +188,7 @@ export const reader: StageReader = {
             }
             render(stageView(data));
             actions.render(auth, data);
+            syncPlayback(data, auth, id);
             if (!id && previous.members !== data.members) {
               const newcomer = data.members.find(m => m.online && !m.exited &&
                 !previous.members.some(old => old.participant_id === m.participant_id && !old.exited));
@@ -156,6 +198,7 @@ export const reader: StageReader = {
         } catch (e) {
           if (!current()) return;
           stopEffects();
+          stopPlayback();
           arrival = false;
           if (e instanceof RequestError && id && [400, 404].includes(e.status)) return reader.select("");
           if (e instanceof Error && e.message === "reset") continue;

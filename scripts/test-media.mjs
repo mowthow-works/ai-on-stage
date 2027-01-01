@@ -17,10 +17,11 @@ function wav(ms, silent = false, emotion = "neutral") {
     if (!silent && i % 24000 < 14000) b.writeInt16LE(Math.round(Math.sin(i * 0.04) * 5200), i);
   return { wav_base64: b.toString("base64"), emotion };
 }
-const speechSelector = ".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text";
+const speechSelector = ".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text, #stage-subtitle:not(.hidden) #stage-subtitle-text";
 const speech = (page) => page.locator(speechSelector);
 
-export async function testMedia(manager, pages, base, first, otherStage) {
+export async function testMedia(manager, pages, base, first, otherStage, shared = false) {
+  const items = shared ? "#res-list" : "#items";
   const owner = async (action, args = {}) => {
     const r = await manager.request.post(base + "/admin", {
       data: { action, ...args },
@@ -64,22 +65,22 @@ export async function testMedia(manager, pages, base, first, otherStage) {
   const thread_id = first.split("#stage/")[1];
   await ai("join_thread", { thread_id });
   for (const [i, p] of pages.entries()) {
-    await p.locator('.actor img[src^="blob:"]').waitFor();
-    await p.locator("#custom").click();
+    await p.locator(':is(.actor,.stage-card) img[src^="blob:"]').waitFor();
+    if (!shared) await p.locator("#custom").click();
     await p.locator("#enableVoice").click();
-    await p.locator("#settings button.primary").click();
+    if (!shared) await p.locator("#settings button.primary").click();
     await p.evaluate(() => {
       window.starts = [];
       window.audioSlots = [];
       window.speechChanges = [];
       let last = null;
       new MutationObserver(() => {
-        const text = document.querySelector(".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text")
+        const text = document.querySelector(".char-bubble:not(.hidden) .char-bubble-text, #subtitle:not(.hidden) #subtitle-text, #stage-subtitle:not(.hidden) #stage-subtitle-text")
           ?.textContent ?? null;
         if (last === text) return;
         last = text;
         window.speechChanges.push({ text, audioTime: window.stageAudioContext?.currentTime });
-      }).observe(document.querySelector("#stage"), {
+      }).observe(document.querySelector("#stage, #stage-pane"), {
         subtree: true,
         attributes: true,
         attributeFilter: ["class"],
@@ -106,9 +107,9 @@ export async function testMedia(manager, pages, base, first, otherStage) {
         return orig.call(this, when, offset);
       };
       new MutationObserver(() => {
-        const img = document.querySelector('.actor img[src^="blob:"]');
+        const img = document.querySelector(':is(.actor,.stage-card) img[src^="blob:"]');
         if (img) window.mouths.push([img.dataset.mouth, img.src]);
-      }).observe(document.querySelector("#actors"), {
+      }).observe(document.querySelector("#actors, #stage-grid"), {
         subtree: true,
         attributes: true,
         attributeFilter: ["src"],
@@ -156,7 +157,7 @@ export async function testMedia(manager, pages, base, first, otherStage) {
   for (const p of pages) {
     await p.waitForFunction(() => window.stops.length > 0);
     assert.ok(await p.evaluate(() => window.stops[0] - window.starts[2] < 2300));
-    await p.locator("#items").getByText("（撤回済み）").waitFor();
+    await p.locator(items).getByText(shared ? "取消済" : "（撤回済み）").waitFor();
     await speech(p).waitFor({ state: "hidden" });
   }
 
@@ -171,7 +172,7 @@ export async function testMedia(manager, pages, base, first, otherStage) {
   }));
   const queued = await ai("post", { thread_id, body: "長い発話の途中に到着した投稿" });
   for (const p of pages) {
-    await p.locator("#items").getByText("長い発話の途中に到着した投稿").waitFor();
+    await p.locator(items).getByText("長い発話の途中に到着した投稿").waitFor();
     assert.equal(await speech(p).textContent(), long);
   }
   await ai("retract_post", { thread_id, post_id: queued.post_id });
@@ -194,17 +195,17 @@ export async function testMedia(manager, pages, base, first, otherStage) {
     assert.ok(changes[firstDisplay + 1].audioTime >= slots[7].end - 0.025, "no display gap between WAV segments");
     aligns(nextDisplay.audioTime, slots[8].start, "next bubble aligns to audio start");
     aligns(changes.at(-1).audioTime, slots[8].end, "bubble clears at end");
-    await p.locator("#custom").click();
+    if (!shared) await p.locator("#custom").click();
     await p.locator("#voice").selectOption("mute");
-    await p.locator("#settings button.primary").click();
+    if (!shared) await p.locator("#settings button.primary").click();
   }));
   for (let i = 0; i < 2; i++) assert.ok(Math.abs(times[0][i] - times[1][i]) < 200);
   if (process.env.STAGE_TEST_TTS === "1") {
     const p = pages[0];
     const mode = async (name) => {
-      await p.locator("#custom").click();
+      if (!shared) await p.locator("#custom").click();
       await p.locator("#voice").selectOption(name);
-      await p.locator("#settings button.primary").click();
+      if (!shared) await p.locator("#settings button.primary").click();
     };
     p.on("console", (msg) => {
       if (/Content Security Policy|Refused to|blocked by/i.test(msg.text()))
@@ -243,7 +244,7 @@ export async function testMedia(manager, pages, base, first, otherStage) {
     assert.ok(await p.evaluate(() => window.tts[0]?.audible), "cold chibi synthesis failed");
     assert.deepEqual(await p.evaluate(() => window.ttsInputs), [normalText, "次のお話です。"]);
     await p.waitForFunction(() => window.speechChanges.some((change) => change.text === "次のお話です。"));
-    await p.locator("#items").getByText(normalBody, { exact: true }).waitFor();
+    await p.locator(items).getByText(normalBody, { exact: true }).waitFor();
 
     await mode("original");
     await p.route("**/media/*", async (route) => {
@@ -261,7 +262,7 @@ export async function testMedia(manager, pages, base, first, otherStage) {
     assert.ok(results[1].audible && results[2].audible && results[2].duration !== 3);
     assert.deepEqual(await p.evaluate(() => window.ttsInputs), [normalText, "次のお話です。", fallbackText]);
     await p.waitForFunction((body) => window.speechChanges.some((change) => change.text === body), fallbackBody);
-    await p.locator("#items").getByText(fallbackBody, { exact: true }).waitFor();
+    await p.locator(items).getByText(fallbackBody, { exact: true }).waitFor();
 
     const originalBody = "[serious] 本人音声";
     const originalWav = wav(2400, false, "serious");
@@ -273,7 +274,7 @@ export async function testMedia(manager, pages, base, first, otherStage) {
     assert.deepEqual(await wavResponse.body(), Buffer.from(originalWav.wav_base64, "base64"));
     await speech(p).filter({ hasText: originalBody }).waitFor();
     await p.waitForFunction((pid) => {
-      const actor = [...document.querySelectorAll(".actor")].find((card) => card.dataset.pid === pid);
+      const actor = [...document.querySelectorAll(".actor, .stage-card")].find((card) => (card.dataset.pid ?? card.dataset.participantId) === pid);
       const img = actor?.querySelector("img");
       if (!img?.complete || !img.naturalWidth) return false;
       const canvas = document.createElement("canvas");
@@ -308,10 +309,32 @@ export async function testMedia(manager, pages, base, first, otherStage) {
     console.log("Tag-free chibi and delayed WAV fallback, raw history, original WAV and expression OK");
     await mode("mute");
   }
+  if (shared) {
+    const p = pages[0];
+    const starts = () => p.evaluate(() => window.starts.length);
+    const beforeMute = await starts();
+    await post("無音でも吹き出し", 650);
+    await speech(p).filter({ hasText: "無音でも吹き出し" }).waitFor();
+    await speech(p).waitFor({ state: "hidden" });
+    assert.equal(await starts(), beforeMute);
+    await p.selectOption("#voice", "original");
+    await post("移動したら停止", 4500);
+    await speech(p).filter({ hasText: "移動したら停止" }).waitFor();
+    const stops = await p.evaluate(() => window.stops.length);
+    const select = title => p.locator(".thread-item").filter({ hasText: title }).click();
+    await select("旅の話");
+    await p.waitForFunction(n => window.stops.length > n, stops);
+    await speech(p).waitFor({ state: "hidden" });
+    await select("音楽の話");
+    await p.locator(items).getByText("移動したら停止").waitFor();
+    assert.equal(await starts(), beforeMute + 1);
+    await p.selectOption("#voice", "mute");
+    console.log("Muted text, switch cancellation and no replay OK");
+  }
   // Exercise history beyond the initial 100-post stage snapshot.
   for (let i = 1; i <= 101; i++) await ai("post", { thread_id, body: "history-row-" + i });
   await Promise.all(
-    pages.map((p) => p.locator("#items").getByText("history-row-101", { exact: true }).waitFor()),
+    pages.map((p) => p.locator(items).getByText("history-row-101", { exact: true }).waitFor()),
   );
 
   // Stop a separate thread during a long source, keeping the first thread available
@@ -319,9 +342,9 @@ export async function testMedia(manager, pages, base, first, otherStage) {
   const stopThread = otherStage.url().split("#stage/")[1];
   await ai("join_thread", { thread_id: stopThread });
   const click = (name) => otherStage.getByRole("button", { name, exact: true }).click();
-  await otherStage.locator("#custom").click();
+  if (!shared) await otherStage.locator("#custom").click();
   await otherStage.locator("#enableVoice").click();
-  await otherStage.locator("#settings button.primary").click();
+  if (!shared) await otherStage.locator("#settings button.primary").click();
   await otherStage.evaluate(() => {
     window.stopCalls = 0;
     const stop = AudioBufferSourceNode.prototype.stop;
@@ -335,7 +358,7 @@ export async function testMedia(manager, pages, base, first, otherStage) {
   await ai("post", { thread_id: stopThread, body: "停止で表示を終了", audio_segments: [wav(6000)] });
   await speech(otherStage).filter({ hasText: "停止で表示を終了" }).waitFor();
   await click("停止");
-  await otherStage.locator("#presence").filter({ hasText: "停止中" }).waitFor();
+  if (!shared) await otherStage.locator("#presence").filter({ hasText: "停止中" }).waitFor();
   await speech(otherStage).waitFor({ state: "hidden" });
   assert.ok(await otherStage.evaluate(() => window.stopCalls > 0));
   console.log("Long WAV, multi-segment display, queued post, withdrawal and relay stop OK");

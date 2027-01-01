@@ -9240,7 +9240,7 @@ function renderReaderView({ participants, threads, detail }: import("./platform/
   if (switched) {
     state.logDrawer.autoFollow = true;
     const scene = detail ? extractLatestThreadScene(detail) : DEFAULT_SCENE_STATE;
-    state.liveScene = { ...scene, log_layout: { ...scene.log_layout, open: !!detail } };
+    state.liveScene = { ...scene, speech_display_mode: "bubble", log_layout: { ...scene.log_layout, open: !!detail } };
     void applySceneVisual(state.liveScene);
   }
   renderThreadList();
@@ -9271,7 +9271,16 @@ async function bootstrap(): Promise<void> {
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") setImmersiveMode(false);
     });
-    return reader.start(renderReaderView);
+    return reader.start(renderReaderView, (post, speaking) => {
+      if (!post) {
+        state.activeSpeechDisplay = null;
+        renderSpeechDisplay();
+        return;
+      }
+      const speaker = state.participants.find(p => p.participant_id === post.participant_id);
+      setLiveSpeechDisplay(post.post_id, post.participant_id, post.display_name,
+        speaker?.manifest.accent_color ?? "", post.body, speaking);
+    });
   }
   bindEvents();
   await subscribeTauriEvents();

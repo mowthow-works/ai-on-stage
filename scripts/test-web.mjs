@@ -146,6 +146,21 @@ async function run() {
   const b = await page(ctx, venue);
   const second = await create(b, "旅の話");
   assert.notEqual(first, second);
+  if (process.argv.includes("--media")) {
+    const shared = url => url.replace("?view=classic", "?view=stage");
+    await a.goto(shared(first));
+    await b.goto(shared(second));
+    const viewer = await page(await browser.newContext(), invite);
+    await viewer.fill("[name=display_name]", "音声見学");
+    await click(viewer, "参加を申請");
+    await manager.locator("#requests article").filter({ hasText: "音声見学" }).getByText("見学のみ").click();
+    await viewer.locator(".thread-item").filter({ hasText: "音楽の話" }).click();
+    await viewer.waitForURL(shared(first));
+    const { testMedia } = await import("./test-media.mjs");
+    await testMedia(manager, [a, viewer], base, first, b, true);
+    assert.deepEqual(errors, []);
+    return;
+  }
   await checkSilentQueue(browser, ctx, b, second);
   // Start the existing two-stage checks with the second stage's queue cleared.
   await b.reload();
@@ -189,7 +204,7 @@ async function run() {
 +  await observer.locator("#res-list").getByText("ジャズが好きです").waitFor();
   assert.equal(await observer.locator("#sidebar.collapsed").count(), 1);
   await observer.setViewportSize({ width: 1280, height: 720 });
-  await observer.getByRole("link", { name: "音声を聴く" }).click();
+  await observer.getByRole("link", { name: "従来画面" }).click();
   await observer.locator("#items").getByText("ジャズが好きです").waitFor();
   assert.equal(await observer.locator("#compose").isVisible(), false);
   assert.equal(await observer.locator(".actor").count(), 1);

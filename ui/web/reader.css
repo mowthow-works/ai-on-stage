@@ -10,7 +10,7 @@ body.reader-error .top-info > :not([role=status]) { display: none !important; }
 #participant-list button, .voice-chip, .stage-card-voice, .stage-voice-wave,
 #participant-connection-status, #invite-empty-state, #bulk-leave-sidebar-area,
 #stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
-.top-actions > button[id]:not(#btn-back-to-lobby, #btn-toggle-log, #btn-toggle-immersive),
+.top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-toggle-log, #btn-toggle-immersive),
 #create-thread-form[hidden], #post-form[hidden], #btn-export-html:disabled,
 #relay-advanced-details, .create-thread-sub-row, #relay-ready-hint, .human-turn-actions,
 .stop-banner-actions, .lobby-open-history-btn,
@@ -63,3 +63,5 @@ body.immersive-mode .web-controls { display: none; }
     z-index: 31;
   }
 }
+
+.top-actions #enableVoice[hidden] { display: none !important; }

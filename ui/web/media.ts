@@ -1,10 +1,10 @@
 import { scope, send, type Post, type Session, type Snapshot, type StagePost } from "./transport";
 import { computeLipSyncEnvelope } from "../src/audio/envelope";
 
-const mode = document.querySelector<HTMLSelectElement>("#voice")!;
-const enable = document.querySelector<HTMLButtonElement>("#enableVoice")!;
-mode.value = sessionStorage.getItem("voice") ?? "original";
-enable.hidden = mode.value === "mute";
+type Avatar = { pid: string; img: HTMLImageElement; offline: boolean };
+let avatars: () => Avatar[];
+let mode: HTMLSelectElement;
+let enable: HTMLButtonElement;
 let ctx: AudioContext | undefined, worker: Worker | undefined, current: Snapshot | undefined;
 let controller = new AbortController();
 const urls = new Map<string, string>();
@@ -116,26 +116,33 @@ function clearAudio() {
   worker = undefined;
   paint();
 }
-mode.onchange = () => {
-  sessionStorage.setItem("voice", mode.value);
+export function bind(select: HTMLSelectElement, button: HTMLButtonElement, targets: () => Avatar[]) {
+  mode = select;
+  enable = button;
+  avatars = targets;
+  mode.value = sessionStorage.getItem("voice") ?? "original";
   enable.hidden = mode.value === "mute";
-  clearAudio();
-};
-enable.onclick = async () => {
-  try {
-    if (!ctx) {
-      ctx = new AudioContext();
-      ctx.onstatechange = () => {
-        readNext();
-        paint();
-      };
+  mode.onchange = () => {
+    sessionStorage.setItem("voice", mode.value);
+    enable.hidden = mode.value === "mute";
+    clearAudio();
+  };
+  enable.onclick = async () => {
+    try {
+      if (!ctx) {
+        ctx = new AudioContext();
+        ctx.onstatechange = () => {
+          readNext();
+          paint();
+        };
+      }
+      await ctx.resume();
+      enable.textContent = "音声は有効です";
+    } catch {
+      enable.textContent = "音声を再試行";
     }
-    await ctx.resume();
-    enable.textContent = "音声は有効です";
-  } catch {
-    enable.textContent = "音声を再試行";
-  }
-};
+  };
+}
 export function cancelPost(id: string) {
   textQueue.delete(id);
   wavInProgress.delete(id);
@@ -168,12 +175,12 @@ export function reset() {
 function paint() {
   cancelAnimationFrame(frame);
   const time = ctx?.currentTime ?? 0;
-  for (const card of document.querySelectorAll<HTMLElement>(".actor[data-pid]")) {
-    const img = card.querySelector("img")!;
+  for (const { pid, img, offline } of avatars()) {
+    img.dataset.default ??= img.src;
     let emotion = "neutral",
       mouth = "closed";
     for (const v of playing.values()) {
-      if (v.pid !== card.dataset.pid || time < v.time) continue;
+      if (v.pid !== pid || time < v.time || time >= v.end) continue;
       emotion = v.emotion;
       const level = v.levels[Math.floor((time - v.time) * 50)] ?? 0;
       mouth = level > 0.52 ? "open" : level > 0.1 ? "half" : "closed";
@@ -181,10 +188,10 @@ function paint() {
     const find = (e: string, m: string) =>
       urls.get(
         current?.avatars.find(
-          (a) => a.participant_id === card.dataset.pid && a.emotion === e && a.mouth === m,
+          (a) => a.participant_id === pid && a.emotion === e && a.mouth === m,
         )?.id ?? "",
       );
-    const src = card.classList.contains("offline")
+    const src = offline
       ? img.dataset.default!
       : find(emotion, mouth) ||
         find("neutral", mouth) ||
@@ -359,7 +366,7 @@ async function schedule(
   }
   if (!audible) queueText(p);
 }
-export function sync(data: Snapshot, auth: Session, thread: string) {
+export function sync(data: Snapshot, auth: Session, thread: string, historyThrough = 0) {
   current = data;
   const body = scope(auth, thread);
   const signal = controller.signal;
@@ -410,6 +417,7 @@ export function sync(data: Snapshot, auth: Session, thread: string) {
     if (clip.post_id && (!p || scheduled.has(clip.post_id))) continue;
     const start = clip.start - data.offset;
     if (p) {
+      if (p.res_no <= historyThrough) continue;
       if (start < Date.now() - 300) continue;
       scheduled.add(p.post_id);
     }

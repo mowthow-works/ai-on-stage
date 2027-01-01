@@ -14,6 +14,11 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 const input = (id: string) => $<HTMLInputElement>(id);
 const dialog = (id: string) => $<HTMLDialogElement>(id);
 const form = (id: string) => $<HTMLFormElement>(id);
+media.bind($("voice"), $("enableVoice"), () =>
+  Array.from(document.querySelectorAll<HTMLElement>(".actor[data-pid]"), card => ({
+    pid: card.dataset.pid!, img: card.querySelector("img")!, offline: card.classList.contains("offline"),
+  })),
+);
 const invite = location.pathname.split("/").pop()!;
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 let auth: Session | undefined;
