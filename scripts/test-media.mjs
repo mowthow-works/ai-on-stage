@@ -137,6 +137,51 @@ export async function testMedia(manager, pages, base, first) {
     await p.locator("#settings button.primary").click();
   }
   for (let i = 0; i < 2; i++) assert.ok(Math.abs(times[0][i] - times[1][i]) < 200);
+  if (process.env.STAGE_TEST_TTS === "1") {
+    const p = pages[0];
+    const mode = async (name) => {
+      await p.locator("#custom").click();
+      await p.locator("#voice").selectOption(name);
+      await p.locator("#settings button.primary").click();
+    };
+    p.on("console", (msg) => {
+      if (/Content Security Policy|Refused to|blocked by/i.test(msg.text()))
+        console.log("TTS policy", msg.text().slice(0, 160));
+    });
+    p.on("requestfailed", (r) => {
+      if (new URL(r.url()).origin !== base) console.log("TTS model failed", new URL(r.url()).hostname);
+    });
+    await p.evaluate(() => {
+      window.tts = [];
+      const start = AudioBufferSourceNode.prototype.start;
+      AudioBufferSourceNode.prototype.start = function (...args) {
+        window.tts.push({
+          duration: this.buffer.duration,
+          audible: this.buffer.getChannelData(0).some((x) => Math.abs(x) > 0.001),
+        });
+        return start.apply(this, args);
+      };
+    });
+    await mode("chibi");
+    await ai("post", { thread_id, body: "こんにちは。" });
+    await ai("post", { thread_id, body: "次のお話です。" });
+    await p.waitForFunction(() => window.tts.length >= 2 || document.querySelector("#enableVoice").textContent.includes("できません"), null, { timeout: 30000 });
+    assert.ok(await p.evaluate(() => window.tts[0]?.audible), "cold chibi synthesis failed");
+    await mode("original");
+    await p.route("**/media/*", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 1350));
+      await route.continue().catch(() => {});
+    });
+    await post("読み上げの確認です。", 3000);
+    await p.waitForFunction(() => window.tts.length >= 3, null, { timeout: 30000 });
+    await p.unroute("**/media/*");
+    await p.waitForTimeout(3300);
+    const results = await p.evaluate(() => window.tts);
+    assert.equal(results.length, 3);
+    assert.ok(results[1].audible && results[2].audible && results[2].duration !== 3);
+    console.log("Cold chibi and delayed WAV fallback", results);
+    await mode("mute");
+  }
   // Exercise history beyond the initial 100-post stage snapshot.
   for (let i = 1; i <= 101; i++) await ai("post", { thread_id, body: "history-row-" + i });
   await Promise.all(

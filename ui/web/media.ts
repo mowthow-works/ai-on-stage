@@ -17,12 +17,16 @@ const playing = new Map<
 >();
 let frame = 0;
 let reading: Post | undefined;
+const speechQueue: Post[] = [];
+let speaking: AudioBufferSourceNode | undefined;
 function clearAudio() {
   for (const node of playing.keys()) node.stop();
   playing.clear();
   for (const b of buffers.values()) b.cancel.abort();
   buffers.clear();
   reading = undefined;
+  speaking = undefined;
+  speechQueue.length = 0;
   worker?.terminate();
   worker = undefined;
   paint();
@@ -42,7 +46,12 @@ enable.onclick = async () => {
   }
 };
 export function cancelPost(id: string) {
-  if (reading?.post_id === id) reading = undefined;
+  const index = speechQueue.findIndex((p) => p.post_id === id);
+  if (index >= 0) speechQueue.splice(index, 1);
+  if (reading?.post_id === id) {
+    reading = undefined;
+    readNext();
+  }
   for (const [node, v] of playing)
     if (v.post === id) {
       node.stop();
@@ -111,22 +120,43 @@ function play(post: string, pid: string, buffer: AudioBuffer, time: number, emot
   node.onended = () => {
     playing.delete(node);
     node.disconnect();
+    if (speaking === node) {
+      speaking = undefined;
+      readNext();
+    }
     paint();
   };
   node.start(Math.max(time, c.currentTime), Math.max(0, c.currentTime - time));
   paint();
+  return node;
 }
 function synth(p: Post) {
   if (!ctx || mode.value === "mute" || p.withdrawn) return;
+  if (reading?.post_id === p.post_id || speechQueue.some((q) => q.post_id === p.post_id)) return;
+  speechQueue.push(p);
+  readNext();
+}
+function readNext() {
+  if (reading || speaking || !ctx) return;
+  const p = speechQueue.shift();
+  if (!p) return;
   reading = p;
   if (!worker) {
     worker = new Worker(new URL("../src/audio/tts.worker.ts", import.meta.url), { type: "module" });
+    const active = worker;
     worker.onerror = () => {
+      if (active !== worker) return;
+      worker.terminate();
+      worker = undefined;
+      reading = undefined;
+      speechQueue.length = 0;
       enable.textContent = "読み上げを利用できません";
     };
     worker.onmessage = ({ data }) => {
-      if (!reading || data.speechId !== reading.post_id) return;
+      if (active !== worker || !reading || data.speechId !== reading.post_id) return;
       if (data.type === "error") {
+        reading = undefined;
+        readNext();
         enable.textContent = "読み上げを利用できません";
         return;
       }
@@ -135,8 +165,9 @@ function synth(p: Post) {
       b.getChannelData(0).set(data.audio);
       const at = current?.playback.find((x) => x.post_id === reading!.post_id)?.start;
       const delay = at ? Math.max(0, at - current!.offset - Date.now()) : 0;
-      play(reading.post_id, reading.participant_id, b, ctx!.currentTime + delay / 1000, "neutral");
+      speaking = play(reading.post_id, reading.participant_id, b, ctx!.currentTime + delay / 1000, "neutral");
       reading = undefined;
+      readNext();
     };
   }
   worker.postMessage({ type: "synthesize", speechId: p.post_id, text: p.body, voiceId: "mio" });
@@ -226,7 +257,13 @@ export function sync(data: Snapshot, auth: Session, thread: string) {
     clearAudio();
     return;
   }
-  if (reading && (!valid(reading.post_id) || data.stage?.state === "stopped")) reading = undefined;
+  const stopped = data.stage?.state === "stopped";
+  for (let i = speechQueue.length - 1; i >= 0; --i)
+    if (stopped || !valid(speechQueue[i].post_id)) speechQueue.splice(i, 1);
+  if (reading && (stopped || !valid(reading.post_id))) {
+    reading = undefined;
+    readNext();
+  }
   for (const [node, v] of playing)
     if (!valid(v.post) || data.stage?.state === "stopped") {
       node.stop();

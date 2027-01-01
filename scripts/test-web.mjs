@@ -147,10 +147,25 @@ try {
   assert.equal(await a.locator(".actor").count(), 1);
   const { testMedia } = await import("./test-media.mjs");
   await testMedia(manager, [a, observer], base, first);
+  const testVoice = process.env.STAGE_TEST_TTS === "1";
+  async function voiceMode(value) {
+    await a.locator("#custom").click();
+    await a.locator("#voice").selectOption(value);
+    await a.locator("#settings button.primary").click();
+  }
+  if (testVoice) await voiceMode("chibi");
   await stop();
   await Promise.all([a, b].map((p) => p.getByText("再接続中…").waitFor()));
   await start();
   await Promise.all([a, b].map((p) => p.getByText("接続中 • LIVE").waitFor()));
+  if (testVoice) {
+    assert.equal(await a.evaluate(() => window.tts.length), 3);
+    await post(a, "再接続後の音声です。");
+    await a.waitForFunction(() => window.tts.length >= 4, null, { timeout: 30000 });
+    assert.deepEqual(await a.evaluate(() => window.tts.slice(3).map((v) => v.audible)), [true]);
+    await voiceMode("mute");
+    console.log("Reconnected voice OK");
+  }
   await post(b, "復旧しました");
   await post(a, "<script>alert(1)</script>");
   await post(a, "撤回テスト");
