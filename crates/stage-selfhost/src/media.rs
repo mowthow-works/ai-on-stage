@@ -123,6 +123,7 @@ impl Venue<'_> {
         if !r.participant_id.is_empty() && r.participant_id != p {
             return Err(Forbidden);
         }
+        let plain = r.audio_segments.is_none() && r.turn_id.is_empty();
         let pending:Option<(String,String)>=self.db.query_row(
             "SELECT id,pending FROM playback WHERE venue_id=? AND thread_id=? AND pending IS NOT NULL",
             params![self.id,r.thread_id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
@@ -136,9 +137,15 @@ impl Venue<'_> {
             {
                 return Ok(Some(json!({"pending":true,"audio_id":id})));
             }
-            return Err(Conflict);
+            if !plain
+                || (old["participant_id"] == p
+                    && r.idempotency_key.is_some()
+                    && old["idempotency_key"] == json!(r.idempotency_key))
+            {
+                return Err(Conflict);
+            }
         }
-        if r.audio_segments.is_none() && r.turn_id.is_empty() {
+        if plain {
             return Ok(None);
         }
         let end: Option<i64> = self.db.query_row(
@@ -153,6 +160,13 @@ impl Venue<'_> {
             Some(raw) => audio(raw)?,
             None => (vec![], "[]".into(), 0),
         };
+        // Acceptance ends the response deadline. Keep the turn for promotion and cancellation.
+        if !r.turn_id.is_empty() {
+            self.db.execute(
+                "UPDATE turns SET deadline=NULL WHERE turn_id=?",
+                [&r.turn_id],
+            )?;
+        }
         let id = Uuid::new_v4().to_string();
         let pending = json!({"action":"post","participant_id":p,"thread_id":r.thread_id,"turn_id":r.turn_id,
             "relay_action":r.relay_action,"next_speaker":r.next_speaker,"body":r.body,"idempotency_key":r.idempotency_key});

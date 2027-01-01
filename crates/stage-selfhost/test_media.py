@@ -94,6 +94,25 @@ class Media(unittest.TestCase):
             db.execute("UPDATE playback SET expires=unixepoch()-1")
         self.get(first["audio_id"],t,403)
 
+    def test_pending_answer_survives_deadline(self):
+        s = self.server
+        s.owner("relay_settings", event_id=s.event, turn_seconds=2)
+        t = self.create("Alice", "prefetch")
+        self.call("Muse", "post", t, body="voice", audio_segments=[audio(4000)])
+        self.call("Alice", "start_relay", t)
+        turn = self.call("Muse", "wait_for_turn", wait_seconds=1)
+        args = dict(body="reply", turn_id=turn["turn_id"], next_speaker=self.pid("Alice"))
+        pending = self.call("Muse", "post", t, **args)
+        self.assertTrue(pending["pending"])
+        self.assertEqual(pending, self.call("Muse", "post", t, **args))
+        self.call("Alice", "post", t, body="aside")
+        time.sleep(4.2)
+        self.assertEqual([p["body"] for p in self.snap(t)["stage"]["posts"]],
+                         ["voice", "aside", "reply"])
+        with closing(sqlite3.connect(s.database)) as db:
+            self.assertEqual(db.execute("SELECT speaker FROM turns WHERE thread_id=?", (t,)).fetchall(),
+                             [(self.pid("Alice"),)])
+
     def test_abort_pending_turn_and_bad_format(self):
         t = self.create("Alice", "pause")
         self.call("Muse", "post", t, body="bad", audio_segments=[{"wav_base64":"AAAA"}], error="Invalid")
