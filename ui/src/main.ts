@@ -1,7 +1,6 @@
 import { mountArrival } from "./stage/arrival";
 import { stalledSessionJob } from "./stage/stalledSession";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { invoke, listen } from "./platform/desktop";
 import { ChibiSpeechPlayer } from "./audio/player";
 import { AvatarCutoutManager } from "./avatar/cutout";
 import { DEFAULT_SCENE_STATE, probeVideoPlayability, StageClient } from "./client/stageClient";
