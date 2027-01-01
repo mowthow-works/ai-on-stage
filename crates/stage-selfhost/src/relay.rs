@@ -517,7 +517,8 @@ impl Venue<'_> {
                     return Err(Forbidden);
                 }
                 self.db.execute(
-                    "UPDATE threads SET moderator=? WHERE venue_id=? AND id=?",
+                    // UPDATE OF triggers would otherwise publish a spurious state transition.
+                    "UPDATE threads SET moderator=?1 WHERE venue_id=?2 AND id=?3 AND moderator<>?1",
                     params![r.moderator_id, self.id, t.id],
                 )?;
             }

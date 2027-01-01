@@ -127,6 +127,24 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.call("Guest", "read_thread", a)["state"], "closed")
         self.assertEqual(self.call("Guest", "read_thread", b)["latest_res_no"], 2)
 
+    def test_same_moderator_is_silent(self):
+        t = self.create("Alice", "moderator")
+        def counters():
+            with closing(sqlite3.connect(self.server.database)) as db:
+                return db.execute("SELECT venue_seq, (SELECT count(*) FROM thread_log WHERE thread_id=?) "
+                                  "FROM admission_settings", (t,)).fetchone()
+        for state in ("ready", "stopped"):
+            if state == "stopped":
+                self.call("Alice", "start_relay", t)
+                self.call("Alice", "stop_relay", t)
+            before = counters()
+            self.call("Bob", "assign_moderator", t, moderator_id=self.pid("Muse"), error="Forbidden")
+            result = self.call("Alice", "assign_moderator", t, moderator_id=self.pid("Muse"))
+            self.assertEqual(result["state"], state)
+            self.assertEqual(counters(), before)
+        self.call("Alice", "assign_moderator", t, moderator_id=self.pid("Alice"))
+        self.assertEqual(counters(), (before[0]+1, before[1]+1))
+
     def test_creator_recovery_and_history(self):
         t = self.create("Muse", "司会の交代", "Alice")
         self.call("Bob", "join_thread", t)
