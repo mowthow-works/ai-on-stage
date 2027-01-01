@@ -48,7 +48,8 @@ impl Subscription {
         self.access(v)?;
         v.db.query_row(
             "SELECT mime,substr(data,?1,65536) FROM sprites
-            WHERE id=?2 AND venue_id=?3 AND event_id=?4
+            JOIN event_members USING(venue_id,event_id,participant_id)
+            WHERE admission IN ('full','observer') AND id=?2 AND venue_id=?3 AND event_id=?4
             UNION ALL SELECT 'application/octet-stream',substr(data,?1,65536) FROM active_playback
             WHERE id=?2 AND venue_id=?3 AND event_id=?4 AND thread_id=?5 AND expires>?6",
             params![offset + 1, id, v.id, v.event, self.req.thread_id, v.now],

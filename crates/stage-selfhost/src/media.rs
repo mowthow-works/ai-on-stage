@@ -283,7 +283,9 @@ impl Venue<'_> {
     }
     pub fn avatars(&self) -> Result<Value> {
         let mut stmt = self.db.prepare(
-            "SELECT id,participant_id,emotion,mouth FROM sprites WHERE venue_id=? AND event_id=?",
+            "SELECT id,participant_id,emotion,mouth FROM sprites
+            JOIN event_members USING(venue_id,event_id,participant_id)
+            WHERE admission IN ('full','observer') AND venue_id=? AND event_id=?",
         )?;
         let sprites = stmt
             .query_map(params![self.id, self.event], |r| {

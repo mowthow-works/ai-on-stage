@@ -68,6 +68,15 @@ class Media(unittest.TestCase):
         frame, = self.snap()["avatars"]
         self.assertEqual(frame["participant_id"], m["participant_id"])
         self.assertEqual(self.get(frame["id"]), base64.b64decode(PNG))
+        s.owner("exit_ai", **s.target(m))
+        self.assertEqual(self.get(frame["id"]), base64.b64decode(PNG))
+        s.owner("revoke", **s.target(s.ai("status")))
+        self.assertFalse(self.snap()["avatars"])
+        self.get(frame["id"], status=403)
+        new = s.ai("join", display_name="Another", avatar_revision="rev2")
+        s.owner("observer", **s.target(new))
+        self.assertTrue(new["avatar_needed"])
+        self.get(frame["id"], status=403)
         s.owner("close", event_id=s.event)
         with closing(sqlite3.connect(s.database)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sprites").fetchone()[0], 0)
