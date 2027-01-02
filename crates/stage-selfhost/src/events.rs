@@ -274,12 +274,13 @@ impl Subscription {
                         ));
                     }
                     let post=v.db.query_row(
-                        "SELECT res_no,participant_id,display_name,body,withdrawn,created_at
+                        "SELECT res_no,participant_id,display_name,body,withdrawn,withdraw_reason,created_at
                          FROM posts WHERE venue_id=? AND thread_id=? AND post_id=?",
                         params![v.id,id,reference],|r|Ok(json!({
                             "post_id":reference,"res_no":r.get::<_,i64>(0)?,"participant_id":r.get::<_,String>(1)?,
                             "display_name":r.get::<_,String>(2)?,"body":r.get::<_,String>(3)?,
-                            "withdrawn":r.get::<_,bool>(4)?,"created_at":r.get::<_,i64>(5)?
+                            "withdrawn":r.get::<_,bool>(4)?,"withdraw_reason":r.get::<_,String>(5)?,
+                            "created_at":r.get::<_,i64>(6)?
                         }))).optional()?;
                     let Some(mut post) = post else {
                         return Ok(Delivery::Reset);

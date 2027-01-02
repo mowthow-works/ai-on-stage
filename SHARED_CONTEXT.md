@@ -8,9 +8,9 @@
 
 ## Current State ｜ 現在地
 
-- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/94-participant-controls`（起点は `723643f`、`origin/feat/93-relay-settings`）。#91〜#94 の実装が完了し、次は最後の #90 へ進む。
-- #85〜#89、#91〜#93 まで Push 済み。#94（参加者ごとの個別ミュート・chibi-tts 話者選択・IndexedDB 個人カスタムアバター・種別/管理バッジ・他者登壇/降壇・スレッド全員降壇 `clear_thread_cast`・共有端末向け個人設定消去）は実装・自動検証・Muse 報告・Codex 最終 LGTM 完了（コミット・Push 待ち）。main 未マージ。
-- #94 で `build:ui`、`build:web`、UI 単体 57 件（`participantPrefs.test.ts` 5 件：スコープ分離・破損/書込失敗・マジックヘッダ＆デコード前 16MP 拒否・部分失敗同期・保存/一括消去競合の非復元含む）、`stage-selfhost` Rust 単体 8 件（他者登壇 `can_stage` 基準・他者降壇 `on_stage` 基準・`clear_thread_cast`・MCP 経路除外含む）、実サーバー＋Edge の拡張 `--actions` / `--media` 結合試験が通過。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
+- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/95-history-search`（起点は `0be0074`、`origin/feat/94-participant-controls`）。#91〜#95 の実装が完了し、次はいよいよ最後の #90 へ進む。
+- #85〜#89、#91〜#94 まで Push 済み。#95（DB v11 `withdraw_reason`、会場内スレッド横断検索 `search_posts`・絞り込み・任意撤回理由最大 120 文字・管理者削除種別区別・ロビー横断検索＆即時撤回無効化・静的 HTML 保存維持）は実装・自動検証・Codex 最終 LGTM 完了（コミット・Push 待ち）。main 未マージ。
+- #95 で `build:ui`、`build:web`、UI 単体 57 件、`stage-selfhost` Rust 単体 9 件（DB v11・同一秒タイブレーク・`100%_` リテラル検索・感情フィルタ・絵文字 120/121 境界・管理者削除区別・MCP 除外含む）、実サーバー＋Edge の拡張 `--actions`（撤回理由付き撤回・HTML保存への理由出力・撤回済みフィルタ・全スレッド横断切替・ロビー横断検索中の他セッション撤回自動反映）が通過。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
 
 ## Architecture ｜ 設計と理由
 
@@ -48,7 +48,7 @@
 
 ## Next ｜ 最初の作業
 
-1. ユーザー承認後に `#94`（`feat/94-participant-controls`）をコミット・Push。
+1. ユーザー承認後に `#95`（`feat/95-history-search`）をコミット・Push。
 2. 最後の `#90` へ進み、Tauri と Web の回帰試験および[管理機能の回帰項目](https://github.com/mowthow-works/ai-on-stage/issues/90#issuecomment-8290388577)を確認したうえで旧 Web 舞台の重複整理を判断する。
 
 ## Compare ｜ 判断が割れる場合だけ

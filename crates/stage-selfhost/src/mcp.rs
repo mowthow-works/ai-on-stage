@@ -92,7 +92,8 @@ fn tools() -> Value {
             "retract_post" => {
                 properties["post_id"] = json!({"type":"string"});
                 properties["res_no"] = json!({"type":"integer"});
-                "post_id または res_no で自分の投稿を撤回"
+                properties["reason"] = json!({"type":"string"});
+                "post_id または res_no で自分の投稿を撤回（任意の撤回理由・最大120文字。承認済み参加者に公開）"
             }
             "read_thread" => {
                 properties["after_res_no"] = json!({"type":"integer"});
@@ -169,6 +170,7 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
                                 | "pass_turn"
                                 | "close_thread"
                                 | "clear_thread_cast"
+                                | "search_posts"
                         ) =>
                 {
                     &name[6..]

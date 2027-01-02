@@ -105,18 +105,27 @@ export async function testActions(browser, manager, invite, page) {
   await post(peer, "これで閉会です", true);
   await refresh(owner);
   assert.equal(await owner.locator("#post-form").isVisible(), false);
-  owner.once("dialog", d => d.accept());
+  owner.once("dialog", d => d.accept("誤字のため"));
   await change(owner, () => button(owner, "撤回").first().click());
   await owner.locator(".res-item.retracted").waitFor();
   await change(owner, () => click(owner, "アーカイブ"));
   await refresh(viewer);
   await click(viewer, "検索・HTML保存");
+  await viewer.locator("#historyRows").getByText("誤字のため").waitFor();
+  await viewer.locator("#historyIncludeWithdrawn").uncheck();
+  await viewer.locator("#historyRows").getByText("これで閉会です").waitFor();
+  assert.equal(await viewer.locator("#historyRows").getByText("誤字のため").count(), 0);
+  await viewer.locator("#historyIncludeWithdrawn").check();
   await viewer.fill("#historyQuery", "閉会");
   await viewer.locator("#historyRows").getByText("これで閉会です").waitFor();
+  // Cross-thread search toggle works across venue threads.
+  await viewer.locator("#historyScopeAll").click();
+  await viewer.locator("#historyRows .history-thread-chip").first().waitFor();
+  await viewer.locator("#historyScopeThread").click();
   const downloaded = viewer.waitForEvent("download");
   await click(viewer, "全件をHTML保存");
   const html = await readFile(await (await downloaded).path(), "utf8");
-  assert.ok(html.includes("参加しました") && !html.includes("最初の投稿"));
+  assert.ok(html.includes("参加しました") && html.includes("誤字のため") && !html.includes("最初の投稿"));
   await click(viewer, "閉じる");
   await change(owner, () => click(owner, "アーカイブ解除"));
   await click(row("見学テスト"), "管理を委譲");
@@ -209,6 +218,16 @@ export async function testActions(browser, manager, invite, page) {
   assert.equal(await button(owner, "全員降壇").count(), 0);
   // Venue membership remains intact after clearing thread cast.
   assert.ok((await owner.locator("#participant-list .participant-row").count()) >= 3);
+
+  // #95 regression: viewer opens cross-thread search from lobby while owner retracts in another thread -> stale text disappears automatically.
+  await change(viewer, () => viewer.locator("#btn-back-to-lobby").click());
+  await click(viewer, "📚 履歴・検索");
+  await viewer.locator("#historyRows").getByText("1回目で上限到達").waitFor();
+  owner.once("dialog", d => d.accept("ロビー横断検証"));
+  await change(owner, () => button(owner, "撤回").first().click());
+  await viewer.locator("#historyRows").getByText("ロビー横断検証").waitFor();
+  assert.equal(await viewer.locator("#historyRows").getByText("1回目で上限到達").count(), 0);
+  await click(viewer, "閉じる");
 
   await click(row("見学テスト"), "承認取消");
   await button(row("見学テスト"), "フル参加").waitFor({ state: "hidden" });

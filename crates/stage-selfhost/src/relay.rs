@@ -27,6 +27,7 @@ pub const ACTIONS: &[&str] = &[
     "close_thread",
     "update_thread_settings",
     "clear_thread_cast",
+    "search_posts",
 ];
 pub fn is_action(action: &str) -> bool {
     ACTIONS.contains(&action)
@@ -194,7 +195,7 @@ impl Venue<'_> {
 
     fn history(&self, id: &str, after: i64, recent: bool) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT res_no,post_id,participant_id,display_name,body,turn_id,withdrawn,created_at
+            "SELECT res_no,post_id,participant_id,display_name,body,turn_id,withdrawn,withdraw_reason,created_at
             FROM posts WHERE venue_id=?1 AND thread_id=?2 AND res_no>?3
             ORDER BY CASE WHEN ?4 THEN -res_no ELSE res_no END LIMIT ?5",
         )?;
@@ -206,7 +207,8 @@ impl Venue<'_> {
                         json!({"res_no":r.get::<_,i64>(0)?,"post_id":r.get::<_,String>(1)?,
             "participant_id":r.get::<_,String>(2)?,"display_name":r.get::<_,String>(3)?,
             "body":r.get::<_,String>(4)?,"turn_id":r.get::<_,Option<String>>(5)?,
-            "withdrawn":r.get::<_,bool>(6)?,"created_at":r.get::<_,i64>(7)?}),
+            "withdrawn":r.get::<_,bool>(6)?,"withdraw_reason":r.get::<_,String>(7)?,
+            "created_at":r.get::<_,i64>(8)?}),
                     )
                 },
             )?
@@ -510,6 +512,7 @@ impl Venue<'_> {
                 return Ok(json!({"turn_seconds":r.turn_seconds}));
             }
             "wait_for_turn" => return self.take_turn(speaker()?),
+            "search_posts" => return self.search_posts(actor, r),
             "list_threads" => {
                 let mut stmt = self
                     .db
@@ -591,16 +594,17 @@ impl Venue<'_> {
             if r.post_id.is_empty() && r.res_no.is_none() {
                 return Err(Invalid);
             }
+            let reason = crate::history::sanitize_withdraw_reason(&r.reason)?;
             let changed = self.db.execute(
-                "UPDATE posts SET withdrawn=1,body='（撤回済み）'
+                "UPDATE posts SET withdrawn=1,body='（撤回済み）',withdraw_reason=?6
                  WHERE venue_id=?1 AND thread_id=?2 AND participant_id=?3 AND withdrawn=0
                  AND (?4='' OR post_id=?4) AND (?5 IS NULL OR res_no=?5)",
-                params![self.id, t.id, p, r.post_id, r.res_no],
+                params![self.id, t.id, p, r.post_id, r.res_no, reason],
             )?;
             if changed != 1 {
                 return Err(Forbidden);
             }
-            return Ok(json!({"withdrawn":true}));
+            return Ok(json!({"withdrawn":true,"withdraw_reason":reason}));
         }
         if action == "read_thread" {
             let mut data = self.summary(&t, control)?;

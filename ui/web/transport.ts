@@ -22,7 +22,20 @@ export type Post = {
   display_name: string;
   body: string;
   withdrawn: boolean;
+  withdraw_reason?: string;
   res_no: number;
+};
+export type SearchPostItem = Post & {
+  thread_id: string;
+  topic: string;
+  archived: boolean;
+  emotions: string[];
+};
+export type SearchPostsResponse = {
+  total: number;
+  has_more: boolean;
+  items: SearchPostItem[];
+  participants: { participant_id: string; display_name: string; count: number }[];
 };
 export type StagePost = Post & { speech_text: string };
 export type Thread = {

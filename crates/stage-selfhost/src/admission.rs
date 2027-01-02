@@ -73,6 +73,14 @@ pub struct Request {
     pub max_rounds: Option<i64>,
     pub wait_for_speech: Option<bool>,
     pub relay_prompt: Option<String>,
+    pub query: String,
+    pub emotion: String,
+    pub mine: bool,
+    pub include_withdrawn: Option<bool>,
+    pub from_ts: Option<i64>,
+    pub to_ts: Option<i64>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
     #[serde(skip)]
     pub promoting: Option<String>,
 }

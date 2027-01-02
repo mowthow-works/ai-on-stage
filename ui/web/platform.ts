@@ -3,6 +3,7 @@ import type { SceneState } from "../src/types/stage";
 import { call, changes, RequestError, scope as apiScope, snapshot, type Session, type Snapshot } from "./transport";
 import { stageView } from "./stageView";
 import { mountActions } from "./actions";
+import * as historyView from "./history";
 import { entrance, stopEffects } from "./entrance";
 import * as media from "./media";
 import { mountWebRecording, type WebRecordingController } from "./recording";
@@ -932,11 +933,14 @@ export const reader: StageReader = {
               thread.latest_res_no = change.count;
               thread.updated_at = change.updated_at;
               data.venue_seq = venueSeq;
+              historyView.onVenueChange(venueSeq);
               render(stageView(data), true);
               continue;
             }
-            if (change.kind === "withdrawn" && change.thread_id === id && change.post)
+            if (change.kind === "withdrawn" && change.thread_id === id && change.post) {
               media.cancelPost(change.post.post_id);
+              historyView.invalidate();
+            }
             const previous = data;
             if (change.kind === "posted" && thread && data.stage && change.thread_id === id &&
                 change.post.res_no === data.stage.latest_res_no + 1) {

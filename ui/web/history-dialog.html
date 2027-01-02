@@ -1,14 +1,56 @@
 <dialog id="history">
-      <div class="toolbar">
-        <h2>公開履歴</h2>
-        <button id="hideHistory">閉じる</button>
-      </div>
-      <h3 id="historyTopic"></h3>
-      <div class="row">
-        <input id="historyQuery" type="search" placeholder="名前・本文を検索" aria-label="名前・本文を検索" />
-        <button id="saveHistory">全件をHTML保存</button>
-      </div>
-      <p id="historyCount" role="status"></p>
-      <div id="historyRows"></div>
-      <button id="moreHistory" hidden>続きを表示</button>
-    </dialog>
+  <div class="toolbar">
+    <h2>公開履歴・検索</h2>
+    <div class="history-scope-tabs" role="tablist" aria-label="検索範囲">
+      <button type="button" id="historyScopeThread" class="btn-mini" role="tab" aria-selected="true">このスレッド</button>
+      <button type="button" id="historyScopeAll" class="btn-mini" role="tab" aria-selected="false">全スレッド横断</button>
+    </div>
+    <button type="button" id="hideHistory">閉じる</button>
+  </div>
+  <h3 id="historyTopic"></h3>
+  <div class="row history-filters">
+    <input id="historyQuery" type="search" placeholder="キーワード（本文・発言者・お題）" aria-label="キーワード検索" />
+    <label class="history-check"><input type="checkbox" id="historyMine" /> 自分の発言のみ</label>
+    <select id="historyParticipant" aria-label="参加者で絞り込み">
+      <option value="">参加者: すべて</option>
+    </select>
+    <select id="historyEmotion" aria-label="感情タグで絞り込み">
+      <option value="">感情: すべて</option>
+      <option value="happy">happy（嬉しい）</option>
+      <option value="gentle">gentle（穏やか）</option>
+      <option value="serious">serious（真剣）</option>
+      <option value="surprised">surprised（驚き）</option>
+      <option value="sad">sad（悲しみ）</option>
+      <option value="neutral">neutral（通常）</option>
+    </select>
+    <label class="history-check"><input type="checkbox" id="historyIncludeWithdrawn" checked /> 撤回済みを含む</label>
+    <button type="button" id="saveHistory">全件をHTML保存</button>
+  </div>
+  <div class="row history-date-row">
+    <div class="history-date-presets" id="historyDatePresets" role="group" aria-label="期間プリセット">
+      <button type="button" class="btn-mini active" data-preset="all">全期間</button>
+      <button type="button" class="btn-mini" data-preset="today">今日</button>
+      <button type="button" class="btn-mini" data-preset="7d">7日間</button>
+      <button type="button" class="btn-mini" data-preset="30d">30日間</button>
+    </div>
+    <input type="date" id="historyDateFrom" aria-label="開始日" />
+    <span>〜</span>
+    <input type="date" id="historyDateTo" aria-label="終了日" />
+  </div>
+  <div id="historyRetractPanel" class="history-retract-panel" hidden>
+    <div id="historyRetractMeta" class="history-retract-meta"></div>
+    <input type="text" id="historyRetractReason" placeholder="撤回理由（任意・最大120文字）" aria-label="撤回理由" />
+    <div class="history-retract-hint">
+      <span>※ 入力した理由は承認済み参加者に公開され、HTML保存にも含まれます。</span>
+      <span id="historyRetractCount">0 / 120</span>
+    </div>
+    <div id="historyRetractError" class="history-retract-error" hidden></div>
+    <div class="row">
+      <button type="button" id="historyRetractExecute" class="btn-mini">実行する</button>
+      <button type="button" id="historyRetractCancel" class="btn-mini">キャンセル</button>
+    </div>
+  </div>
+  <p id="historyCount" role="status"></p>
+  <div id="historyRows"></div>
+  <button type="button" id="moreHistory" hidden>続きを表示</button>
+</dialog>

@@ -25,7 +25,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(include_str!("002.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
-        2..=10 => {}
+        2..=11 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 3 {
@@ -59,6 +59,10 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if version < 10 {
         tx.execute_batch(include_str!("010.sql"))?;
         tx.pragma_update(None, "user_version", 10)?;
+    }
+    if version < 11 {
+        tx.execute_batch(include_str!("011.sql"))?;
+        tx.pragma_update(None, "user_version", 11)?;
     }
     tx.commit()
 }
@@ -139,7 +143,7 @@ mod tests {
     #[test]
     fn refuses_newer_schema() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", 11).unwrap();
+        db.pragma_update(None, "user_version", 12).unwrap();
         assert!(migrate(&mut db).is_err());
     }
 
@@ -1244,5 +1248,272 @@ mod tests {
             mcp_leave_other,
             Err(admission::Error::Forbidden | admission::Error::Tool(_, _))
         ));
+    }
+
+    #[test]
+    fn history_search_filters_withdraw_reason_and_mcp_exclusion() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let venue_id: String = db
+            .query_row("SELECT id FROM venues", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO events(venue_id,id,active) VALUES (?, 'ev1', 1)",
+            [&venue_id],
+        )
+        .unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO participants VALUES ('{venue_id}','alice'),('{venue_id}','bob');
+             INSERT INTO credentials(venue_id,participant_id,kind,digest,last_use) VALUES
+               ('{venue_id}','alice','human',X'01',unixepoch()),
+               ('{venue_id}','bob','ai',X'02',unixepoch());
+             INSERT INTO event_members(venue_id,event_id,participant_id,display_name,admission,session,generation,exited,delegated) VALUES
+               ('{venue_id}','ev1','alice','Alice','full','s1',1,0,0),
+               ('{venue_id}','ev1','bob','Bob','full','s2',1,0,0);"
+        ))
+        .unwrap();
+        let venue = admission::Venue::load(&db, &venue_id).unwrap();
+
+        let t1 = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "スレッド1".into(),
+                    moderator_id: "alice".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let t2 = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "スレッド2".into(),
+                    moderator_id: "alice".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "join_thread".into(),
+                    thread_id: t1.clone(),
+                    participant_id: "bob".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let p1 = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "post".into(),
+                    thread_id: t1.clone(),
+                    body: "[happy] 100%_達成テスト".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()["post_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let p2 = venue
+            .relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "post".into(),
+                    thread_id: t1.clone(),
+                    body: "通常の発言".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()["post_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let p3 = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "post".into(),
+                    thread_id: t2.clone(),
+                    body: "別スレッドの投稿".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()["post_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Force identical created_at across threads to verify deterministic post_id tie-break.
+        db.execute("UPDATE posts SET created_at=1700000000 WHERE venue_id=?", [&venue_id])
+            .unwrap();
+
+        // 121-codepoint emoji reason is rejected; 120-codepoint emoji reason succeeds.
+        let too_long: String = std::iter::repeat('😀').take(121).collect();
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "retract_post".into(),
+                    thread_id: t2.clone(),
+                    post_id: p3.clone(),
+                    reason: too_long,
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Invalid)
+        ));
+        let exact_120: String = std::iter::repeat('😀').take(120).collect();
+        let retracted = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "retract_post".into(),
+                    thread_id: t2.clone(),
+                    post_id: p3.clone(),
+                    reason: exact_120.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(retracted["withdraw_reason"], exact_120);
+
+        // Admin delete_post keeps distinct body '（管理者が削除）' AND stores reason (tags in reason ignored).
+        venue
+            .owner(&admission::Request {
+                action: "delete_post".into(),
+                event_id: "ev1".into(),
+                thread_id: t1.clone(),
+                post_id: p2.clone(),
+                reason: "[happy] 管理者理由".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Cross-thread search with literal %_ query matches only p1 (no SQL wildcard match).
+        let lit = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "search_posts".into(),
+                    query: "100%_".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(lit["total"], 1);
+        assert_eq!(lit["items"][0]["post_id"], p1);
+
+        // Emotion 'happy' matches p1 only (ignores [happy] inside admin delete reason of p2).
+        let happy = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "search_posts".into(),
+                    emotion: "happy".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(happy["total"], 1);
+        assert_eq!(happy["items"][0]["post_id"], p1);
+
+        // Check admin delete body distinction & include_withdrawn=false.
+        let all = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "search_posts".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(all["total"], 3);
+        let admin_item = all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["post_id"] == p2)
+            .unwrap();
+        assert_eq!(admin_item["body"], "（管理者が削除）");
+        assert_eq!(admin_item["withdraw_reason"], "[happy] 管理者理由");
+
+        let active_only = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "search_posts".into(),
+                    include_withdrawn: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(active_only["total"], 1);
+
+        // Invalid range from_ts > to_ts rejected.
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "search_posts".into(),
+                    from_ts: Some(200),
+                    to_ts: Some(100),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Invalid)
+        ));
+
+        // MCP blocks board_search_posts.
+        let mcp_search = mcp::dispatch(
+            &venue,
+            "alice",
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "board_search_posts", "arguments": { "session_id": "s1" } }
+            }),
+        );
+        assert!(matches!(mcp_search, Err(admission::Error::Invalid)));
     }
 }

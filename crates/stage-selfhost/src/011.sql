@@ -1,0 +1,1 @@
+ALTER TABLE posts ADD COLUMN withdraw_reason TEXT NOT NULL DEFAULT '';

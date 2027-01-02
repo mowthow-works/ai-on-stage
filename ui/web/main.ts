@@ -336,6 +336,7 @@ async function connect(enter: boolean) {
             t.updated_at = change.updated_at;
           }
           data = { ...data, venue_seq: event.venueSeq };
+          historyView.onVenueChange(event.venueSeq);
         } else if (
           change.kind === "posted" &&
           data.stage &&

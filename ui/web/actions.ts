@@ -609,7 +609,7 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
       history.clear();
     }
     current = { auth, data };
-    history.sync(t, auth, refresh);
+    history.sync(t, auth, refresh, data.venue_seq);
     const { full, me, control, joined, open, canPost } = permissions(auth, data);
     const name = me?.display_name ?? "";
 
@@ -675,6 +675,11 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
     } else if (full && !turn && data.threads.some(s => s.state === "running")) {
       controls.append(button("指名を確認", checkTurn));
     }
+    if (!t) {
+      controls.append(
+        button("📚 履歴・検索", () => history.openHistory({ scope: "all", onSelectThread: select })),
+      );
+    }
     compose.hidden = !canPost;
     compose.classList.toggle("human-turn-active", !!turn && turn.thread_id === t?.thread_id);
     if (!t) return;
@@ -685,7 +690,8 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
       byId("res-list").prepend(note);
     }
     byId("btn-export-html").textContent = "検索・HTML保存";
-    byId("btn-export-html").onclick = history.openHistory;
+    byId("btn-export-html").onclick = () =>
+      history.openHistory({ scope: "thread", onSelectThread: select });
     if (open && full) {
       controls.append(button(joined ? "降壇" : "登壇する", () => {
         if (joined) selfLeavingThreadId = id;
@@ -754,10 +760,27 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
       }
     }
     for (const post of t.posts) {
+      const itemEl = byId("res-list").querySelector(`[data-post-id="${CSS.escape(post.post_id)}"]`);
+      if (post.withdrawn && post.withdraw_reason?.trim()) {
+        const bodyEl = itemEl?.querySelector(".res-body");
+        if (bodyEl) {
+          bodyEl.textContent = history.formatPostDisplayBody(post);
+        }
+      }
       if (post.participant_id !== auth.participant_id || post.withdrawn) continue;
-      const header = byId("res-list").querySelector(`[data-post-id="${CSS.escape(post.post_id)}"] .res-head`);
+      const header = itemEl?.querySelector(".res-head");
       header?.append(button("撤回", () => {
-        if (confirm("#" + post.res_no + " の発言を撤回しますか？")) void send("retract_post", { post_id: post.post_id });
+        const reasonInput = window.prompt(
+          "#" + post.res_no + " の発言を撤回しますか？\n撤回理由（任意・最大120文字・承認済み参加者に公開）:",
+          "",
+        );
+        if (reasonInput === null) return;
+        const trimmed = reasonInput.trim();
+        if (Array.from(trimmed).length > 120) {
+          notice.textContent = "撤回理由は 120 文字以内にしてください。";
+          return;
+        }
+        void send("retract_post", { post_id: post.post_id, reason: trimmed });
       }));
     }
     const active = turn?.thread_id === id ? turn : undefined;
