@@ -160,6 +160,32 @@ export async function testActions(browser, manager, invite, page) {
   await change(viewer, () => click(viewer, "この会議を閉会する"));
   assert.equal(await button(viewer, "この会議を閉会する").count(), 0);
 
+  // #93: Create thread with max_rounds=1, wait_for_speech=false, custom relay_prompt -> stops at 1 -> raise to 2 -> resumes.
+  await change(owner, () => owner.locator("#btn-back-to-lobby").click());
+  await owner.fill("#topic-input", "上限設定テスト");
+  await owner.locator("#relay-advanced-details summary").click();
+  await owner.fill("#relay-max-rounds", "1");
+  await owner.locator("#relay-wait-speech-checkbox").uncheck();
+  await owner.fill("#web-create-relay-prompt", "短く丁寧に話す");
+  await change(owner, () => click(owner, "▶ 会話を始める"));
+  await owner.locator("#human-turn-bar:not(.hidden)").waitFor();
+  await refresh(peer);
+  await change(peer, () => entry(peer, "上限設定テスト"));
+  await change(peer, () => click(peer, "登壇する"));
+  await refresh(owner);
+  await owner.getByLabel("次の指名", { exact: true }).selectOption({ index: 0 });
+  await post(owner, "1回目で上限到達", true);
+  // Thread auto-stopped at max_rounds=1 and Resume button is disabled until raised.
+  assert.equal(await button(owner, "再開").isDisabled(), true);
+  await owner.locator(".web-limit-hint").filter({ hasText: "2 回以上" }).waitFor();
+  await click(owner, "⚙ 会話設定");
+  await owner.fill("#web-ts-max-rounds", "2");
+  await owner.fill("#web-ts-prompt", "更新済みルール");
+  await change(owner, () => owner.locator("#web-ts-save").click());
+  assert.equal(await button(owner, "再開").isDisabled(), false);
+  await change(owner, () => click(owner, "再開"));
+  await owner.locator("#human-turn-bar:not(.hidden)").waitFor();
+
   await click(row("見学テスト"), "承認取消");
   await button(row("見学テスト"), "フル参加").waitFor({ state: "hidden" });
   await viewer.locator("#apply").waitFor();

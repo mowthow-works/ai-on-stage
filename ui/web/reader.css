@@ -12,7 +12,7 @@ body.reader-error .top-info > :not([role=status]) { display: none !important; }
 #stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
 .top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-return-running-thread, #btn-toggle-edit, #btn-toggle-log, #btn-toggle-immersive, #btn-live-record-toggle, #btn-web-more),
 #create-thread-form[hidden], #post-form[hidden], #btn-export-html:disabled,
-#relay-advanced-details, #relay-ready-hint,
+#relay-prefetch-label, label:has(> #relay-auto-record-checkbox), .relay-prompt-shortcut-row, #relay-ready-hint,
 .stop-banner-actions, .lobby-open-history-btn,
 #btn-immersive-stop,
 .stage-empty-step, .lobby-intro-desc,
@@ -104,6 +104,29 @@ body.web-compact .web-more-wrap { display: inline-flex; }
 #history :is(button, input) { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; }
 #history button { cursor: pointer; }
 .res-head .btn-mini { margin-left: auto; }
+.web-relay-prompt-wrap { margin-top: 8px; }
+.web-relay-prompt-wrap textarea, #web-thread-settings textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
+}
+.web-char-count { font-size: 11px; color: var(--text-sub); text-align: right; }
+.web-limit-hint { font-size: 12px; color: #9a3412; font-weight: 600; }
+#web-thread-settings {
+  width: min(520px, 94vw);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  color: var(--text-main);
+}
+#web-thread-settings::backdrop { background: #0f172a80; }
+#web-thread-settings .toolbar, #web-thread-settings .row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+#web-thread-settings input[type="number"] { width: 72px; margin-left: 6px; padding: 4px; }
 
 /* Coarse-pointer wide tablet: keep button-based scene controls, hide mouse-heavy drag/resize editing. */
 body.web-coarse-edit [data-layout-preset="custom"],

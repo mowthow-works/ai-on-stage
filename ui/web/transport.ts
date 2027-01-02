@@ -30,6 +30,11 @@ export type Thread = {
   scene?: Record<string, unknown> | null;
   scene_revision?: number;
   recording_active?: boolean;
+  max_rounds?: number;
+  wait_for_speech?: boolean;
+  max_speaker_turns?: number;
+  min_max_rounds_to_resume?: number;
+  relay_prompt?: string;
   thread_id: string;
   topic: string;
   memo: string;

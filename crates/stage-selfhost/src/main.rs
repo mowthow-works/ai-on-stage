@@ -25,7 +25,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(include_str!("002.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
-        2..=9 => {}
+        2..=10 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 3 {
@@ -55,6 +55,10 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if version < 9 {
         tx.execute_batch(include_str!("009.sql"))?;
         tx.pragma_update(None, "user_version", 9)?;
+    }
+    if version < 10 {
+        tx.execute_batch(include_str!("010.sql"))?;
+        tx.pragma_update(None, "user_version", 10)?;
     }
     tx.commit()
 }
@@ -135,7 +139,7 @@ mod tests {
     #[test]
     fn refuses_newer_schema() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", 10).unwrap();
+        db.pragma_update(None, "user_version", 11).unwrap();
         assert!(migrate(&mut db).is_err());
     }
 
@@ -551,5 +555,440 @@ mod tests {
         assert_eq!(closed["state"], "closed");
         assert!(closed["stop_reason"].is_null());
         assert_eq!(closed["latest_res_no"], 0);
+    }
+
+    #[test]
+    fn thread_settings_enforce_max_rounds_wait_for_speech_and_relay_prompt() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let venue_id: String = db
+            .query_row("SELECT id FROM venues", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO events(venue_id,id,active) VALUES (?, 'ev1', 1)",
+            [&venue_id],
+        )
+        .unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO participants VALUES ('{venue_id}','alice'),('{venue_id}','bob');
+             INSERT INTO credentials(venue_id,participant_id,kind,digest,last_use) VALUES
+               ('{venue_id}','alice','human',X'01',unixepoch()),
+               ('{venue_id}','bob','human',X'02',unixepoch());
+             INSERT INTO event_members(venue_id,event_id,participant_id,display_name,admission,session,generation,exited,delegated) VALUES
+               ('{venue_id}','ev1','alice','Alice','full','s1',1,0,0),
+               ('{venue_id}','ev1','bob','Bob','full','s2',1,0,0);"
+        ))
+        .unwrap();
+        let venue = admission::Venue::load(&db, &venue_id).unwrap();
+
+        // Reject > 1000 Unicode chars in relay_prompt and out-of-range max_rounds.
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "設定テスト".into(),
+                    max_rounds: Some(51),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Invalid)
+        ));
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "設定テスト".into(),
+                    relay_prompt: Some("あ".repeat(1001)),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Invalid)
+        ));
+
+        // Create with max_rounds=1, wait_for_speech=false, custom relay_prompt.
+        let created = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "上限テスト".into(),
+                    moderator_id: "alice".into(),
+                    max_rounds: Some(1),
+                    wait_for_speech: Some(false),
+                    relay_prompt: Some("1文で簡潔に\n敬語で話す".into()),
+                    start_immediately: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tid = created["thread_id"].as_str().unwrap().to_owned();
+        assert_eq!(created["max_rounds"], 1);
+        assert_eq!(created["wait_for_speech"], false);
+
+        venue
+            .relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "join_thread".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // take_turn includes JSON-escaped relay_prompt.
+        let turn = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "wait_for_turn".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(turn["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("会話ルール（話題・進行・文体の指定）: \"1文で簡潔に\\n敬語で話す\""));
+        let turn_id = turn["turn_id"].as_str().unwrap().to_owned();
+
+        // Plain post does not count toward relay limit.
+        venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "post".into(),
+                    thread_id: tid.clone(),
+                    body: "通常投稿".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Relay answer with attached WAV reaches max_rounds=1 -> stops with max_rounds_reached,
+        // issues no next turn, AND preserves final WAV in active_playback.
+        let mut wav = vec![0u8; 44 + 1600];
+        wav[0..4].copy_from_slice(b"RIFF");
+        wav[4..8].copy_from_slice(&(36u32 + 1600).to_le_bytes());
+        wav[8..12].copy_from_slice(b"WAVE");
+        wav[12..16].copy_from_slice(b"fmt ");
+        wav[16..20].copy_from_slice(&16u32.to_le_bytes());
+        wav[20..22].copy_from_slice(&1u16.to_le_bytes());
+        wav[22..24].copy_from_slice(&1u16.to_le_bytes());
+        wav[24..28].copy_from_slice(&8000u32.to_le_bytes());
+        wav[28..32].copy_from_slice(&16000u32.to_le_bytes());
+        wav[32..34].copy_from_slice(&2u16.to_le_bytes());
+        wav[34..36].copy_from_slice(&16u16.to_le_bytes());
+        wav[36..40].copy_from_slice(b"data");
+        wav[40..44].copy_from_slice(&1600u32.to_le_bytes());
+        let encode_b64 = |bytes: &[u8]| -> String {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        };
+        let wav_b64 = encode_b64(&wav);
+
+        let posted = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "post".into(),
+                    thread_id: tid.clone(),
+                    turn_id,
+                    next_speaker: Some("bob".into()),
+                    body: "1回目の返答".into(),
+                    audio_segments: Some(vec![stage_core::pushed_audio::PushedAudioSegment {
+                        emotion: "neutral".into(),
+                        text: "1回目の返答".into(),
+                        wav_base64: wav_b64,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(posted["audio_id"].as_str().is_some());
+        let active_wavs: i64 = db
+            .query_row(
+                "SELECT count(*) FROM active_playback WHERE thread_id=?",
+                [&tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_wavs, 1);
+        let read = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "read_thread".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(read["state"], "stopped");
+        assert_eq!(read["stop_reason"], "max_rounds_reached");
+        assert_eq!(read["max_speaker_turns"], 1);
+        assert_eq!(read["min_max_rounds_to_resume"], 2);
+        assert_eq!(read["relay_prompt"], "1文で簡潔に\n敬語で話す");
+
+        // Resume fails while max_rounds <= max_speaker_turns.
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "resume_relay".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Conflict)
+        ));
+
+        // Non-control cannot update settings; control raises max_rounds=2 -> resume succeeds.
+        assert!(matches!(
+            venue.relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "update_thread_settings".into(),
+                    thread_id: tid.clone(),
+                    max_rounds: Some(2),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Forbidden)
+        ));
+        let updated = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "update_thread_settings".into(),
+                    thread_id: tid.clone(),
+                    max_rounds: Some(2),
+                    wait_for_speech: Some(true),
+                    relay_prompt: Some("".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated["max_rounds"], 2);
+        assert_eq!(updated["wait_for_speech"], true);
+        assert_eq!(updated["relay_prompt"], "");
+
+        let resumed = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "resume_relay".into(),
+                    thread_id: tid,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(resumed["state"], "running");
+
+        // Regression: wait_for_speech=true (ON) defers the final answer while a prior WAV is active,
+        // and promote() publishes the post, links its WAV, stops with max_rounds_reached without issuing
+        // a next turn, and keeps the final WAV downloadable after stop.
+        let tok_alice = "tok-alice-93";
+        db.execute(
+            "UPDATE credentials SET digest=? WHERE venue_id=? AND participant_id='alice'",
+            rusqlite::params![admission::hash(tok_alice), &venue_id],
+        )
+        .unwrap();
+        let created_on = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "ON保留昇格テスト".into(),
+                    moderator_id: "alice".into(),
+                    start_immediately: true,
+                    max_rounds: Some(1),
+                    wait_for_speech: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tid_on = created_on["thread_id"].as_str().unwrap().to_string();
+        venue
+            .relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "join_thread".into(),
+                    thread_id: tid_on.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let turn_on = venue
+            .my_turn("alice", &tid_on)
+            .unwrap()["turn_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Build a 1000ms prior WAV (8000 Hz * 2 bytes = 16000 bytes) so queue_audio defers alice's turn.
+        let mut prior_wav = vec![0u8; 44 + 16000];
+        prior_wav[0..4].copy_from_slice(b"RIFF");
+        prior_wav[4..8].copy_from_slice(&(36u32 + 16000).to_le_bytes());
+        prior_wav[8..12].copy_from_slice(b"WAVE");
+        prior_wav[12..16].copy_from_slice(b"fmt ");
+        prior_wav[16..20].copy_from_slice(&16u32.to_le_bytes());
+        prior_wav[20..22].copy_from_slice(&1u16.to_le_bytes());
+        prior_wav[22..24].copy_from_slice(&1u16.to_le_bytes());
+        prior_wav[24..28].copy_from_slice(&8000u32.to_le_bytes());
+        prior_wav[28..32].copy_from_slice(&16000u32.to_le_bytes());
+        prior_wav[32..34].copy_from_slice(&2u16.to_le_bytes());
+        prior_wav[34..36].copy_from_slice(&16u16.to_le_bytes());
+        prior_wav[36..40].copy_from_slice(b"data");
+        prior_wav[40..44].copy_from_slice(&16000u32.to_le_bytes());
+        let prior_wav_b64 = encode_b64(&prior_wav);
+
+        venue
+            .relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "post".into(),
+                    thread_id: tid_on.clone(),
+                    body: "先行音声".into(),
+                    audio_segments: Some(vec![stage_core::pushed_audio::PushedAudioSegment {
+                        emotion: "neutral".into(),
+                        text: "先行音声".into(),
+                        wav_base64: prior_wav_b64,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let pending_res = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "post".into(),
+                    thread_id: tid_on.clone(),
+                    turn_id: turn_on,
+                    next_speaker: Some("bob".into()),
+                    body: "保留後の最終返答".into(),
+                    audio_segments: Some(vec![stage_core::pushed_audio::PushedAudioSegment {
+                        emotion: "neutral".into(),
+                        text: "保留後の最終返答".into(),
+                        wav_base64: encode_b64(&wav),
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(pending_res["pending"], true);
+        let deferred_audio_id = pending_res["audio_id"].as_str().unwrap().to_string();
+
+        // Advance start_ms so promote() fires immediately.
+        db.execute(
+            "UPDATE playback SET start_ms=? WHERE id=?",
+            rusqlite::params![media::now_ms(), &deferred_audio_id],
+        )
+        .unwrap();
+        venue.promote().unwrap();
+
+        let read_on = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "read_thread".into(),
+                    thread_id: tid_on.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(read_on["state"], "stopped");
+        assert_eq!(read_on["stop_reason"], "max_rounds_reached");
+        let posts_on = read_on["posts"].as_array().unwrap();
+        let final_post = posts_on
+            .iter()
+            .find(|p| p["body"] == "保留後の最終返答")
+            .expect("promoted final post should exist");
+        let final_post_id = final_post["post_id"].as_str().unwrap();
+
+        // No next turn should be created after reaching max_rounds.
+        let turn_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM turns WHERE venue_id=? AND thread_id=?",
+                rusqlite::params![&venue_id, &tid_on],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(turn_count, 0);
+
+        // Promoted WAV is linked to the final post and still downloadable after stop.
+        let (linked_post, still_pending): (Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT post_id, pending FROM playback WHERE id=?",
+                [&deferred_audio_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(linked_post.as_deref(), Some(final_post_id));
+        assert!(still_pending.is_none());
+
+        let sub = events::Subscription {
+            token: tok_alice.into(),
+            req: admission::Request {
+                event_id: "ev1".into(),
+                session_id: "s1".into(),
+                generation: 1,
+                thread_id: tid_on.clone(),
+                ..Default::default()
+            },
+            admin: false,
+        };
+        let (mime, fetched_bytes) = sub.media(&venue, &deferred_audio_id, 0).unwrap();
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(fetched_bytes.len(), wav.len());
     }
 }

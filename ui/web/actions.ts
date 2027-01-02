@@ -42,6 +42,9 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
   const moderator = byId<HTMLSelectElement>("relay-first-select");
   const topic = byId<HTMLTextAreaElement>("topic-input");
   const memo = byId<HTMLTextAreaElement>("topic-premise-input");
+  const maxRoundsInput = byId<HTMLInputElement>("relay-max-rounds");
+  const waitSpeechInput = byId<HTMLInputElement>("relay-wait-speech-checkbox");
+  const advancedSummary = byId<HTMLElement>("relay-advanced-summary");
   const createStartBtn = byId<HTMLButtonElement>("btn-create-and-relay");
   const createOnlyBtn = byId<HTMLButtonElement>("btn-create-thread-only");
   const returnRunningBtn = byId<HTMLButtonElement>("btn-return-running-thread");
@@ -49,6 +52,120 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
   const closeTurnBtn = byId<HTMLButtonElement>("btn-human-close");
   memo.placeholder = "司会と参加者に共有する前提（任意）";
   create.querySelector("summary")!.textContent = "前提メモ（任意）";
+
+  // Inline custom relay prompt inside the create form's advanced details.
+  const createPromptWrap = document.createElement("div");
+  createPromptWrap.className = "web-relay-prompt-wrap";
+  const createPromptLabel = document.createElement("label");
+  createPromptLabel.className = "field-label";
+  createPromptLabel.htmlFor = "web-create-relay-prompt";
+  createPromptLabel.textContent = "💬 会話ルール（話題・進行・文体の指定、任意・最大1000文字）";
+  const createPromptInput = document.createElement("textarea");
+  createPromptInput.id = "web-create-relay-prompt";
+  createPromptInput.rows = 2;
+  createPromptInput.placeholder = "例：1〜2文で簡潔に、親しみやすい口調で掛け合う";
+  const createPromptCount = document.createElement("div");
+  createPromptCount.className = "web-char-count";
+  createPromptCount.textContent = "0 / 1000";
+  const syncCreateAdvanced = () => {
+    const rounds = Math.min(50, Math.max(1, Number(maxRoundsInput.value) || 20));
+    const len = Array.from(createPromptInput.value.trim()).length;
+    createPromptCount.textContent = `${len} / 1000`;
+    advancedSummary.textContent = `⚙ 会話設定（上限 ${rounds} 回${waitSpeechInput.checked ? "" : "・高速"}${len > 0 ? "・ルール有" : ""}）`;
+  };
+  maxRoundsInput.oninput = waitSpeechInput.onchange = createPromptInput.oninput = syncCreateAdvanced;
+  createPromptWrap.append(createPromptLabel, createPromptInput, createPromptCount);
+  byId("relay-advanced-details").querySelector(".relay-advanced-body")?.append(createPromptWrap);
+  syncCreateAdvanced();
+
+  // Thread settings dialog for existing ready/stopped threads (control only).
+  const settingsDialog = document.createElement("dialog");
+  settingsDialog.id = "web-thread-settings";
+  settingsDialog.innerHTML = `
+    <form method="dialog" id="web-thread-settings-form">
+      <div class="toolbar">
+        <strong>⚙ スレッドの会話設定</strong>
+        <button type="button" id="web-ts-close">閉じる</button>
+      </div>
+      <label class="field-label">各参加者の発言上限（1〜50回）
+        <input type="number" id="web-ts-max-rounds" min="1" max="50" value="20">
+      </label>
+      <div class="web-char-count" id="web-ts-rounds-hint"></div>
+      <label class="inline-label" style="margin-top:8px">
+        <input type="checkbox" id="web-ts-wait-speech" checked>
+        <span>鑑賞モード（前の音声再生に合わせて次ターンへ進む）</span>
+      </label>
+      <label class="field-label" style="margin-top:8px">💬 会話ルール（話題・進行・文体の指定、任意・最大1000文字）
+        <textarea id="web-ts-prompt" rows="4" placeholder="例：1〜2文で簡潔に話す"></textarea>
+      </label>
+      <div class="web-char-count" id="web-ts-prompt-count">0 / 1000</div>
+      <div class="form-error hidden" id="web-ts-error" role="alert"></div>
+      <div class="row" style="margin-top:12px;justify-content:flex-end">
+        <button type="submit" class="btn-primary" id="web-ts-save">設定を保存</button>
+      </div>
+    </form>
+  `;
+  document.body.append(settingsDialog);
+  const tsForm = settingsDialog.querySelector<HTMLFormElement>("#web-thread-settings-form")!;
+  const tsMaxRounds = settingsDialog.querySelector<HTMLInputElement>("#web-ts-max-rounds")!;
+  const tsRoundsHint = settingsDialog.querySelector<HTMLElement>("#web-ts-rounds-hint")!;
+  const tsWaitSpeech = settingsDialog.querySelector<HTMLInputElement>("#web-ts-wait-speech")!;
+  const tsPrompt = settingsDialog.querySelector<HTMLTextAreaElement>("#web-ts-prompt")!;
+  const tsPromptCount = settingsDialog.querySelector<HTMLElement>("#web-ts-prompt-count")!;
+  const tsError = settingsDialog.querySelector<HTMLElement>("#web-ts-error")!;
+  const setTsError = (msg: string | null) => {
+    tsError.textContent = msg ?? "";
+    tsError.classList.toggle("hidden", !msg);
+  };
+  settingsDialog.querySelector<HTMLButtonElement>("#web-ts-close")!.onclick = () => settingsDialog.close();
+  tsPrompt.oninput = () => {
+    tsPromptCount.textContent = `${Array.from(tsPrompt.value.trim()).length} / 1000`;
+  };
+  tsForm.onsubmit = (e) => {
+    e.preventDefault();
+    setTsError(null);
+    const rounds = Number(tsMaxRounds.value);
+    if (!Number.isInteger(rounds) || rounds < 1 || rounds > 50) {
+      setTsError("発言上限は 1〜50 の整数で指定してください。");
+      return;
+    }
+    const promptVal = tsPrompt.value.trim();
+    if (Array.from(promptVal).length > 1000) {
+      setTsError("会話ルールは 1000 文字以内（Unicode文字数）で入力してください。");
+      return;
+    }
+    void send(
+      "update_thread_settings",
+      {
+        max_rounds: rounds,
+        wait_for_speech: tsWaitSpeech.checked,
+        relay_prompt: promptVal,
+      },
+      () => {
+        setTsError(null);
+        settingsDialog.close();
+        refresh();
+      },
+      (msg) => {
+        setTsError(msg);
+      },
+    );
+  };
+  function openThreadSettings(t: NonNullable<Snapshot["stage"]>) {
+    setTsError(null);
+    tsMaxRounds.value = String(t.max_rounds ?? 20);
+    const maxTurns = t.max_speaker_turns ?? 0;
+    tsRoundsHint.textContent =
+      maxTurns >= 50
+        ? `現在の最多リレー発言数: ${maxTurns} 回（上限 50 回に達しているため再開できません）`
+        : maxTurns > 0
+          ? `現在の最多リレー発言数: ${maxTurns} 回（再開には ${maxTurns + 1} 回以上が必要・撤回済みも累計に含みます）`
+          : "※ 各参加者（司会含む）の確定リレー発言数でカウントされます（撤回済みも累計に含みます）";
+    tsWaitSpeech.checked = t.wait_for_speech !== false;
+    tsPrompt.value = t.relay_prompt ?? "";
+    tsPromptCount.textContent = `${Array.from(tsPrompt.value.trim()).length} / 1000`;
+    settingsDialog.showModal();
+  }
   const compose = byId<HTMLFormElement>("post-form");
   const body = byId<HTMLTextAreaElement>("post-body-input");
   const submit = byId<HTMLButtonElement>("btn-submit-post");
@@ -78,7 +195,12 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
 
   // Every mutation uses the session and thread for which the controls were
   // rendered. Only the server decides who the caller is and what they can do.
-  async function send<T = unknown>(action: string, args: object = {}, done?: (value: T) => void) {
+  async function send<T = unknown>(
+    action: string,
+    args: object = {},
+    done?: (value: T) => void,
+    onError?: (msg: string) => void,
+  ) {
     const view = current;
     if (!view || busy) return;
     const { auth, data } = view;
@@ -95,19 +217,25 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
     } catch (e) {
       if (current?.auth !== auth) return;
       if (e instanceof RequestError && e.status === 401) return exit();
+      let msg: string;
       if (e instanceof RequestError && [403, 409].includes(e.status)) {
         if ((action === "post" || action === "pass_turn" || action === "close_thread") && turn?.thread_id === id) {
           turn = undefined;
         }
-        notice.textContent =
-          action === "pass_turn" || action === "close_thread"
-            ? "この順番はすでに処理済みか、権限・進行状況が変わりました。"
-            : "権限または進行状況が変わりました。最新の状態を確認してください。";
+        msg =
+          action === "update_thread_settings" && e.status === 409
+            ? "音声の再生保留中またはスレッド進行中のため設定を変更できません。少し待ってから再度お試しください。"
+            : action === "pass_turn" || action === "close_thread"
+              ? "この順番はすでに処理済みか、権限・進行状況が変わりました。"
+              : "権限または進行状況が変わりました。最新の状態を確認してください。";
         refresh();
       } else {
-        notice.textContent = e instanceof RequestError ? "操作できません。入力と指名先を確認してください。" :
-          "通信を確認して「更新」で結果を確認してください。";
+        msg = e instanceof RequestError
+          ? "操作できません。入力と指名先を確認してください。"
+          : "通信を確認して「更新」で結果を確認してください。";
       }
+      if (onError) onError(msg);
+      else notice.textContent = msg;
     } finally {
       busy = false;
       document.body.classList.remove("web-sending");
@@ -120,6 +248,16 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
       notice.textContent = "司会を選択できないため「スレッド作成」のみ実行できます。";
       return;
     }
+    const rounds = Number(maxRoundsInput.value) || 20;
+    if (!Number.isInteger(rounds) || rounds < 1 || rounds > 50) {
+      notice.textContent = "発言上限は 1〜50 の整数で指定してください。";
+      return;
+    }
+    const promptVal = createPromptInput.value.trim();
+    if (Array.from(promptVal).length > 1000) {
+      notice.textContent = "会話ルールは 1000 文字以内で入力してください。";
+      return;
+    }
     void send<Thread>(
       "create_thread",
       {
@@ -127,11 +265,16 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
         memo: memo.value,
         moderator_id: moderator.value,
         start_immediately: startImmediately,
+        max_rounds: rounds,
+        wait_for_speech: waitSpeechInput.checked,
+        relay_prompt: promptVal,
       },
       t => {
         create.reset();
         chosenModerator = "";
         moderator.value = "";
+        createPromptInput.value = "";
+        syncCreateAdvanced();
         select(t.thread_id);
       },
     );
@@ -319,10 +462,22 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
         sel.onchange = () => {
           if (sel.value) void send("assign_moderator", { moderator_id: sel.value });
         };
+        const maxRounds = t.max_rounds ?? 20;
+        const maxTurns = t.max_speaker_turns ?? 0;
+        const needsRaise = maxRounds <= maxTurns;
         const run = button(t.state === "ready" ? "開始" : "再開",
           () => void send(t.state === "ready" ? "start_relay" : "resume_relay"));
-        run.disabled = !valid;
-        controls.append("司会", sel, run);
+        run.disabled = !valid || needsRaise;
+        controls.append("司会", sel, run, button("⚙ 会話設定", () => openThreadSettings(t)));
+        if (needsRaise) {
+          const hint = document.createElement("span");
+          hint.className = "web-limit-hint";
+          hint.textContent =
+            maxTurns >= 50
+              ? "上限50回到達（再開不可）"
+              : `上限到達（再開は ${maxTurns + 1} 回以上へ）`;
+          controls.append(hint);
+        }
         if (t.state === "stopped") {
           controls.append(button("この会議を閉会する", () => {
             if (window.confirm("停止中のこの会議を閉会しますか？")) {

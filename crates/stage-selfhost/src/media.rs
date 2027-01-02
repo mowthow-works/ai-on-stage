@@ -148,6 +148,17 @@ impl Venue<'_> {
         if plain {
             return Ok(None);
         }
+        let wait_for_speech: bool = self
+            .db
+            .query_row(
+                "SELECT wait_for_speech FROM threads WHERE venue_id=? AND id=?",
+                params![self.id, r.thread_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(true);
+        if !wait_for_speech {
+            return Ok(None);
+        }
         let end: Option<i64> = self.db.query_row(
             "SELECT max(start_ms+duration_ms) FROM active_playback WHERE venue_id=? AND thread_id=?",
             params![self.id, r.thread_id],
@@ -212,6 +223,14 @@ impl Venue<'_> {
             return Ok(None);
         };
         let (bytes, segments, duration) = audio(raw)?;
+        let prev_end: Option<i64> = self.db.query_row(
+            "SELECT max(start_ms+duration_ms) FROM active_playback
+             WHERE venue_id=? AND thread_id=? AND pending IS NULL",
+            params![self.id, r.thread_id],
+            |row| row.get(0),
+        )?;
+        let start_ms = (now_ms() + LEAD).max(prev_end.unwrap_or(0));
+        let expires = ((start_ms + duration) / 1000).max(self.now) + 600;
         let id = Uuid::new_v4().to_string();
         self.db.execute(
             "INSERT INTO playback VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?)",
@@ -222,11 +241,11 @@ impl Venue<'_> {
                 r.thread_id,
                 p,
                 post,
-                now_ms() + LEAD,
+                start_ms,
                 duration,
                 segments,
                 bytes,
-                self.now + 600
+                expires
             ],
         )?;
         Ok(Some(id))

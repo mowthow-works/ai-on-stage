@@ -240,7 +240,7 @@ impl Subscription {
                     json!({"kind":kind,"thread_id":thread,"participant_id":participant,"turn_id":reference}),
                 ));
             }
-            if lobby && matches!(kind.as_str(), "prefetch" | "discard" | "scene" | "recording_changed") {
+            if lobby && matches!(kind.as_str(), "prefetch" | "discard" | "scene" | "recording_changed" | "thread_settings") {
                 continue;
             }
             if kind == "application" && !access.manager {
@@ -292,7 +292,7 @@ impl Subscription {
                 // An adjacent stage needs fresh sidebar metadata, never the
                 // other thread's cast changes, playback or message bodies.
                 if other && self.req.thread_summaries {
-                    if matches!(kind.as_str(), "prefetch" | "discard" | "scene") {
+                    if matches!(kind.as_str(), "prefetch" | "discard" | "scene" | "thread_settings") {
                         continue;
                     }
                     return Ok(Delivery::Change(

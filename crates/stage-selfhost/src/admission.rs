@@ -70,6 +70,9 @@ pub struct Request {
     pub expected_scene_revision: Option<i64>,
     pub recording_id: String,
     pub start_immediately: bool,
+    pub max_rounds: Option<i64>,
+    pub wait_for_speech: Option<bool>,
+    pub relay_prompt: Option<String>,
     #[serde(skip)]
     pub promoting: Option<String>,
 }

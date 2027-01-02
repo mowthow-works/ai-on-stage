@@ -60,11 +60,19 @@ fn tools() -> Value {
         }
         let description = match action {
             "create_thread" => {
-                for key in ["topic", "memo", "moderator_id"] {
+                for key in ["topic", "memo", "moderator_id", "relay_prompt"] {
                     properties[key] = json!({"type":"string"})
                 }
+                properties["max_rounds"] = json!({"type":"integer","minimum":1,"maximum":50,"default":20});
+                properties["wait_for_speech"] = json!({"type":"boolean","default":true});
                 required.push("topic");
-                "お題と司会を指定して作成。開始は board_start_relay"
+                "お題と司会・会話設定（発言上限1〜50・鑑賞モード・会話ルール最大1000文字）を指定して作成。開始は board_start_relay"
+            }
+            "update_thread_settings" => {
+                properties["max_rounds"] = json!({"type":"integer","minimum":1,"maximum":50});
+                properties["wait_for_speech"] = json!({"type":"boolean"});
+                properties["relay_prompt"] = json!({"type":"string"});
+                "作成者・管理者が開始前または停止中のスレッドの発言上限・鑑賞モード・会話ルールを更新"
             }
             "assign_moderator" => {
                 properties["moderator_id"] = json!({"type":"string"});

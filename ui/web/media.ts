@@ -41,6 +41,8 @@ const buffers = new Map<string, { cancel: AbortController; ready: Promise<AudioB
 type BufferedClip = NonNullable<ReturnType<typeof buffers.get>>;
 const wavInProgress = new Map<string, BufferedClip>();
 const scheduled = new Set<string>();
+let scheduleChain: Promise<void> = Promise.resolve();
+let scheduleGen = 0;
 const playing = new Map<
   AudioBufferSourceNode,
   {
@@ -131,6 +133,8 @@ function updateDisplay(time: number) {
 }
 
 function clearAudio() {
+  scheduleGen++;
+  scheduleChain = Promise.resolve();
   for (const node of playing.keys()) node.stop();
   playing.clear();
   for (const b of buffers.values()) b.cancel.abort();
@@ -357,6 +361,23 @@ function decode(clip: Clip, body: object, signal: AbortSignal) {
     return stream.then(() => ctx!.decodeAudioData(bytes.buffer)).catch(() => null);
   });
 }
+async function awaitWithDeadline<T>(
+  promise: Promise<T | null>,
+  ms: number,
+): Promise<T | null> {
+  let timer = 0;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = window.setTimeout(() => resolve(null), Math.max(0, ms));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function schedule(
   clip: Clip,
   p: StagePost,
@@ -364,14 +385,7 @@ async function schedule(
   start: number,
 ) {
   // The deadline selects one audio source. A late response cannot play again.
-  let timer = 0;
-  const decoded = await Promise.race([
-    entry.ready[0],
-    new Promise<null>((resolve) => {
-      timer = window.setTimeout(() => resolve(null), Math.max(0, start - Date.now() + 180));
-    }),
-  ]);
-  clearTimeout(timer);
+  const decoded = await awaitWithDeadline(entry.ready[0], start - Date.now() + 180);
   if (buffers.get(clip.id) !== entry) return;
   if (!decoded) {
     entry.cancel.abort();
@@ -379,15 +393,25 @@ async function schedule(
     else queueText(p);
     return;
   }
-  let time = ctx!.currentTime + (start - Date.now()) / 1000;
+  let time = ctx!.currentTime + Math.max(0, start - Date.now()) / 1000;
   for (const [node, slot] of playing) {
     if (node.buffer) time = Math.max(time, slot.time + node.buffer.duration);
   }
   let audible = false;
   for (let i = 0; i < entry.ready.length; i++) {
-    const b = i === 0 ? decoded : await entry.ready[i];
-    if (buffers.get(clip.id) !== entry) return;
-    if (!b) break;
+    let b: AudioBuffer | null;
+    if (i === 0) {
+      b = decoded;
+    } else {
+      const waitMs = Math.max(0, (time - ctx!.currentTime) * 1000) + 180;
+      b = await awaitWithDeadline(entry.ready[i], waitMs);
+      if (buffers.get(clip.id) !== entry) return;
+      if (!b) {
+        entry.cancel.abort();
+        break;
+      }
+    }
+    time = Math.max(time, ctx!.currentTime);
     const node = play(p.post_id, p.participant_id, b, time, clip.segments[i].emotion);
     audible ||= !!node && !!playing.get(node)?.audible;
     time += b.duration;
@@ -419,7 +443,10 @@ export function sync(data: Snapshot, auth: Session, thread: string, historyThrou
       });
   }
   const valid = (id: string) => data.stage?.posts.some((p) => p.post_id === id && !p.withdrawn);
-  if (data.stage?.archived || data.stage?.state === "stopped") {
+  if (
+    data.stage?.archived ||
+    (data.stage?.state === "stopped" && data.stage.stop_reason !== "max_rounds_reached")
+  ) {
     clearAudio();
     return;
   }
@@ -439,7 +466,8 @@ export function sync(data: Snapshot, auth: Session, thread: string, historyThrou
   for (const id of scheduled) if (!valid(id)) scheduled.delete(id);
   paint();
   if (ctx?.state !== "running" || mode.value === "mute") return;
-  for (const clip of data.playback) {
+  const ordered = [...data.playback].sort((a, b) => a.start - b.start);
+  for (const clip of ordered) {
     if (!clip.segments.length) continue;
     const p = data.stage?.posts.find((p) => p.post_id === clip.post_id && !p.withdrawn);
     if (clip.post_id && (!p || scheduled.has(clip.post_id))) continue;
@@ -459,13 +487,22 @@ export function sync(data: Snapshot, auth: Session, thread: string, historyThrou
     }
     if (p) {
       const entry = buffers.get(clip.id)!;
+      const myGen = scheduleGen;
       wavInProgress.set(p.post_id, entry);
-      void schedule(clip, p, entry, start).finally(() => {
-        if (wavInProgress.get(p.post_id) !== entry) return;
-        wavInProgress.delete(p.post_id);
-        readNext();
-        paint();
-      });
+      scheduleChain = scheduleChain
+        .then(() => {
+          if (myGen !== scheduleGen || buffers.get(clip.id) !== entry) return;
+          return schedule(clip, p, entry, start);
+        })
+        .catch(() => {
+          entry.cancel.abort();
+        })
+        .finally(() => {
+          if (wavInProgress.get(p.post_id) !== entry) return;
+          wavInProgress.delete(p.post_id);
+          readNext();
+          paint();
+        });
     }
   }
 }
