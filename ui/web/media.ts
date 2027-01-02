@@ -1,5 +1,26 @@
 import { scope, send, type Post, type Session, type Snapshot, type StagePost } from "./transport";
 import { computeLipSyncEnvelope } from "../src/audio/envelope";
+import {
+  getCustomAvatarUrl,
+  getParticipantAudioPref,
+  type ChibiVoiceId,
+  type ParticipantPrefScope,
+} from "./participantPrefs";
+
+let prefScope: ParticipantPrefScope | null = null;
+const muteGen = new Map<string, number>();
+const getMuteGen = (pid: string) => muteGen.get(pid) ?? 0;
+const isParticipantMuted = (pid: string) => getParticipantAudioPref(prefScope, pid).muted;
+const getParticipantVoiceId = (pid: string): ChibiVoiceId =>
+  getParticipantAudioPref(prefScope, pid).chibiVoiceId;
+
+export function setParticipantAudioScope(scope: ParticipantPrefScope | null) {
+  prefScope = scope;
+}
+
+export function repaint() {
+  paint();
+}
 
 type Avatar = { pid: string; img: HTMLImageElement; offline: boolean };
 let avatars: () => Avatar[];
@@ -57,7 +78,7 @@ const playing = new Map<
   }
 >();
 let frame = 0;
-let reading: { post: StagePost; requestId: string } | undefined;
+let reading: { post: StagePost; requestId: string; muteGen: number } | undefined;
 let nextRequestId = 0;
 const speechQueue: StagePost[] = [];
 let speaking: AudioBufferSourceNode | undefined;
@@ -175,6 +196,54 @@ export function bind(select: HTMLSelectElement, button: HTMLButtonElement, targe
     }
   };
 }
+export function onParticipantMuted(pid: string) {
+  muteGen.set(pid, getMuteGen(pid) + 1);
+  const toText: StagePost[] = [];
+  const collect = (post: StagePost | undefined) => {
+    if (post && !post.withdrawn && !toText.some((x) => x.post_id === post.post_id)) {
+      toText.push(post);
+    }
+  };
+  for (const [node, slot] of playing) {
+    if (slot.pid === pid) {
+      node.stop();
+      playing.delete(node);
+      if (speaking === node) speaking = undefined;
+      collect(current?.stage?.posts.find((p) => p.post_id === slot.post));
+    }
+  }
+  if (reading?.post.participant_id === pid) {
+    const post = reading.post;
+    reading = undefined;
+    collect(post);
+  }
+  for (const clip of current?.playback ?? []) {
+    if (clip.participant_id === pid) {
+      const entry = buffers.get(clip.id);
+      if (entry) {
+        entry.cancel.abort();
+        buffers.delete(clip.id);
+      }
+      if (clip.post_id && wavInProgress.has(clip.post_id)) {
+        wavInProgress.delete(clip.post_id);
+        collect(current?.stage?.posts.find((p) => p.post_id === clip.post_id));
+      }
+    }
+  }
+  // Preserve original FIFO order when moving queued TTS posts to text display.
+  const kept: StagePost[] = [];
+  for (const queued of speechQueue) {
+    if (queued.participant_id === pid) collect(queued);
+    else kept.push(queued);
+  }
+  speechQueue.length = 0;
+  speechQueue.push(...kept);
+  toText.sort((a, b) => a.res_no - b.res_no);
+  for (const post of toText) queueText(post);
+  readNext();
+  paint();
+}
+
 export function cancelPost(id: string) {
   textQueue.delete(id);
   wavInProgress.delete(id);
@@ -223,9 +292,11 @@ function paint() {
           (a) => a.participant_id === pid && a.emotion === e && a.mouth === m,
         )?.id ?? "",
       );
+    const customSrc = offline ? undefined : getCustomAvatarUrl(pid);
     const src = offline
       ? img.dataset.default!
-      : find(emotion, mouth) ||
+      : customSrc ||
+        find(emotion, mouth) ||
         find("neutral", mouth) ||
         find(emotion, "closed") ||
         find("neutral", "closed") ||
@@ -279,7 +350,7 @@ function play(post: string, pid: string, buffer: AudioBuffer, time: number, emot
 }
 function synth(p: StagePost) {
   if (p.withdrawn) return;
-  if (!p.speech_text || ctx?.state !== "running" || mode.value === "mute") {
+  if (!p.speech_text || ctx?.state !== "running" || mode.value === "mute" || isParticipantMuted(p.participant_id)) {
     queueText(p);
     return;
   }
@@ -291,8 +362,13 @@ function readNext() {
   if (reading || speaking || playing.size || wavInProgress.size || ctx?.state !== "running") return;
   const p = speechQueue.shift();
   if (!p) return;
+  if (isParticipantMuted(p.participant_id)) {
+    queueText(p);
+    readNext();
+    return;
+  }
   const requestId = String(++nextRequestId);
-  reading = { post: p, requestId };
+  reading = { post: p, requestId, muteGen: getMuteGen(p.participant_id) };
   if (!worker) {
     worker = new Worker(new URL("../src/audio/tts.worker.ts", import.meta.url), { type: "module" });
     const active = worker;
@@ -309,6 +385,7 @@ function readNext() {
     worker.onmessage = ({ data }) => {
       if (active !== worker || !reading || data.speechId !== reading.requestId) return;
       const post = reading.post;
+      const reqMuteGen = reading.muteGen;
       if (data.type === "error" || (data.type === "synthesized" && !data.audio.length)) {
         queueText(post);
         reading = undefined;
@@ -317,6 +394,12 @@ function readNext() {
         return;
       }
       if (data.type !== "synthesized") return;
+      if (isParticipantMuted(post.participant_id) || getMuteGen(post.participant_id) !== reqMuteGen) {
+        queueText(post);
+        reading = undefined;
+        readNext();
+        return;
+      }
       const b = ctx!.createBuffer(1, data.audio.length, data.sampleRate);
       b.getChannelData(0).set(data.audio);
       const at = current?.playback.find((x) => x.post_id === post.post_id)?.start;
@@ -329,7 +412,12 @@ function readNext() {
       readNext();
     };
   }
-  worker.postMessage({ type: "synthesize", speechId: requestId, text: p.speech_text, voiceId: "mio" });
+  worker.postMessage({
+    type: "synthesize",
+    speechId: requestId,
+    text: p.speech_text,
+    voiceId: getParticipantVoiceId(p.participant_id),
+  });
 }
 export function speak(p: StagePost) {
   if (current?.stage?.archived || current?.stage?.state === "stopped") return;
@@ -384,9 +472,20 @@ async function schedule(
   entry: BufferedClip,
   start: number,
 ) {
+  const startMuteGen = getMuteGen(p.participant_id);
+  if (isParticipantMuted(p.participant_id)) {
+    entry.cancel.abort();
+    queueText(p);
+    return;
+  }
   // The deadline selects one audio source. A late response cannot play again.
   const decoded = await awaitWithDeadline(entry.ready[0], start - Date.now() + 180);
   if (buffers.get(clip.id) !== entry) return;
+  if (isParticipantMuted(p.participant_id) || getMuteGen(p.participant_id) !== startMuteGen) {
+    entry.cancel.abort();
+    queueText(p);
+    return;
+  }
   if (!decoded) {
     entry.cancel.abort();
     if (Date.now() < start + clip.duration) synth(p);
@@ -410,6 +509,10 @@ async function schedule(
         entry.cancel.abort();
         break;
       }
+    }
+    if (isParticipantMuted(p.participant_id) || getMuteGen(p.participant_id) !== startMuteGen) {
+      entry.cancel.abort();
+      break;
     }
     time = Math.max(time, ctx!.currentTime);
     const node = play(p.post_id, p.participant_id, b, time, clip.segments[i].emotion);
@@ -476,6 +579,10 @@ export function sync(data: Snapshot, auth: Session, thread: string, historyThrou
       if (p.res_no <= historyThrough) continue;
       if (start < Date.now() - 300) continue;
       scheduled.add(p.post_id);
+    }
+    if (isParticipantMuted(clip.participant_id)) {
+      if (p) queueText(p);
+      continue;
     }
     if (mode.value === "chibi") {
       if (p) synth(p);

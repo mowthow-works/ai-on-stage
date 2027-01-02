@@ -991,4 +991,258 @@ mod tests {
         assert_eq!(mime, "application/octet-stream");
         assert_eq!(fetched_bytes.len(), wav.len());
     }
+
+    #[test]
+    fn participant_cast_controls_and_mcp_boundaries() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let venue_id: String = db
+            .query_row("SELECT id FROM venues", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO events(venue_id,id,active) VALUES (?, 'ev1', 1)",
+            [&venue_id],
+        )
+        .unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO participants VALUES
+               ('{venue_id}','alice'),('{venue_id}','bob'),('{venue_id}','obs'),('{venue_id}','lefty');
+             INSERT INTO credentials(venue_id,participant_id,kind,digest,last_use) VALUES
+               ('{venue_id}','alice','human',X'01',unixepoch()),
+               ('{venue_id}','bob','ai',X'02',unixepoch()),
+               ('{venue_id}','obs','human',X'03',unixepoch()),
+               ('{venue_id}','lefty','ai',X'04',unixepoch());
+             INSERT INTO event_members(venue_id,event_id,participant_id,display_name,admission,session,generation,exited,delegated) VALUES
+               ('{venue_id}','ev1','alice','Alice','full','s1',1,0,0),
+               ('{venue_id}','ev1','bob','BobAI','full','s2',1,0,0),
+               ('{venue_id}','ev1','obs','Obs','observer','s3',1,0,0),
+               ('{venue_id}','ev1','lefty','Lefty','full',NULL,1,1,0);"
+        ))
+        .unwrap();
+        let venue = admission::Venue::load(&db, &venue_id).unwrap();
+
+        let created = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "登壇管理テスト".into(),
+                    moderator_id: "alice".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tid = created["thread_id"].as_str().unwrap().to_string();
+
+        // Non-control cannot stage another participant.
+        assert!(matches!(
+            venue.relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "join_thread".into(),
+                    thread_id: tid.clone(),
+                    participant_id: "obs".into(),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Forbidden)
+        ));
+
+        // Creator (control) cannot stage observer or exited participant.
+        for bad in ["obs", "lefty"] {
+            assert!(matches!(
+                venue.relay(
+                    Some("alice"),
+                    false,
+                    true,
+                    &admission::Request {
+                        action: "join_thread".into(),
+                        thread_id: tid.clone(),
+                        participant_id: bad.into(),
+                        ..Default::default()
+                    },
+                ),
+                Err(admission::Error::Forbidden)
+            ));
+        }
+
+        // Creator stages bob, starts relay, then forces active speaker/moderator bob off-stage -> safe stop.
+        let staged = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "join_thread".into(),
+                    thread_id: tid.clone(),
+                    participant_id: "bob".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(staged["participants"].as_array().unwrap().len(), 2);
+
+        venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "start_relay".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // clear_thread_cast rejected while running.
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "clear_thread_cast".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Conflict)
+        ));
+
+        // Force-leaving active turn speaker alice stops the relay safely with left_thread.
+        let stopped = venue
+            .relay(
+                None,
+                true,
+                false,
+                &admission::Request {
+                    action: "leave_thread".into(),
+                    thread_id: tid.clone(),
+                    participant_id: "alice".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(stopped["stop_reason"], "left_thread");
+
+        // Even if bob's admission changes to observer, control can still remove bob from on_stage.
+        db.execute(
+            "UPDATE event_members SET admission='observer' WHERE venue_id=? AND participant_id='bob'",
+            [&venue_id],
+        )
+        .unwrap();
+        let after_bob = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "leave_thread".into(),
+                    thread_id: tid.clone(),
+                    participant_id: "bob".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(after_bob["participants"].as_array().unwrap().len(), 0);
+
+        // Re-stage alice, then clear_thread_cast empties cast and is idempotent on empty cast.
+        venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "join_thread".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            venue.relay(
+                Some("bob"),
+                false,
+                false,
+                &admission::Request {
+                    action: "clear_thread_cast".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Forbidden)
+        ));
+        let cleared = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "clear_thread_cast".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared["participants"].as_array().unwrap().len(), 0);
+        let cleared_again = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "clear_thread_cast".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cleared_again["participants"].as_array().unwrap().len(), 0);
+
+        // MCP blocks board_clear_thread_cast and rejects targeting another participant in join/leave.
+        let mcp_clear = mcp::dispatch(
+            &venue,
+            "alice",
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "board_clear_thread_cast", "arguments": { "session_id": "s1", "thread_id": tid } }
+            }),
+        );
+        assert!(matches!(mcp_clear, Err(admission::Error::Invalid)));
+        let mcp_join_other = mcp::dispatch(
+            &venue,
+            "alice",
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "board_join_thread", "arguments": { "session_id": "s1", "thread_id": tid, "participant_id": "bob" } }
+            }),
+        );
+        assert!(matches!(
+            mcp_join_other,
+            Err(admission::Error::Forbidden | admission::Error::Tool(_, _))
+        ));
+        let mcp_leave_other = mcp::dispatch(
+            &venue,
+            "alice",
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "board_leave_thread", "arguments": { "session_id": "s1", "thread_id": tid, "participant_id": "bob" } }
+            }),
+        );
+        assert!(matches!(
+            mcp_leave_other,
+            Err(admission::Error::Forbidden | admission::Error::Tool(_, _))
+        ));
+    }
 }

@@ -186,6 +186,30 @@ export async function testActions(browser, manager, invite, page) {
   await change(owner, () => click(owner, "再開"));
   await owner.locator("#human-turn-bar:not(.hidden)").waitFor();
 
+  // #94: Personal audio prefs (mute + voice), server-verified manager badge,
+  // control staging/unstaging another member with removal notice, and clear_thread_cast.
+  await change(owner, () => click(owner, "停止"));
+  await owner.locator(".web-manager-badge").filter({ hasText: "👑 管理" }).waitFor();
+  const peerRowOnOwner = owner.locator("#participant-list .participant-row").filter({ hasText: "そら #2" });
+  const peerMuteBtn = peerRowOnOwner.locator("button[data-web-mute]");
+  await peerMuteBtn.click();
+  assert.equal(await peerMuteBtn.getAttribute("aria-pressed"), "true");
+  await peerRowOnOwner.locator("select[data-web-voice]").selectOption("yamato");
+  // Other viewer (peer) is unaffected by owner's personal mute/voice settings.
+  const selfMuteOnPeer = peer.locator("#participant-list .participant-row").filter({ hasText: "そら #2" }).locator("button[data-web-mute]");
+  assert.equal(await selfMuteOnPeer.getAttribute("aria-pressed"), "false");
+
+  // Owner unstages peer -> peer receives non-self removal notice; then re-stages peer and clears all cast.
+  await change(owner, () => peerRowOnOwner.locator("button[data-web-leave-other]").click());
+  await peer.locator(".web-notice").filter({ hasText: "降壇しました" }).waitFor();
+  await change(owner, () => peerRowOnOwner.locator("button[data-web-join-other]").click());
+  await peerRowOnOwner.locator("button[data-web-leave-other]").waitFor();
+  owner.once("dialog", d => d.accept());
+  await change(owner, () => click(owner, "全員降壇"));
+  assert.equal(await button(owner, "全員降壇").count(), 0);
+  // Venue membership remains intact after clearing thread cast.
+  assert.ok((await owner.locator("#participant-list .participant-row").count()) >= 3);
+
   await click(row("見学テスト"), "承認取消");
   await button(row("見学テスト"), "フル参加").waitFor({ state: "hidden" });
   await viewer.locator("#apply").waitFor();

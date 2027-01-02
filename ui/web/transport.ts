@@ -13,6 +13,7 @@ export type Member = Pick<Session, "participant_id" | "admission" | "exited" | "
   kind: string;
   message?: string;
   delegated?: boolean;
+  can_stage?: boolean;
 };
 export type Post = {
   created_at: number;

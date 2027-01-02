@@ -7,6 +7,10 @@ import { entrance, stopEffects } from "./entrance";
 import * as media from "./media";
 import { mountWebRecording, type WebRecordingController } from "./recording";
 import {
+  revokeAllCustomAvatarUrls,
+  syncCustomAvatarsForScope,
+} from "./participantPrefs";
+import {
   buildServerSceneFromPatch,
   clearPersonalScene,
   deleteUserBackground,
@@ -798,6 +802,8 @@ export const reader: StageReader = {
       stopPlayback();
       actions.clear();
       revokeAllMediaUrls();
+      revokeAllCustomAvatarUrls();
+      media.setParticipantAudioScope(null);
       panels.forEach(panel => panel.inert = false);
       active?.abort();
       window.clearInterval(timer);
@@ -893,7 +899,16 @@ export const reader: StageReader = {
           let data = await snapshot(auth, id, signal);
           if (!current()) return;
           currentSnapshot = data;
-          await syncUserBackgrounds(auth, data.venue_id ?? "");
+          const prefScope = {
+            venueId: data.venue_id ?? "",
+            eventId: auth.event_id,
+            viewerId: auth.participant_id,
+          };
+          media.setParticipantAudioScope(prefScope);
+          await Promise.all([
+            syncUserBackgrounds(auth, data.venue_id ?? ""),
+            syncCustomAvatarsForScope(prefScope),
+          ]);
           if (!current()) return;
           render(stageView(data));
           actions.render(auth, data);
@@ -980,6 +995,7 @@ export const reader: StageReader = {
     window.addEventListener("hashchange", load);
     window.addEventListener("pagehide", () => {
       recording.handlePageHide();
+      revokeAllCustomAvatarUrls();
       reset();
     });
     window.addEventListener("pageshow", e => { if (e.persisted) void load(); });

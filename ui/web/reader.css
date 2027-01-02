@@ -7,7 +7,7 @@ body.reader-error .top-info > :not([role=status]) { display: none !important; }
 /* Device and recording controls are only available on desktop. */
 #btn-open-settings, #data-dir-details, #btn-open-thread-history,
 .participant-head-actions, .participant-row-actions, .participant-perms-row,
-#participant-list button, .voice-chip, .stage-card-voice, .stage-voice-wave,
+#participant-list button:not(.web-participant-controls button), .voice-chip, .stage-card-voice, .stage-voice-wave,
 #participant-connection-status, #invite-empty-state, #bulk-leave-sidebar-area,
 #stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
 .top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-return-running-thread, #btn-toggle-edit, #btn-toggle-log, #btn-toggle-immersive, #btn-live-record-toggle, #btn-web-more),
@@ -306,4 +306,62 @@ body.web-compact .workspace[data-drawer-placement="right"][data-drawer-open="tru
     right: 10px;
     z-index: 31;
   }
+}
+
+/* #94 per-participant personal controls & badges */
+.web-participant-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+.web-participant-controls .btn-mini {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.web-participant-controls .btn-mini.active {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+.web-voice-select {
+  font-size: 11px;
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel, #ffffff);
+  color: var(--text-main);
+  max-width: 110px;
+}
+.web-manager-badge {
+  background: #fef3c7 !important;
+  color: #92400e !important;
+  border-color: #fcd34d !important;
+}
+.stage-card-avatar img,
+.stage-avatar img {
+  object-fit: contain;
+}
+.web-rec-mute-hint {
+  font-size: 11px;
+  color: #991b1b;
+  background: #fee2e2;
+  border: 1px solid #fca5a5;
+  border-radius: 999px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+.web-rec-mute-hint[hidden] { display: none !important; }
+.web-local-prefs-foot {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--text-sub);
+}
+.web-orphan-cast-row {
+  opacity: 0.85;
+  border-style: dashed !important;
+  font-size: 12px;
 }

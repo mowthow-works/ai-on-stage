@@ -733,8 +733,18 @@ function renderManagement(data: Snapshot) {
       if (m.admission !== "observer") action("見学のみ", "observer");
       if (m.admission === "pending") action("拒否", "reject");
       else {
-        action("承認取消", "revoke");
-        if (m.kind === "ai" && !m.exited) action("退出", "exit_ai");
+        const revokeBtn = button("承認取消", async () => {
+          await invoke("revoke", { participant_id: m.participant_id, generation: m.generation, reason: "" });
+        });
+        revokeBtn.title = "入場許可を取り消します（再入場には再申請と再承認が必要）";
+        actions.append(revokeBtn);
+        if (m.kind === "ai" && !m.exited) {
+          const exitBtn = button("AI一時退出", async () => {
+            await invoke("exit_ai", { participant_id: m.participant_id, generation: m.generation, reason: "" });
+          });
+          exitBtn.title = "AI を会場から一時退出させます（承認は維持され、再承認なしで再入場できます。スレッド単位の降壇とは異なります）";
+          actions.append(exitBtn);
+        }
         if (admin && m.kind === "human")
           action(m.delegated ? "委譲解除" : "管理を委譲", m.delegated ? "undelegate" : "delegate");
       }

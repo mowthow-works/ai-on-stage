@@ -1,5 +1,17 @@
 import { call, scope, RequestError, type MyTurn, type Session, type Snapshot, type Thread } from "./transport";
 import * as history from "./history";
+import * as media from "./media";
+import {
+  CHIBI_VOICE_OPTIONS,
+  clearAllParticipantPrefsForScope,
+  clearCustomAvatar,
+  getParticipantAudioPref,
+  hasCustomAvatar,
+  saveCustomAvatar,
+  saveParticipantAudioPref,
+  type ChibiVoiceId,
+  type ParticipantPrefScope,
+} from "./participantPrefs";
 
 type Person = { participant_id: string; display_name: string };
 
@@ -181,9 +193,41 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
   let busy = false;
   moderator.onchange = () => { chosenModerator = moderator.value; };
 
+  let prevThreadIdForJoin: string | undefined;
+  let prevJoined = false;
+  let selfLeavingThreadId: string | undefined;
+
+  // Hidden file picker shared for per-participant local custom avatars (never uploaded to server).
+  const avatarFileInput = document.createElement("input");
+  avatarFileInput.type = "file";
+  avatarFileInput.accept = "image/png,image/jpeg,image/webp";
+  avatarFileInput.hidden = true;
+  document.body.appendChild(avatarFileInput);
+  let pendingAvatarTarget: { scope: ParticipantPrefScope; targetId: string; displayName: string } | null = null;
+  avatarFileInput.onchange = () => {
+    const file = avatarFileInput.files?.[0];
+    avatarFileInput.value = "";
+    const req = pendingAvatarTarget;
+    pendingAvatarTarget = null;
+    if (!file || !req) return;
+    void saveCustomAvatar(req.scope, req.targetId, file).then((res) => {
+      if (!res.ok) {
+        notice.textContent = res.error;
+        return;
+      }
+      notice.textContent = `${req.displayName} の表示画像をこの端末専用で差し替えました。`;
+      media.repaint();
+      if (current) renderParticipantControls(current.auth, current.data);
+    });
+  };
+
   function clear() {
     current = undefined;
     turn = draftKey = lastRunningThreadId = undefined;
+    prevThreadIdForJoin = undefined;
+    prevJoined = false;
+    selfLeavingThreadId = undefined;
+    pendingAvatarTarget = null;
     chosenModerator = "";
     saved.clear();
     compose.reset();
@@ -200,11 +244,12 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
     args: object = {},
     done?: (value: T) => void,
     onError?: (msg: string) => void,
+    targetOverride?: { auth: Session; threadId: string },
   ) {
     const view = current;
     if (!view || busy) return;
-    const { auth, data } = view;
-    const id = data.stage?.thread_id ?? "";
+    const auth = targetOverride?.auth ?? view.auth;
+    const id = targetOverride?.threadId ?? view.data.stage?.thread_id ?? "";
     busy = true;
     notice.textContent = "";
     document.body.classList.add("web-sending");
@@ -225,9 +270,11 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
         msg =
           action === "update_thread_settings" && e.status === 409
             ? "音声の再生保留中またはスレッド進行中のため設定を変更できません。少し待ってから再度お試しください。"
-            : action === "pass_turn" || action === "close_thread"
-              ? "この順番はすでに処理済みか、権限・進行状況が変わりました。"
-              : "権限または進行状況が変わりました。最新の状態を確認してください。";
+            : action === "clear_thread_cast" && e.status === 409
+              ? "会話進行中・閉会済み・アーカイブ済みのスレッドでは全員降壇できません。"
+              : action === "pass_turn" || action === "close_thread"
+                ? "この順番はすでに処理済みか、権限・進行状況が変わりました。"
+                : "権限または進行状況が変わりました。最新の状態を確認してください。";
         refresh();
       } else {
         msg = e instanceof RequestError
@@ -371,6 +418,187 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
     });
   }
 
+  function renderParticipantControls(auth: Session, data: Snapshot) {
+    const list = document.getElementById("participant-list");
+    if (!list) return;
+    const visibleMembers = data.members.filter(m => !m.exited);
+    const rows = list.querySelectorAll<HTMLElement>(".participant-row");
+    const prefScope: ParticipantPrefScope = {
+      venueId: data.venue_id ?? "",
+      eventId: auth.event_id,
+      viewerId: auth.participant_id,
+    };
+    const { control, open } = permissions(auth, data);
+    const stage = data.stage;
+    const onStageIds = new Set(stage?.participants.map(p => p.participant_id) ?? []);
+
+    visibleMembers.forEach((m, index) => {
+      const row = rows[index];
+      if (!row) return;
+      row.dataset.webParticipantId = m.participant_id;
+
+      // Inject factual kind / server-verified manager badges without relying on display_name.
+      const mainRow = row.querySelector<HTMLElement>(".participant-row-main");
+      if (mainRow) {
+        mainRow.querySelectorAll(".web-member-badge").forEach(el => el.remove());
+        const kindBadge = document.createElement("span");
+        kindBadge.className = "perm-badge web-member-badge " + (m.kind === "ai" ? "approved" : "observer");
+        kindBadge.textContent = m.kind === "ai" ? "🤖 AI" : "👤 人間";
+        mainRow.append(kindBadge);
+        if (m.delegated) {
+          const mgrBadge = document.createElement("span");
+          mgrBadge.className = "perm-badge web-member-badge web-manager-badge";
+          mgrBadge.textContent = "👑 管理";
+          mgrBadge.title = "サーバーにより管理権限が委譲されている参加者です";
+          mainRow.append(mgrBadge);
+        }
+      }
+
+      row.querySelector(".web-participant-controls")?.remove();
+      const wrap = document.createElement("div");
+      wrap.className = "web-participant-controls";
+
+      // 1) Personal mute toggle (localStorage, viewer-only).
+      const pref = getParticipantAudioPref(prefScope, m.participant_id);
+      const muteBtn = button(pref.muted ? "🔇 ミュート中" : "🔊 音声ON", () => {
+        const nextMuted = !getParticipantAudioPref(prefScope, m.participant_id).muted;
+        const savedRes = saveParticipantAudioPref(prefScope, m.participant_id, { muted: nextMuted });
+        if (!savedRes.ok && savedRes.error) {
+          notice.textContent = savedRes.error;
+          return;
+        }
+        if (nextMuted) media.onParticipantMuted(m.participant_id);
+        window.dispatchEvent(new CustomEvent("web:participant-prefs-changed"));
+        renderParticipantControls(auth, data);
+      });
+      muteBtn.dataset.webMute = m.participant_id;
+      muteBtn.classList.toggle("active", pref.muted);
+      muteBtn.setAttribute("aria-pressed", String(pref.muted));
+      muteBtn.title = "この参加者の音声をこの端末のみミュート切替します（録画音声にも反映）";
+      wrap.append(muteBtn);
+
+      // 2) Personal chibi-tts fallback voice selector (localStorage, viewer-only).
+      const voiceSel = document.createElement("select");
+      voiceSel.className = "web-voice-select";
+      voiceSel.dataset.webVoice = m.participant_id;
+      voiceSel.setAttribute("aria-label", `${m.display_name}の代替音声`);
+      voiceSel.title = "chibi-tts 代替音声の話者（この端末のみ保存・次の読み上げから反映）";
+      for (const opt of CHIBI_VOICE_OPTIONS) {
+        voiceSel.add(new Option(opt.label, opt.id, false, opt.id === pref.chibiVoiceId));
+      }
+      voiceSel.onchange = () => {
+        const savedRes = saveParticipantAudioPref(prefScope, m.participant_id, {
+          chibiVoiceId: voiceSel.value as ChibiVoiceId,
+        });
+        if (!savedRes.ok && savedRes.error) {
+          notice.textContent = savedRes.error;
+          voiceSel.value = savedRes.pref.chibiVoiceId;
+        }
+      };
+      wrap.append(voiceSel);
+
+      // 3) Personal custom avatar replace / reset (IndexedDB, never uploaded to server).
+      const imgBtn = button("🖼 画像", () => {
+        pendingAvatarTarget = {
+          scope: prefScope,
+          targetId: m.participant_id,
+          displayName: m.display_name,
+        };
+        avatarFileInput.click();
+      });
+      imgBtn.dataset.webCustomAvatar = m.participant_id;
+      imgBtn.title = "この参加者の立ち絵をこの端末のみ差し替えます（PNG/WebP/JPG・最大4MB・サーバー未送信）";
+      wrap.append(imgBtn);
+
+      if (hasCustomAvatar(m.participant_id)) {
+        const resetImgBtn = button("↺ 既定", () => {
+          void clearCustomAvatar(prefScope, m.participant_id).then((res) => {
+            if (!res.ok) {
+              notice.textContent = res.error;
+              return;
+            }
+            notice.textContent = `${m.display_name} の表示画像を既定へ戻しました。`;
+            media.repaint();
+            if (current) renderParticipantControls(current.auth, current.data);
+          });
+        });
+        resetImgBtn.dataset.webResetAvatar = m.participant_id;
+        resetImgBtn.title = "個人用カスタム画像を解除して元のアバターへ戻します";
+        wrap.append(resetImgBtn);
+      }
+
+      // 4) Control-only cast management (other participants): stage if can_stage, unstage if currently on_stage.
+      if (control && open && stage) {
+        const isOnStage = onStageIds.has(m.participant_id);
+        const isSelf = m.participant_id === auth.participant_id;
+        if (!isSelf && isOnStage) {
+          const leaveOtherBtn = button("客席へ戻る", () => {
+            void send("leave_thread", { participant_id: m.participant_id });
+          });
+          leaveOtherBtn.dataset.webLeaveOther = m.participant_id;
+          leaveOtherBtn.title = "会場参加を維持したまま、このスレッドから降壇させます";
+          wrap.append(leaveOtherBtn);
+        } else if (!isSelf && !isOnStage && m.can_stage) {
+          const joinOtherBtn = button("＋ 登壇", () => {
+            void send("join_thread", { participant_id: m.participant_id });
+          });
+          joinOtherBtn.dataset.webJoinOther = m.participant_id;
+          joinOtherBtn.title = "この参加者を現在のスレッドへ登壇させます";
+          wrap.append(joinOtherBtn);
+        }
+      }
+
+      row.append(wrap);
+    });
+
+    // Render control-only unstage rows for exited/revoked members still occupying on_stage slots.
+    list.querySelectorAll(".web-orphan-cast-row, .web-local-prefs-foot").forEach(el => el.remove());
+    if (control && open && stage) {
+      const visibleIds = new Set(visibleMembers.map(m => m.participant_id));
+      for (const sp of stage.participants) {
+        if (visibleIds.has(sp.participant_id)) continue;
+        const orphan = document.createElement("div");
+        orphan.className = "participant-row web-orphan-cast-row";
+        const label = document.createElement("span");
+        label.textContent = `${sp.display_name}（退出・取消済／登壇枠残存）`;
+        const leaveOrphanBtn = button("客席へ戻る", () => {
+          void send("leave_thread", { participant_id: sp.participant_id });
+        });
+        leaveOrphanBtn.dataset.webLeaveOther = sp.participant_id;
+        const ctrl = document.createElement("div");
+        ctrl.className = "web-participant-controls";
+        ctrl.append(leaveOrphanBtn);
+        orphan.append(label, ctrl);
+        list.append(orphan);
+      }
+    }
+
+    // Footer hint + one-click reset of device-local personal prefs (for shared browsers).
+    const foot = document.createElement("div");
+    foot.className = "web-local-prefs-foot";
+    const footNote = document.createElement("span");
+    footNote.textContent = "※ 音声・画像設定はこの端末のみ保存";
+    const clearLocalBtn = button("端末設定を消去", () => {
+      if (!window.confirm("この端末に保存されたあなたの個人ミュート・話者・カスタム画像をすべて消去しますか？")) {
+        return;
+      }
+      void clearAllParticipantPrefsForScope(prefScope).then((res) => {
+        // Always resync UI with actual remaining storage state, even on partial failure.
+        media.repaint();
+        window.dispatchEvent(new CustomEvent("web:participant-prefs-changed"));
+        if (current) renderParticipantControls(current.auth, current.data);
+        notice.textContent = res.ok
+          ? "この端末の個人音声・画像設定をすべて消去しました。"
+          : res.error ?? "端末の個人設定消去に失敗しました。";
+      });
+    });
+    const footWrap = document.createElement("div");
+    footWrap.className = "web-participant-controls";
+    footWrap.append(footNote, clearLocalBtn);
+    foot.append(footWrap);
+    list.append(foot);
+  }
+
   function render(auth: Session, data: Snapshot) {
     const previous = current?.data.stage?.thread_id;
     const t = data.stage;
@@ -384,6 +612,23 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
     history.sync(t, auth, refresh);
     const { full, me, control, joined, open, canPost } = permissions(auth, data);
     const name = me?.display_name ?? "";
+
+    // Notify participant when removed from stage by another control user (not self-initiated).
+    const curTid = t?.thread_id;
+    if (curTid && prevThreadIdForJoin === curTid && prevJoined && !joined) {
+      if (selfLeavingThreadId === curTid) {
+        selfLeavingThreadId = undefined;
+      } else {
+        notice.textContent = "管理者または作成者の操作により、このスレッドから降壇しました。";
+      }
+    }
+    if (prevThreadIdForJoin !== curTid) {
+      selfLeavingThreadId = undefined;
+    }
+    prevThreadIdForJoin = curTid;
+    prevJoined = joined;
+
+    renderParticipantControls(auth, data);
 
     // Always synchronize active turn from authoritative snapshot.my_turn (read-only across tabs).
     turn = data.my_turn ?? undefined;
@@ -442,8 +687,10 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
     byId("btn-export-html").textContent = "検索・HTML保存";
     byId("btn-export-html").onclick = history.openHistory;
     if (open && full) {
-      controls.append(button(joined ? "降壇" : "登壇する",
-        () => void send(joined ? "leave_thread" : "join_thread")));
+      controls.append(button(joined ? "降壇" : "登壇する", () => {
+        if (joined) selfLeavingThreadId = id;
+        void send(joined ? "leave_thread" : "join_thread");
+      }));
     }
     if (control && t.state !== "running") {
       controls.append(button(t.archived ? "アーカイブ解除" : "アーカイブ",
@@ -477,6 +724,25 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
               ? "上限50回到達（再開不可）"
               : `上限到達（再開は ${maxTurns + 1} 回以上へ）`;
           controls.append(hint);
+        }
+        if (t.participants.length > 0 && (t.state === "ready" || t.state === "stopped")) {
+          const targetAuth = auth;
+          const targetThreadId = id;
+          const clearCastBtn = button("全員降壇", () => {
+            if (
+              window.confirm(
+                "会場への参加を維持したまま、このスレッドの登壇メンバー全員を客席へ戻しますか？",
+              )
+            ) {
+              selfLeavingThreadId = targetThreadId;
+              void send("clear_thread_cast", {}, undefined, undefined, {
+                auth: targetAuth,
+                threadId: targetThreadId,
+              });
+            }
+          });
+          clearCastBtn.title = "会場を閉じずに、このスレッドの登壇者全員を客席へ戻します";
+          controls.append(clearCastBtn);
         }
         if (t.state === "stopped") {
           controls.append(button("この会議を閉会する", () => {

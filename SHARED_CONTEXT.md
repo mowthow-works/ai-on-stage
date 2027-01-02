@@ -8,9 +8,9 @@
 
 ## Current State ｜ 現在地
 
-- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/93-relay-settings`（起点は `b08e0c7`、`origin/feat/92-relay-controls`）。#90 は最後へ回し、#91〜#94 を先に実装。
-- #85〜#89、#91、#92 まで Push 済み。#93（各参加者の発言上限 1..50・鑑賞モード ON/OFF・会話ルール 1000文字）は実装・自動検証・Codex 最終 LGTM 完了（コミット・Push 待ち）。main 未マージ。
-- #93 で `build:ui`、`build:web`、UI 単体 52 件（壁時計連動の `mediaSchedule.test.ts` 含む）、`stage-selfhost` Rust 単体 7 件（DB v10 `max_rounds`/`wait_for_speech`/`relay_prompt` + `cancel_playback` の `max_rounds_reached` 最終 WAV 保持・ON 保留昇格後の最終 WAV 保持/取得・参加者別リレー累計上限・再開条件・`wait_for_speech=false` WAV 直列予約・1000文字境界含む）、実サーバー＋Edge の拡張 `--actions` / `--media` 結合試験が通過。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
+- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/94-participant-controls`（起点は `723643f`、`origin/feat/93-relay-settings`）。#91〜#94 の実装が完了し、次は最後の #90 へ進む。
+- #85〜#89、#91〜#93 まで Push 済み。#94（参加者ごとの個別ミュート・chibi-tts 話者選択・IndexedDB 個人カスタムアバター・種別/管理バッジ・他者登壇/降壇・スレッド全員降壇 `clear_thread_cast`・共有端末向け個人設定消去）は実装・自動検証・Muse 報告・Codex 最終 LGTM 完了（コミット・Push 待ち）。main 未マージ。
+- #94 で `build:ui`、`build:web`、UI 単体 57 件（`participantPrefs.test.ts` 5 件：スコープ分離・破損/書込失敗・マジックヘッダ＆デコード前 16MP 拒否・部分失敗同期・保存/一括消去競合の非復元含む）、`stage-selfhost` Rust 単体 8 件（他者登壇 `can_stage` 基準・他者降壇 `on_stage` 基準・`clear_thread_cast`・MCP 経路除外含む）、実サーバー＋Edge の拡張 `--actions` / `--media` 結合試験が通過。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
 
 ## Architecture ｜ 設計と理由
 
@@ -48,9 +48,8 @@
 
 ## Next ｜ 最初の作業
 
-1. ユーザー承認後に `#93`（`feat/93-relay-settings`）をコミット・Push。
-2. `#94`（参加者ごとの音声・画像・登壇管理）の仕様整理・設計レビュー・実装へ進む。
-3. 最後に `#90` へ進み、Tauri と Web の回帰試験および[管理機能の回帰項目](https://github.com/mowthow-works/ai-on-stage/issues/90#issuecomment-8290388577)を確認したうえで旧 Web 舞台の重複整理を判断する。
+1. ユーザー承認後に `#94`（`feat/94-participant-controls`）をコミット・Push。
+2. 最後の `#90` へ進み、Tauri と Web の回帰試験および[管理機能の回帰項目](https://github.com/mowthow-works/ai-on-stage/issues/90#issuecomment-8290388577)を確認したうえで旧 Web 舞台の重複整理を判断する。
 
 ## Compare ｜ 判断が割れる場合だけ
 

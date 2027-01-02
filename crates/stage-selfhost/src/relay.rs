@@ -26,6 +26,7 @@ pub const ACTIONS: &[&str] = &[
     "pass_turn",
     "close_thread",
     "update_thread_settings",
+    "clear_thread_cast",
 ];
 pub fn is_action(action: &str) -> bool {
     ACTIONS.contains(&action)
@@ -100,6 +101,18 @@ impl Venue<'_> {
             )
             .optional()?
             .ok_or(Invalid)
+    }
+
+    fn can_stage(&self, p: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(
+            SELECT 1 FROM event_members m JOIN credentials c USING(venue_id,participant_id)
+            WHERE m.venue_id=? AND m.event_id=? AND m.participant_id=?
+            AND m.admission='full' AND NOT m.exited AND m.session IS NOT NULL
+            AND c.digest IS NOT NULL AND c.last_use>?)",
+            params![self.id, self.event, p, self.now - self.ttl],
+            |r| r.get(0),
+        )?)
     }
 
     fn eligible(&self, thread: &str, p: &str) -> Result<bool> {
@@ -872,11 +885,26 @@ impl Venue<'_> {
         match action {
             "post" => return self.post(&t, speaker()?, r),
             "join_thread" => {
-                let participant = speaker()?;
+                let target = if r.participant_id.trim().is_empty() {
+                    speaker()?
+                } else {
+                    r.participant_id.trim()
+                };
+                let is_other = actor.map(|a| a != target).unwrap_or(true);
+                if is_other {
+                    if !control {
+                        return Err(Forbidden);
+                    }
+                    if !self.can_stage(target)? {
+                        return Err(Forbidden);
+                    }
+                } else {
+                    let _ = speaker()?;
+                }
                 if self.db.query_row(
                     "SELECT count(*)>=256 FROM cast_members
                      WHERE venue_id=? AND thread_id=? AND on_stage AND participant_id<>?",
-                    params![self.id, t.id, participant],
+                    params![self.id, t.id, target],
                     |r| r.get::<_, bool>(0),
                 )? {
                     return Err(Conflict);
@@ -884,17 +912,27 @@ impl Venue<'_> {
                 self.db.execute(
                     "INSERT INTO cast_members(venue_id,thread_id,participant_id) VALUES (?,?,?)
                     ON CONFLICT(venue_id,thread_id,participant_id) DO UPDATE SET on_stage=1",
-                    params![self.id, t.id, participant],
+                    params![self.id, t.id, target],
                 )?;
             }
             "leave_thread" => {
-                let p = actor.ok_or(Forbidden)?;
-                self.db.execute("UPDATE cast_members SET on_stage=0 WHERE venue_id=? AND thread_id=? AND participant_id=?",
-                    params![self.id,t.id,p])?;
+                let target = if r.participant_id.trim().is_empty() {
+                    actor.ok_or(Forbidden)?
+                } else {
+                    r.participant_id.trim()
+                };
+                let is_other = actor.map(|a| a != target).unwrap_or(true);
+                if is_other && !control {
+                    return Err(Forbidden);
+                }
+                self.db.execute(
+                    "UPDATE cast_members SET on_stage=0 WHERE venue_id=? AND thread_id=? AND participant_id=?",
+                    params![self.id, t.id, target],
+                )?;
                 let affected: bool = self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM active_turns WHERE venue_id=? AND id=?
                     AND (moderator=? OR speaker=?))",
-                    params![self.id, t.id, p, p],
+                    params![self.id, t.id, target, target],
                     |row| row.get(0),
                 )?;
                 if affected {
@@ -902,6 +940,15 @@ impl Venue<'_> {
                 }
             }
             _ if !control => return Err(Forbidden),
+            "clear_thread_cast" => {
+                if !matches!(t.state.as_str(), "ready" | "stopped") {
+                    return Err(Conflict);
+                }
+                self.db.execute(
+                    "UPDATE cast_members SET on_stage=0 WHERE venue_id=? AND thread_id=? AND on_stage=1",
+                    params![self.id, t.id],
+                )?;
+            }
             "stop_relay" if t.state == "running" => self.stop(&t.id, "manual")?,
             "assign_moderator" if t.state != "running" => {
                 if !self.eligible(&t.id, &r.moderator_id)? {

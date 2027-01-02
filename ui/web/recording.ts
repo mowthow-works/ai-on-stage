@@ -6,6 +6,7 @@ import {
 } from "../src/stage/stageRecorder";
 import { createWebRecordingSink } from "./recorderSink";
 import { acquireRecordingAudioStream, releaseRecordingAudioStream } from "./media";
+import { loadAllParticipantAudioPrefs } from "./participantPrefs";
 import { admin, call, scope as apiScope, type Session, type Snapshot } from "./transport";
 
 const QUALITY_STORAGE_KEY = "ai_on_stage_web_rec_quality_v1";
@@ -97,6 +98,12 @@ export function mountWebRecording(params: {
     saveQualityPreset(val);
   };
   btnTop?.before(qualitySelect);
+  const muteHintBadge = document.createElement("span");
+  muteHintBadge.id = "web-rec-mute-hint";
+  muteHintBadge.className = "web-rec-mute-hint";
+  muteHintBadge.hidden = true;
+  btnTop?.before(muteHintBadge);
+  window.addEventListener("web:participant-prefs-changed", () => renderUi());
 
   const winOverrides = (window as unknown as {
     __STAGE_REC_LIMITS__?: {
@@ -166,11 +173,26 @@ export function mountWebRecording(params: {
     document.body.classList.toggle("web-recording-active", isRec || isBusy);
     document.body.classList.toggle("web-recording-eligible", eligible);
 
+    const mutedCount =
+      latestAuth && latestData
+        ? Object.values(
+            loadAllParticipantAudioPrefs({
+              venueId: latestData.venue_id ?? "",
+              eventId: latestAuth.event_id,
+              viewerId: latestAuth.participant_id,
+            }),
+          ).filter((p) => p.muted).length
+        : 0;
+    const recHint =
+      mutedCount > 0
+        ? `舞台を録画します（※あなたの個人ミュート・話者設定は録画音声にも反映されます／現在 ${mutedCount} 名ミュート中）`
+        : "舞台を録画します（※あなたの個人ミュート・話者設定は録画音声にも反映されます）";
     const showButtons = isRec || isBusy || eligible;
     if (btnTop) {
       btnTop.hidden = !showButtons;
       btnTop.disabled = isBusy;
       btnTop.textContent = isRec ? "■ 録画停止" : phase === "stopping" ? "保存中…" : "🎥 録画";
+      btnTop.title = isRec ? "録画を停止して端末へ保存します" : recHint;
       btnTop.classList.toggle("is-recording", isRec);
       btnTop.setAttribute("aria-pressed", String(isRec));
     }
@@ -178,11 +200,17 @@ export function mountWebRecording(params: {
       btnImmersive.hidden = !showButtons;
       btnImmersive.disabled = isBusy;
       btnImmersive.textContent = isRec ? "■ 停止" : phase === "stopping" ? "保存中…" : "🎥 録画";
+      btnImmersive.title = isRec ? "録画を停止して端末へ保存します" : recHint;
       btnImmersive.classList.toggle("is-recording", isRec);
       btnImmersive.setAttribute("aria-pressed", String(isRec));
     }
     qualitySelect.hidden = !eligible || isRec || isBusy;
     qualitySelect.disabled = isRec || isBusy;
+    muteHintBadge.hidden = !showButtons || mutedCount === 0;
+    if (mutedCount > 0) {
+      muteHintBadge.textContent = `🔇 ${mutedCount}名ミュート中（録画反映）`;
+      muteHintBadge.title = recHint;
+    }
 
     const showPill = isRec || remoteRecording;
     const pillText = isRec ? `🔴 REC ${formatDuration(elapsedSecs)}` : "🔴 録画中";

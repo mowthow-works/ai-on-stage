@@ -168,6 +168,7 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
                                 | "stop_recording"
                                 | "pass_turn"
                                 | "close_thread"
+                                | "clear_thread_cast"
                         ) =>
                 {
                     &name[6..]
@@ -175,6 +176,12 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
                 _ => return Err(Error::Invalid),
             }
             .to_string();
+            if matches!(r.action.as_str(), "join_thread" | "leave_thread")
+                && !r.participant_id.trim().is_empty()
+                && r.participant_id.trim() != p
+            {
+                return Err(v.tool_error(p, &r, Error::Forbidden));
+            }
             let mut data = v.participant(p, &r).map_err(|e| v.tool_error(p, &r, e))?;
             if r.action == "post" {
                 data["accepted"] = json!(true);
