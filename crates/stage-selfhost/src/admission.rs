@@ -66,6 +66,8 @@ pub struct Request {
     pub revision: String,
     pub sprites: Vec<stage_participants::avatar_cache::AvatarSpriteInput>,
     pub audio_segments: Option<Vec<stage_core::pushed_audio::PushedAudioSegment>>,
+    pub scene: Option<Value>,
+    pub expected_scene_revision: Option<i64>,
     #[serde(skip)]
     pub promoting: Option<String>,
 }

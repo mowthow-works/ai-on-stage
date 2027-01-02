@@ -178,6 +178,7 @@ impl Subscription {
         data["avatars"] = v.avatars()?;
         data["playback"] = v.playback(&r.thread_id)?;
         data["server_ms"] = json!(crate::media::now_ms());
+        data["venue_id"] = json!(v.id);
         data["event_id"] = json!(v.event);
         Ok(data)
     }
@@ -209,7 +210,7 @@ impl Subscription {
             let participant: Option<String> = row.get(3)?;
             let reference: Option<String> = row.get(4)?;
             let lobby = self.req.thread_id.is_empty();
-            if lobby && matches!(kind.as_str(), "prefetch" | "discard") {
+            if lobby && matches!(kind.as_str(), "prefetch" | "discard" | "scene") {
                 continue;
             }
             if kind == "application" && !access.manager {
@@ -258,7 +259,7 @@ impl Subscription {
                 // An adjacent stage needs fresh sidebar metadata, never the
                 // other thread's cast changes, playback or message bodies.
                 if other && self.req.thread_summaries {
-                    if matches!(kind.as_str(), "prefetch" | "discard") {
+                    if matches!(kind.as_str(), "prefetch" | "discard" | "scene") {
                         continue;
                     }
                     return Ok(Delivery::Change(

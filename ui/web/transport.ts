@@ -27,6 +27,8 @@ export type StagePost = Post & { speech_text: string };
 export type Thread = {
   archived: boolean;
   history_revision: number;
+  scene?: Record<string, unknown> | null;
+  scene_revision?: number;
   thread_id: string;
   topic: string;
   memo: string;
@@ -42,6 +44,8 @@ export type Thread = {
   posts: Post[];
 };
 export type Snapshot = {
+  venue_id?: string;
+  event_id?: string;
   server_ms: number;
   offset: number;
   avatars: { id: string; participant_id: string; emotion: string; mouth: string }[];

@@ -1306,6 +1306,15 @@ function resolveParticipantSpriteDisplay(
   hasSprites: boolean;
   cutoutUnsuitable: boolean;
 } {
+  if (reader?.scene?.hasAvatarSprites) {
+    const hasSprites = reader.scene.hasAvatarSprites(participantId);
+    return {
+      effectiveMode: resolveEffectiveCastDisplayMode(requestedMode, hasSprites, false),
+      spriteUrl: null,
+      hasSprites,
+      cutoutUnsuitable: false,
+    };
+  }
   if (state.customAvatars.has(participantId)) {
     return {
       effectiveMode: "circle",
@@ -1479,6 +1488,7 @@ async function applySceneVisual(rawScene: SceneState): Promise<void> {
   renderSceneEditControlsState();
   applyCastPlacementsToDom();
   applyLogLayoutVisual(scene.log_layout);
+  reader?.scene?.onSceneApplied?.(scene);
 
   const nonce = ++state.sceneApplyNonce;
   let targetUrl = "/backgrounds/preset_stage_dark.webp";
@@ -1502,6 +1512,18 @@ async function applySceneVisual(rawScene: SceneState): Promise<void> {
       targetUrl.endsWith(".webm")
     ) {
       isVideo = true;
+    }
+  } else if (reader?.scene) {
+    const resolved = await reader.scene.resolveMediaUrl(
+      scene.background_id,
+      scene.background_kind,
+    );
+    if (nonce !== state.sceneApplyNonce) return;
+    if (resolved) {
+      targetUrl = resolved;
+    } else {
+      missingUserBg = true;
+      isVideo = false;
     }
   } else if (state.stageClient) {
     const resolved = await state.stageClient.resolveUserMediaUrl(
@@ -1557,6 +1579,12 @@ async function applySceneVisual(rawScene: SceneState): Promise<void> {
 
     state.appliedBgUrl = targetUrl;
     state.appliedBgKind = "user_video";
+    applyBackdropTreatment(
+      state.lastLuminanceMetrics,
+      scene.dim_override,
+      scene.blur_override,
+      true,
+    );
     els.stageBgVideo.classList.add("is-fading");
     els.stageBgVideo.onloadeddata = () => {
       if (nonce !== state.sceneApplyNonce) return;
@@ -1712,11 +1740,16 @@ function updateLiveScene(
     window.clearTimeout(state.scenePersistTimer);
     state.scenePersistTimer = null;
   }
+  const threadId = state.currentThread?.meta.thread_id;
+  const snapshot: SceneState = normalizeSceneState(merged);
+  if (reader?.scene) {
+    // Save personal state immediately and let platform.ts queue/serialize server sharing per thread.
+    reader.scene.saveScene(threadId ?? null, snapshot, patch);
+    return;
+  }
   if (!state.stageClient) {
     return;
   }
-  const threadId = state.currentThread?.meta.thread_id;
-  const snapshot: SceneState = normalizeSceneState(merged);
   const shouldSaveLayout = options?.persistSceneLayout !== false;
   const sceneKey = sceneKeyFromState(snapshot);
 
@@ -1841,7 +1874,13 @@ function syncLogDrawerLayout(): void {
 
 function setLogDrawerOpen(open: boolean): void {
   state.logDrawer.open = open;
-  if (!state.replay.active) {
+  if (reader?.scene) {
+    // Treat log open/close in Web mode as ephemeral viewing state, never a saved personal override.
+    const nextLayout = clampLogPanelLayout({ ...state.liveScene.log_layout, open });
+    state.liveScene = { ...state.liveScene, log_layout: nextLayout };
+    state.activeScene = { ...state.activeScene, log_layout: nextLayout };
+    applyLogLayoutVisual(nextLayout);
+  } else if (!state.replay.active) {
     updateLiveScene(
       {
         log_layout: { ...state.liveScene.log_layout, open },
@@ -8207,6 +8246,53 @@ function bindEvents(): void {
     setImmersiveMode(false, false);
   });
 
+  bindSceneEditEvents();
+  bindLogFollow();
+
+  window.addEventListener("resize", () => {
+    if (state.resizeTimer !== null) {
+      window.clearTimeout(state.resizeTimer);
+    }
+    state.resizeTimer = window.setTimeout(() => {
+      state.resizeTimer = null;
+      syncLogDrawerLayout();
+    }, 120);
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (state.recordingReplayModalOpen) {
+        ev.preventDefault();
+        closeRecordingReplayModal();
+        return;
+      }
+      if (state.settingsModalOpen) {
+        ev.preventDefault();
+        closeSettingsModal();
+        return;
+      }
+      if (state.diary.open) {
+        ev.preventDefault();
+        closeDiaryModal();
+        return;
+      }
+      if (state.immersiveMode) {
+        ev.preventDefault();
+        setImmersiveMode(false, false);
+      }
+    }
+  });
+
+  window.addEventListener("beforeunload", () => {
+    if (stageRecorder.isRecording()) {
+      void stageRecorder.stopAndSave(true);
+    }
+    releaseStageBgVideo();
+    state.stageClient?.dispose();
+  });
+}
+
+function bindSceneEditEvents(): void {
   els.sceneBgList.addEventListener("click", async (ev) => {
     const delBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-delete-bg-id]");
     if (delBtn) {
@@ -8217,14 +8303,18 @@ function bindEvents(): void {
       }
       const delId = delBtn.dataset.deleteBgId || "";
       const delLabel = delBtn.dataset.deleteBgLabel || delId;
-      if (!delId || !state.stageClient) return;
+      if (!delId || (!state.stageClient && !reader?.scene)) return;
       if (!window.confirm(`ユーザー背景「${delLabel}」を削除しますか？`)) {
         return;
       }
       showSceneEditError(null);
       delBtn.disabled = true;
       try {
-        await state.stageClient.deleteUserBackground(delId);
+        if (reader?.scene) {
+          await reader.scene.deleteBackground(delId);
+        } else if (state.stageClient) {
+          await state.stageClient.deleteUserBackground(delId);
+        }
         state.backgrounds = state.backgrounds.filter((b) => b.background_id !== delId);
         renderSceneBgList();
         if (state.liveScene.background_id === delId) {
@@ -8268,14 +8358,18 @@ function bindEvents(): void {
     const file = els.sceneBgUploadInput.files?.[0];
     if (!file) return;
     showSceneEditError(null);
-    if (!state.stageClient) {
+    if (!state.stageClient && !reader?.scene) {
       showSceneEditError("ローカル HTTP API へ未接続のため背景をアップロードできません");
       return;
     }
     els.btnSceneBgUpload.disabled = true;
     try {
-      const uploaded = await state.stageClient.uploadBackground(file);
-      state.backgrounds = await state.stageClient.listBackgrounds();
+      const uploaded = reader?.scene
+        ? await reader.scene.uploadImage(file)
+        : await state.stageClient!.uploadBackground(file);
+      state.backgrounds = reader?.scene
+        ? await reader.scene.listBackgrounds()
+        : await state.stageClient!.listBackgrounds();
       renderSceneBgList();
       updateLiveScene(
         {
@@ -8285,7 +8379,7 @@ function bindEvents(): void {
         { restoreSavedForBgSwitch: true },
       );
     } catch (err) {
-      showSceneEditError(String(err));
+      showSceneEditError(err instanceof Error ? err.message : String(err));
     } finally {
       els.btnSceneBgUpload.disabled = false;
     }
@@ -8304,15 +8398,19 @@ function bindEvents(): void {
     const file = els.sceneBgVideoInput.files?.[0];
     if (!file) return;
     showSceneEditError(null);
-    if (!state.stageClient) {
+    if (!state.stageClient && !reader?.scene) {
       showSceneEditError("ローカル HTTP API へ未接続のため背景動画をアップロードできません");
       return;
     }
     els.btnSceneBgVideo.disabled = true;
     try {
       const meta = await probeVideoPlayability(file);
-      const uploaded = await state.stageClient.uploadVideoBackground(file, meta);
-      state.backgrounds = await state.stageClient.listBackgrounds();
+      const uploaded = reader?.scene
+        ? await reader.scene.uploadVideo(file, meta)
+        : await state.stageClient!.uploadVideoBackground(file, meta);
+      state.backgrounds = reader?.scene
+        ? await reader.scene.listBackgrounds()
+        : await state.stageClient!.listBackgrounds();
       renderSceneBgList();
       updateLiveScene(
         {
@@ -8322,7 +8420,7 @@ function bindEvents(): void {
         { restoreSavedForBgSwitch: true },
       );
     } catch (err) {
-      showSceneEditError(String(err));
+      showSceneEditError(err instanceof Error ? err.message : String(err));
     } finally {
       els.btnSceneBgVideo.disabled = false;
     }
@@ -8423,6 +8521,16 @@ function bindEvents(): void {
 
   els.btnSceneReset.addEventListener("click", async () => {
     if (state.replay.active) return;
+    if (reader?.scene) {
+      if (state.scenePersistTimer !== null) {
+        window.clearTimeout(state.scenePersistTimer);
+        state.scenePersistTimer = null;
+      }
+      const next = await reader.scene.resetScene(state.currentThread?.meta.thread_id ?? null);
+      state.liveScene = normalizeSceneState(next);
+      void applySceneVisual(state.liveScene);
+      return;
+    }
     const key = sceneKeyFromState(state.liveScene);
     delete state.savedSceneLayouts[key];
     if (state.stageClient) {
@@ -8443,6 +8551,7 @@ function bindEvents(): void {
   // 住人カードの編集モード限定ドラッグ移動 & 右下リサイズハンドル拡大縮小
   els.stageGrid.addEventListener("pointerdown", (ev) => {
     if (!state.editMode || state.replay.active) return;
+    if (document.body.classList.contains("web-compact") || document.body.classList.contains("web-coarse-edit")) return;
     if (ev.button !== 0) return;
     const target = ev.target as HTMLElement;
     const card = target.closest<HTMLElement>(".stage-card");
@@ -8524,6 +8633,7 @@ function bindEvents(): void {
   // ログドッキング幅／高さリサイズ（通常時・編集時ともに操作可・Muse合意）
   els.logDockResizer.addEventListener("pointerdown", (ev) => {
     if (state.replay.active) return;
+    if (document.body.classList.contains("web-compact") || document.body.classList.contains("web-coarse-edit")) return;
     if (ev.button !== 0) return;
     const mode = state.liveScene.log_layout.mode;
     if (mode === "floating") return;
@@ -8576,6 +8686,7 @@ function bindEvents(): void {
   // ログヘッダドラッグによるフローティング移動 & ワークスペース端 64px スナップドッキング（編集モード限定）
   els.logDrawerHead.addEventListener("pointerdown", (ev) => {
     if (!state.editMode || state.replay.active) return;
+    if (document.body.classList.contains("web-compact") || document.body.classList.contains("web-coarse-edit")) return;
     if (ev.button !== 0) return;
     if ((ev.target as HTMLElement).closest("button")) return;
     ev.preventDefault();
@@ -8665,6 +8776,7 @@ function bindEvents(): void {
   // フローティングログ右下リサイズ（編集モード限定）
   els.logFloatResizer.addEventListener("pointerdown", (ev) => {
     if (!state.editMode || state.replay.active) return;
+    if (document.body.classList.contains("web-compact") || document.body.classList.contains("web-coarse-edit")) return;
     if (state.liveScene.log_layout.mode !== "floating") return;
     if (ev.button !== 0) return;
     ev.preventDefault();
@@ -8706,50 +8818,6 @@ function bindEvents(): void {
     els.logFloatResizer.addEventListener("pointermove", onMove);
     els.logFloatResizer.addEventListener("pointerup", onEnd);
     els.logFloatResizer.addEventListener("pointercancel", onEnd);
-  });
-
-  bindLogFollow();
-
-  window.addEventListener("resize", () => {
-    if (state.resizeTimer !== null) {
-      window.clearTimeout(state.resizeTimer);
-    }
-    state.resizeTimer = window.setTimeout(() => {
-      state.resizeTimer = null;
-      syncLogDrawerLayout();
-    }, 120);
-  });
-
-  window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
-      if (state.recordingReplayModalOpen) {
-        ev.preventDefault();
-        closeRecordingReplayModal();
-        return;
-      }
-      if (state.settingsModalOpen) {
-        ev.preventDefault();
-        closeSettingsModal();
-        return;
-      }
-      if (state.diary.open) {
-        ev.preventDefault();
-        closeDiaryModal();
-        return;
-      }
-      if (state.immersiveMode) {
-        ev.preventDefault();
-        setImmersiveMode(false, false);
-      }
-    }
-  });
-
-  window.addEventListener("beforeunload", () => {
-    if (stageRecorder.isRecording()) {
-      void stageRecorder.stopAndSave(true);
-    }
-    releaseStageBgVideo();
-    state.stageClient?.dispose();
   });
 }
 
@@ -9239,8 +9307,18 @@ function renderReaderView({ participants, threads, detail }: import("./platform/
   state.speechConfig.enabled = false;
   if (switched) {
     state.logDrawer.autoFollow = true;
-    const scene = detail ? extractLatestThreadScene(detail) : DEFAULT_SCENE_STATE;
-    state.liveScene = { ...scene, speech_display_mode: "bubble", log_layout: { ...scene.log_layout, open: !!detail } };
+    if (state.scenePersistTimer !== null) {
+      window.clearTimeout(state.scenePersistTimer);
+      state.scenePersistTimer = null;
+    }
+    if (reader?.scene) {
+      state.liveScene = normalizeSceneState(
+        reader.scene.resolveInitialScene(detail?.meta.thread_id ?? null),
+      );
+    } else {
+      const scene = detail ? extractLatestThreadScene(detail) : DEFAULT_SCENE_STATE;
+      state.liveScene = { ...scene, speech_display_mode: "bubble", log_layout: { ...scene.log_layout, open: !!detail } };
+    }
     void applySceneVisual(state.liveScene);
   }
   renderThreadList();
@@ -9260,9 +9338,13 @@ function renderReaderView({ participants, threads, detail }: import("./platform/
 
 async function bootstrap(): Promise<void> {
   if (reader) {
+    state.backgrounds = [...FALLBACK_PRESET_BACKGROUNDS];
+    renderSceneBgList();
+    bindSceneEditEvents();
     bindLogFollow();
     syncLogDrawerLayout();
     els.btnToggleSidebar.onclick = () => els.sidebar.classList.toggle("collapsed");
+    els.btnToggleEdit.onclick = els.btnImmersiveEdit.onclick = () => setEditMode(!state.editMode);
     els.btnToggleLog.onclick = els.btnImmersiveLog.onclick = () => setLogDrawerOpen(!state.logDrawer.open);
     els.btnCloseLog.onclick = () => setLogDrawerOpen(false);
     els.btnToggleImmersive.onclick = () => setImmersiveMode(!state.immersiveMode);
@@ -9271,16 +9353,41 @@ async function bootstrap(): Promise<void> {
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") setImmersiveMode(false);
     });
-    return reader.start(renderReaderView, (post, speaking) => {
-      if (!post) {
-        state.activeSpeechDisplay = null;
-        renderSpeechDisplay();
-        return;
-      }
-      const speaker = state.participants.find(p => p.participant_id === post.participant_id);
-      setLiveSpeechDisplay(post.post_id, post.participant_id, post.display_name,
-        speaker?.manifest.accent_color ?? "", post.body, speaking);
-    });
+    return reader.start(
+      renderReaderView,
+      (post, speaking) => {
+        if (!post) {
+          state.activeSpeechDisplay = null;
+          renderSpeechDisplay();
+          return;
+        }
+        const speaker = state.participants.find(p => p.participant_id === post.participant_id);
+        setLiveSpeechDisplay(post.post_id, post.participant_id, post.display_name,
+          speaker?.manifest.accent_color ?? "", post.body, speaking);
+      },
+      {
+        applyScene(scene) {
+          state.liveScene = normalizeSceneState(scene);
+          void applySceneVisual(state.liveScene);
+        },
+        setSpeechMode(mode) {
+          updateLiveScene({ speech_display_mode: mode });
+        },
+        getSpeechMode() {
+          return state.liveScene.speech_display_mode;
+        },
+        getLogOpen() {
+          return state.logDrawer.open;
+        },
+        setEditMode(open) {
+          setEditMode(open);
+        },
+        setBackgrounds(items) {
+          state.backgrounds = [...FALLBACK_PRESET_BACKGROUNDS, ...items];
+          renderSceneBgList();
+        },
+      },
+    );
   }
   bindEvents();
   await subscribeTauriEvents();

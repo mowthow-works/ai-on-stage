@@ -19,6 +19,7 @@ pub const ACTIONS: &[&str] = &[
     "wait_for_turn",
     "post",
     "relay_settings",
+    "set_thread_scene",
 ];
 pub fn is_action(action: &str) -> bool {
     ACTIONS.contains(&action)
@@ -53,13 +54,15 @@ struct Thread {
     res_no: i64,
     archived: bool,
     history_revision: i64,
+    scene_json: Option<String>,
+    scene_revision: i64,
 }
 
 impl Venue<'_> {
     fn thread(&self, id: &str) -> Result<Thread> {
         self.db
             .query_row(
-                "SELECT topic,memo,creator,moderator,state,reason,possible_sent,round,res_no,archived,history_revision
+                "SELECT topic,memo,creator,moderator,state,reason,possible_sent,round,res_no,archived,history_revision,scene_json,scene_revision
             FROM threads WHERE venue_id=? AND id=?",
                 params![self.id, id],
                 |r| {
@@ -76,6 +79,8 @@ impl Venue<'_> {
                         res_no: r.get(8)?,
                         archived:r.get(9)?,
                         history_revision:r.get(10)?,
+                        scene_json:r.get(11)?,
+                        scene_revision:r.get(12)?,
                     })
                 },
             )
@@ -135,6 +140,7 @@ impl Venue<'_> {
         Ok(
             json!({"thread_id":t.id,"topic":t.topic,"memo":t.memo,"creator_id":t.creator,
             "archived":t.archived,"history_revision":t.history_revision,
+            "scene_revision":t.scene_revision,
             "moderator_id":t.moderator,"state":t.state,"stop_reason":t.reason,
             "possible_sent":t.possible_sent,"recovery_actions":actions,"round":t.round,
             "latest_res_no":t.res_no,"updated_at":updated,"participants":self.cast(&t.id,None)?}),
@@ -446,6 +452,11 @@ impl Venue<'_> {
         }
         if action == "read_thread" {
             let mut data = self.summary(&t, control)?;
+            data["scene"] = t
+                .scene_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
             data["posts"] = json!(self.history(&t.id, r.after_res_no.unwrap_or(0), false)?);
             let mut stmt = self.db.prepare(
                 "SELECT seq,kind,moderator,reason,possible_sent FROM thread_log
@@ -474,6 +485,46 @@ impl Venue<'_> {
                 params![archived, self.id, t.id],
             )?;
             return Ok(json!({"archived":archived}));
+        }
+        if action == "set_thread_scene" {
+            if !control {
+                return Err(Forbidden);
+            }
+            if t.archived {
+                return Err(Conflict);
+            }
+            let Some(expected) = r.expected_scene_revision else {
+                return Err(Invalid);
+            };
+            if expected != t.scene_revision {
+                return Err(Conflict);
+            }
+            let sanitized = match &r.scene {
+                None | Some(Value::Null) => None,
+                Some(raw) => Some(sanitize_thread_scene(raw)?),
+            };
+            let next_json = sanitized.map(|v| v.to_string());
+            if next_json.as_deref().map_or(0, str::len) > 32 * 1024 {
+                return Err(Invalid);
+            }
+            if next_json != t.scene_json {
+                let updated = self.db.execute(
+                    "UPDATE threads SET scene_json=?1, scene_revision=scene_revision+1
+                     WHERE venue_id=?2 AND id=?3 AND scene_revision=?4",
+                    params![next_json, self.id, t.id, t.scene_revision],
+                )?;
+                if updated != 1 {
+                    return Err(Conflict);
+                }
+            }
+            let refreshed = self.thread(&t.id)?;
+            let mut data = self.summary(&refreshed, control)?;
+            data["scene"] = refreshed
+                .scene_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
+            return Ok(data);
         }
         if t.archived || (t.state == "closed" && action != "post") {
             return Err(Conflict);
@@ -546,4 +597,104 @@ impl Venue<'_> {
 }
 fn simple_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+fn clamp_f64(v: f64, min: f64, max: f64) -> f64 {
+    if !v.is_finite() {
+        return min;
+    }
+    (v.clamp(min, max) * 1000.0).round() / 1000.0
+}
+
+const ALLOWED_PRESET_BACKGROUNDS: &[&str] = &[
+    "preset_cyberspace_video",
+    "preset_pop_room_video",
+    "preset_stage_dark",
+    "preset_warm_lounge",
+    "preset_daylight_sky",
+    "preset_board_minimal",
+];
+
+fn sanitize_thread_scene(raw: &Value) -> Result<Value> {
+    let obj = raw.as_object().ok_or(Invalid)?;
+    // Reject device-local user media from being persisted on the server.
+    let bg_kind = obj
+        .get("background_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("preset");
+    if bg_kind != "preset" {
+        return Err(Invalid);
+    }
+    let bg_id = obj
+        .get("background_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| ALLOWED_PRESET_BACKGROUNDS.contains(s))
+        .ok_or(Invalid)?;
+    let dim_override = match obj.get("dim_override").and_then(Value::as_str) {
+        Some(v @ ("auto" | "light" | "strong" | "off")) => v,
+        _ => "auto",
+    };
+    let blur_override = match obj.get("blur_override").and_then(Value::as_str) {
+        Some(v @ ("off" | "light" | "strong")) => v,
+        _ => "off",
+    };
+    let speech_display_mode = match obj.get("speech_display_mode").and_then(Value::as_str) {
+        Some("bubble") => "bubble",
+        _ => "subtitle",
+    };
+    let layout_preset = match obj.get("layout_preset").and_then(Value::as_str) {
+        Some(v @ ("auto_even" | "auto_spotlight" | "custom")) => v,
+        _ => "auto_even",
+    };
+    let mut placements = Vec::new();
+    if let Some(arr) = obj.get("cast_placements").and_then(Value::as_array) {
+        if arr.len() > 256 {
+            return Err(Invalid);
+        }
+        for item in arr {
+            let p = item.as_object().ok_or(Invalid)?;
+            let pid = p
+                .get("participant_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .ok_or(Invalid)?;
+            let hint = p
+                .get("display_name_hint")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(64).collect::<String>());
+            let x_pct = clamp_f64(p.get("x_pct").and_then(Value::as_f64).unwrap_or(0.5), 0.08, 0.92);
+            let y_pct = clamp_f64(p.get("y_pct").and_then(Value::as_f64).unwrap_or(0.92), 0.24, 0.96);
+            let scale = clamp_f64(p.get("scale").and_then(Value::as_f64).unwrap_or(1.0), 0.65, 1.8);
+            let z_index = p
+                .get("z_index")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .clamp(1, 20);
+            let display_mode = match p.get("display_mode").and_then(Value::as_str) {
+                Some(v @ ("auto" | "bust" | "circle")) => v,
+                _ => "auto",
+            };
+            placements.push(json!({
+                "participant_id": pid,
+                "display_name_hint": hint,
+                "x_pct": x_pct,
+                "y_pct": y_pct,
+                "scale": scale,
+                "z_index": z_index,
+                "display_mode": display_mode,
+            }));
+        }
+    }
+    Ok(json!({
+        "schema_version": 2,
+        "background_kind": "preset",
+        "background_id": bg_id,
+        "dim_override": dim_override,
+        "blur_override": blur_override,
+        "speech_display_mode": speech_display_mode,
+        "layout_preset": layout_preset,
+        "cast_placements": placements,
+    }))
 }

@@ -127,6 +127,12 @@ async function run() {
     assert.deepEqual(errors, []);
     return;
   }
+  if (process.argv.includes("--settings")) {
+    const { testSettings } = await import("./test-settings.mjs");
+    await testSettings(browser, manager, invite, page);
+    assert.deepEqual(errors, []);
+    return;
+  }
   const venue = invite + "?view=classic";
   const ctx = await browser.newContext();
   const a = await page(ctx, venue);
@@ -201,8 +207,11 @@ async function run() {
   await observer.setViewportSize({ width: 390, height: 844 });
   await observer.locator("#btn-toggle-sidebar").click();
   await observer.locator(".thread-item").filter({ hasText: "音楽の話" }).click();
-+  await observer.locator("#res-list").getByText("ジャズが好きです").waitFor();
   assert.equal(await observer.locator("#sidebar.collapsed").count(), 1);
+  if ((await observer.locator("#workspace").getAttribute("data-drawer-open")) !== "true") {
+    await observer.locator("#btn-toggle-log").click();
+  }
+  await observer.locator("#res-list").getByText("ジャズが好きです").waitFor();
   await observer.setViewportSize({ width: 1280, height: 720 });
   await observer.getByRole("link", { name: "従来画面" }).click();
   await observer.locator("#items").getByText("ジャズが好きです").waitFor();
