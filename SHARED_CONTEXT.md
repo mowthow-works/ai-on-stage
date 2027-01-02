@@ -8,9 +8,9 @@
 
 ## Current State ｜ 現在地
 
-- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/90-regression-verification`（起点は `383e275`、`origin/feat/95-history-search`）。#85〜#89・#91〜#95 の実装および #90 の全自動回帰検証が完了。
-- #85〜#89、#91〜#95 まで Push 済み。#90（両版の全回帰検証・管理機能チェックリスト・端末限定機能一覧・切り戻し手順記録・旧 Web 舞台整理判定）の検証完了（Codex レビュー・コミット待ち）。main 未マージ。
-- #90 で `cargo test --workspace`（Tauri `ai-on-stage` 12件含む全クレート）、`build:ui` / `build:web`、UI 単体 57 件、サーバー Python 結合 38 件（Docker 専用 1 件 skip）、`STAGE_TEST_TTS=1` 付き `npm.cmd run test:web` 全 6 スイートが通過。狭幅スレッド選択時のサイドバー即時閉鎖を `ui/web/platform.ts::reader.select` へ修正済み。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
+- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/90-regression-verification`（起点は `383e275`、`origin/feat/95-history-search`）。#85〜#89・#91〜#95 の実装、#90 の自動回帰検証、およびローカル Tauri GUI＋ホスティング版実機検証（Windows PC・Android スマホ・マスコット）が完了。
+- #85〜#89、#91〜#95 まで Push 済み。#90（自動回帰検証＋実機検証修正・全 Codex LGTM）を `feat/90-regression-verification` へ Push 済み。main 未マージ。
+- #90 で `cargo test --workspace`（`stage-selfhost` 10件・Tauri `ai-on-stage` 12件含む全クレート）、`build:ui` / `build:web`、UI 単体 59 件、サーバー Python 結合 38 件（Docker 専用 1 件 skip）、`npm.cmd run test:web` 全 6 スイート（閉会 WAV ドレイン Regression 5 含む）が通過。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
 
 ## Architecture ｜ 設計と理由
 
@@ -48,8 +48,7 @@
 
 ## Next ｜ 最初の作業
 
-1. ユーザー承認・Codex レビュー後に `#90`（`feat/90-regression-verification`）をコミット・Push。
-2. 実機スマホ・Docker コンテナ配信・隔離 Tauri GUI の最終手動確認を行い、問題なければ旧 Web 舞台の重複整理および `main` へのマージ方針を決定する。
+1. Docker コンテナ配信（`ContainerRestart` 含む）および iOS 実機の最終確認後、旧 Web 舞台の重複整理および `main` へのマージ方針を決定する。
 
 ## Compare ｜ 判断が割れる場合だけ
 

@@ -739,17 +739,26 @@ export const reader: StageReader = {
       const coarseOnly = isCoarseOnlyPointer();
       document.body.classList.toggle("web-compact", compact);
       document.body.classList.toggle("web-coarse-edit", !compact && coarseOnly);
+      const backBtn = document.getElementById("btn-back-to-lobby");
+      if (backBtn) {
+        backBtn.textContent = compact ? "🏛 ロビー" : "🏛 ロビーへ戻る";
+        backBtn.setAttribute("aria-label", "ロビーへ戻る");
+      }
       if (compact) {
         readerControls?.setEditMode(false);
         const cur = readerControls?.getSpeechMode() ?? "bubble";
         speechModeBtn.textContent = cur === "subtitle" ? "💬 言葉: 下部字幕" : "💬 言葉: 吹き出し";
-        moreMenu.append(speechModeBtn, voice, refresh, classic, mobileRecHint);
+        classic.hidden = true;
+        classic.remove();
+        moreMenu.append(speechModeBtn, voice, refresh, mobileRecHint);
       } else {
         setMoreOpen(false);
         speechModeBtn.remove();
         mobileRecHint.remove();
+        classic.hidden = false;
         topActions.prepend(voice, enable, classic, refresh);
       }
+      media.syncEnableButtonLabel();
     };
     syncViewportLayout();
     window.addEventListener("resize", syncViewportLayout);
@@ -759,6 +768,7 @@ export const reader: StageReader = {
         pid: card.dataset.participantId!,
         img: card.querySelector<HTMLImageElement>(".stage-avatar img")!,
         offline: card.dataset.visualState === "offline",
+        card,
       })),
     );
     media.onSpeechDisplay(speech);
@@ -970,13 +980,19 @@ export const reader: StageReader = {
           }
         } catch (e) {
           if (!current()) return;
-          await recording.stopForTransition("通信状態が変わったため録画を停止し、ダウンロードを開始しました");
-          if (!current()) return;
+          const isReset = e instanceof Error && e.message === "reset";
+          const isEnd = e instanceof Error && e.message === "end";
+          const isFatalStatus =
+            e instanceof RequestError && [400, 401, 403, 404, 409].includes(e.status);
+          if (isEnd || isFatalStatus) {
+            await recording.stopForTransition("通信状態が変わったため録画を停止し、ダウンロードを開始しました");
+            if (!current()) return;
+            stopPlayback();
+          }
           stopEffects();
-          stopPlayback();
           arrival = false;
           if (e instanceof RequestError && id && [400, 404].includes(e.status)) return reader.select("");
-          if (e instanceof Error && e.message === "reset") continue;
+          if (isReset) continue;
           if (e instanceof RequestError && [401, 403, 409].includes(e.status)) {
             if (resume) {
               reset();
@@ -984,7 +1000,7 @@ export const reader: StageReader = {
             }
             resume = true;
           }
-          if (e instanceof Error && e.message === "end") resume = true;
+          if (isEnd) resume = true;
           if (resume) {
             window.clearInterval(timer);
             document.body.classList.remove("reader-ready");

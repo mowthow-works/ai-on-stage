@@ -5,9 +5,14 @@ import {
   type StageRecordingSnapshot,
 } from "../src/stage/stageRecorder";
 import { createWebRecordingSink } from "./recorderSink";
-import { acquireRecordingAudioStream, releaseRecordingAudioStream } from "./media";
+import {
+  acquireRecordingAudioStream,
+  hasActiveOrPendingSpeech,
+  onSpeechIdle,
+  releaseRecordingAudioStream,
+} from "./media";
 import { loadAllParticipantAudioPrefs } from "./participantPrefs";
-import { admin, call, scope as apiScope, type Session, type Snapshot } from "./transport";
+import { admin, call, RequestError, scope as apiScope, snapshot, type Session, type Snapshot } from "./transport";
 
 const QUALITY_STORAGE_KEY = "ai_on_stage_web_rec_quality_v1";
 const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
@@ -125,6 +130,10 @@ export function mountWebRecording(params: {
   let heartbeatTimer: number | null = null;
   let heartbeatInFlight = false;
   let maxDurationTimer: number | null = null;
+  let closeDrainTimer: number | null = null;
+  let closeDrainTailTimer: number | null = null;
+  let unsubscribeIdle: (() => void) | null = null;
+  let closingDrain = false;
   let elapsedSecs = 0;
   let localStopPromise: Promise<void> | null = null;
 
@@ -152,6 +161,22 @@ export function mountWebRecording(params: {
     },
   });
 
+  function clearCloseDrain() {
+    closingDrain = false;
+    if (closeDrainTimer !== null) {
+      window.clearTimeout(closeDrainTimer);
+      closeDrainTimer = null;
+    }
+    if (closeDrainTailTimer !== null) {
+      window.clearTimeout(closeDrainTailTimer);
+      closeDrainTailTimer = null;
+    }
+    if (unsubscribeIdle) {
+      unsubscribeIdle();
+      unsubscribeIdle = null;
+    }
+  }
+
   function clearTimers() {
     if (heartbeatTimer !== null) {
       window.clearInterval(heartbeatTimer);
@@ -161,6 +186,51 @@ export function mountWebRecording(params: {
     if (maxDurationTimer !== null) {
       window.clearTimeout(maxDurationTimer);
       maxDurationTimer = null;
+    }
+    clearCloseDrain();
+  }
+
+  function beginCloseDrain(data: Snapshot) {
+    if (closingDrain || phase !== "recording") return;
+    closingDrain = true;
+    // Server trigger clears recording_leases on thread close; stop heartbeats so 409 won't cut off local drain.
+    if (heartbeatTimer !== null) {
+      window.clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    heartbeatInFlight = false;
+
+    const nowMs = Date.now();
+    const remainingPlaybackMs = (data.playback ?? []).reduce((maxMs, clip) => {
+      const endMs = clip.start - data.offset + clip.duration;
+      return Math.max(maxMs, endMs - nowMs);
+    }, 0);
+
+    const scheduleTailStop = () => {
+      if (!closingDrain || phase !== "recording") return;
+      if (closeDrainTailTimer !== null) return;
+      closeDrainTailTimer = window.setTimeout(() => {
+        closeDrainTailTimer = null;
+        if (!closingDrain || phase !== "recording") return;
+        if (hasActiveOrPendingSpeech()) return;
+        void stopRecording("閉会後の読み上げが完了したため録画を停止し、ダウンロードを開始しました");
+      }, 700);
+    };
+
+    unsubscribeIdle = onSpeechIdle(() => {
+      scheduleTailStop();
+    });
+
+    // Safety cap: guarantee recording stops even if audio never reports idle.
+    const maxDrainMs = Math.min(60_000, Math.max(8_000, Math.ceil(remainingPlaybackMs) + 4_000));
+    closeDrainTimer = window.setTimeout(() => {
+      closeDrainTimer = null;
+      if (!closingDrain || phase !== "recording") return;
+      void stopRecording("閉会したため録画を停止し、ダウンロードを開始しました");
+    }, maxDrainMs);
+
+    if (!hasActiveOrPendingSpeech() && remainingPlaybackMs <= 0) {
+      scheduleTailStop();
     }
   }
 
@@ -334,9 +404,45 @@ export function mountWebRecording(params: {
             }
             activeLease.validUntilMs = nextValidUntil;
           })
-          .catch(() => {
+          .catch((err) => {
             if (activeLease?.recordingId !== recordingId || phase !== "recording") return;
-            void stopRecording("録画権限または接続状態が変わったため録画を停止しました");
+            if (
+              err instanceof RequestError &&
+              [400, 401, 403, 404, 409, 410].includes(err.status)
+            ) {
+              if (closingDrain && (err.status === 409 || err.status === 410)) {
+                // Server clears recording_leases on thread close; ignore in-flight 409/410 during graceful drain,
+                // while still stopping immediately on 401/403/404 permission/auth revocations.
+                return;
+              }
+              if (err.status === 409) {
+                // 409 may arrive just before the state="closed" SSE; verify thread state before cutting off closing speech.
+                void snapshot(cur.auth, cur.threadId)
+                  .then((fresh) => {
+                    if (activeLease?.recordingId !== recordingId || phase !== "recording" || closingDrain) return;
+                    const sameThread = fresh.stage?.thread_id === cur.threadId;
+                    const hasControl =
+                      Boolean(fresh.stage) &&
+                      (fresh.manager || (cur.auth.admission === "full" && fresh.stage!.creator_id === cur.auth.participant_id));
+                    if (sameThread && hasControl && !fresh.stage!.archived && fresh.stage!.state === "closed") {
+                      const hasPendingPlayback = (fresh.playback ?? []).some(
+                        (clip) => clip.start - fresh.offset + clip.duration > Date.now(),
+                      );
+                      if (hasActiveOrPendingSpeech() || hasPendingPlayback) {
+                        beginCloseDrain(fresh);
+                        return;
+                      }
+                    }
+                    void stopRecording("録画権限または接続状態が変わったため録画を停止しました");
+                  })
+                  .catch(() => {
+                    if (activeLease?.recordingId !== recordingId || phase !== "recording" || closingDrain) return;
+                    void stopRecording("録画権限または接続状態が変わったため録画を停止しました");
+                  });
+                return;
+              }
+              void stopRecording("録画権限または接続状態が変わったため録画を停止しました");
+            }
           })
           .finally(() => {
             if (activeLease?.recordingId === recordingId) {
@@ -423,9 +529,28 @@ export function mountWebRecording(params: {
       latestData = data;
       if (phase === "recording" && activeLease) {
         const sameThread = data?.stage?.thread_id === activeLease.threadId;
-        const stillAllowed = sameThread && canRecordStage(auth, data);
-        if (!stillAllowed) {
-          void stopRecording("スレッド状態または権限が変わったため録画を停止し、ダウンロードを開始しました");
+        const hasControl =
+          Boolean(auth && data?.stage) &&
+          (data!.manager || (auth!.admission === "full" && data!.stage!.creator_id === auth!.participant_id));
+        const gracefulClose =
+          sameThread &&
+          hasControl &&
+          !data!.stage!.archived &&
+          data!.stage!.state === "closed";
+        if (gracefulClose) {
+          const hasPendingPlayback = (data!.playback ?? []).some(
+            (clip) => clip.start - data!.offset + clip.duration > Date.now(),
+          );
+          if (hasActiveOrPendingSpeech() || hasPendingPlayback) {
+            beginCloseDrain(data!);
+          } else if (!closingDrain) {
+            void stopRecording("閉会したため録画を停止し、ダウンロードを開始しました");
+          }
+        } else {
+          const stillAllowed = sameThread && canRecordStage(auth, data);
+          if (!stillAllowed) {
+            void stopRecording("スレッド状態または権限が変わったため録画を停止し、ダウンロードを開始しました");
+          }
         }
       }
       renderUi();

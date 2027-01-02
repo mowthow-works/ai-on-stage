@@ -344,6 +344,10 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
       notice.textContent = "選択していた指名先が離席しました。指名先を選び直してください。";
       return;
     }
+    if (active && next.value === "__unselected__") {
+      notice.textContent = "次の指名先を選択してください（閉会する場合は「閉会する」または「会話を締める」を選択してください）。";
+      return;
+    }
     if (!active && (draftKey?.thread !== t.thread_id || draftKey.text !== text)) {
       draftKey = { thread: t.thread_id, text, key: crypto.randomUUID() };
     }
@@ -375,8 +379,9 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
       notice.textContent = "選択していた指名先が離席しました。パス先を選び直してください。";
       return;
     }
-    // Never pass "close" sentinel as a participant ID; preserve composer draft untouched.
-    const chosen = next.value && next.value !== "close" ? next.value : "";
+    // Never pass "close" / "__unselected__" sentinel as a participant ID; preserve composer draft untouched.
+    const chosen =
+      next.value && next.value !== "close" && next.value !== "__unselected__" ? next.value : "";
     if (active.is_moderator && !chosen && active.available_targets.length > 1) {
       notice.textContent = "パス先の登壇者を選択してください。";
       return;
@@ -803,12 +808,18 @@ export function mountActions(refresh: () => void, select: (id: string) => void, 
         (prevVal === "__missing__" ||
           (prevVal !== "" &&
             prevVal !== "close" &&
+            prevVal !== "__unselected__" &&
             !active.available_targets.some(p => p.participant_id === prevVal)));
       next.dataset.turn = active.turn_id;
       options(next, active.available_targets, prevMissing ? "" : prevVal);
       if (active.is_moderator) {
         next.add(new Option("閉会する", "close"));
-        if (prevVal === "close") next.value = "close";
+        if (prevVal === "close") {
+          next.value = "close";
+        } else if (active.available_targets.length === 0 && !prevMissing) {
+          // Never auto-select "閉会する" when no other speaker is available; require explicit choice.
+          next.add(new Option("— 指名先を選択 —", "__unselected__", true, true), 0);
+        }
       } else {
         next.add(new Option("司会に戻す", "", prevVal === "", prevVal === ""), 0);
       }

@@ -1,5 +1,10 @@
 import { scope, send, type Post, type Session, type Snapshot, type StagePost } from "./transport";
 import { computeLipSyncEnvelope } from "../src/audio/envelope";
+import { convertImageToCutoutBlob } from "../src/avatar/cutout";
+import {
+  resolveDefaultAvatarEmotionEffect,
+  type DefaultAvatarKind,
+} from "../src/stage/defaultAvatar";
 import {
   getCustomAvatarUrl,
   getParticipantAudioPref,
@@ -22,13 +27,24 @@ export function repaint() {
   paint();
 }
 
-type Avatar = { pid: string; img: HTMLImageElement; offline: boolean };
+type Avatar = { pid: string; img: HTMLImageElement; offline: boolean; card?: HTMLElement };
+const EMOTION_TAG_RE = /\[(happy|gentle|serious|surprised|sad|neutral)\]/gi;
+function extractEmotionFromText(raw: string | undefined): string {
+  if (!raw) return "neutral";
+  const m = raw.match(/\[(happy|gentle|serious|surprised|sad|neutral)\]/i);
+  return m ? m[1].toLowerCase() : "neutral";
+}
+function stripEmotionTagsForDisplay(raw: string): string {
+  return raw.replace(EMOTION_TAG_RE, "").replace(/^\s+/, "").trim();
+}
 let avatars: () => Avatar[];
 let mode: HTMLSelectElement;
 let enable: HTMLButtonElement;
 let ctx: AudioContext | undefined, worker: Worker | undefined, current: Snapshot | undefined;
 let masterGain: GainNode | undefined;
 let recordDest: MediaStreamAudioDestinationNode | undefined;
+let recordKeepAliveOsc: OscillatorNode | undefined;
+let recordKeepAliveGain: GainNode | undefined;
 
 function ensureAudioRouting(c: AudioContext) {
   if (!masterGain || masterGain.context !== c) {
@@ -49,14 +65,57 @@ export function acquireRecordingAudioStream(): MediaStream {
       paint();
     };
   }
-  return ensureAudioRouting(ctx).recordDest.stream;
+  if (ctx.state === "suspended") {
+    void ctx.resume().catch(() => {});
+  }
+  const { recordDest: dest } = ensureAudioRouting(ctx);
+  if (!recordKeepAliveOsc || recordKeepAliveOsc.context !== ctx) {
+    releaseRecordingAudioStream();
+    try {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 240;
+      gain.gain.value = 0.00001;
+      osc.connect(gain);
+      gain.connect(dest);
+      osc.start();
+      recordKeepAliveOsc = osc;
+      recordKeepAliveGain = gain;
+    } catch {
+      // Keep returning the recording stream even if keepalive setup fails.
+    }
+  }
+  return dest.stream;
 }
 
 export function releaseRecordingAudioStream(): void {
-  // Keep persistent routing intact so ongoing playback is never disrupted.
+  if (recordKeepAliveOsc) {
+    try {
+      recordKeepAliveOsc.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      recordKeepAliveOsc.disconnect();
+    } catch {
+      // ignore
+    }
+    recordKeepAliveOsc = undefined;
+  }
+  if (recordKeepAliveGain) {
+    try {
+      recordKeepAliveGain.disconnect();
+    } catch {
+      // ignore
+    }
+    recordKeepAliveGain = undefined;
+  }
+  // Keep persistent masterGain/recordDest routing intact so ongoing playback is never disrupted.
 }
 let controller = new AbortController();
 const urls = new Map<string, string>();
+const urlTokens = new Map<string, number>();
+let nextUrlToken = 0;
 type Clip = Snapshot["playback"][number];
 const buffers = new Map<string, { cancel: AbortController; ready: Promise<AudioBuffer | null>[] }>();
 type BufferedClip = NonNullable<ReturnType<typeof buffers.get>>;
@@ -84,7 +143,38 @@ const speechQueue: StagePost[] = [];
 let speaking: AudioBufferSourceNode | undefined;
 type SpeechDisplayListener = (post: Post | null, speaking: boolean) => void;
 let displayListener: SpeechDisplayListener | undefined;
+const idleListeners = new Set<() => void>();
 let displayed: { post: Post; speaking: boolean } | undefined;
+
+export function hasActiveOrPendingSpeech(): boolean {
+  return (
+    playing.size > 0 ||
+    wavInProgress.size > 0 ||
+    Boolean(reading) ||
+    speechQueue.length > 0 ||
+    textQueue.size > 0 ||
+    Boolean(displayed)
+  );
+}
+
+export function onSpeechIdle(listener: () => void): () => void {
+  idleListeners.add(listener);
+  return () => {
+    idleListeners.delete(listener);
+  };
+}
+
+function notifyIdleIfDone() {
+  if (!hasActiveOrPendingSpeech() && idleListeners.size > 0) {
+    for (const fn of [...idleListeners]) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
 const TEXT_MAX_WAIT_MS = 15_000;
 type TextEntry = { post: Post; queuedAt: number; remaining: number };
 const textQueue = new Map<string, TextEntry>();
@@ -96,10 +186,15 @@ export function onSpeechDisplay(listener: SpeechDisplayListener) {
 }
 
 function publishDisplay(post: Post | null, speaking = false) {
-  if (displayed?.post === post && displayed.speaking === speaking) return;
+  if (displayed?.post.post_id === post?.post_id && displayed?.speaking === speaking) return;
   if (!displayed && !post) return;
   displayed = post ? { post, speaking } : undefined;
-  displayListener?.(post, speaking);
+  if (!post) {
+    displayListener?.(null, false);
+    return;
+  }
+  const cleaned = stripEmotionTagsForDisplay(post.body);
+  displayListener?.(cleaned ? { ...post, body: cleaned } : post, speaking);
 }
 
 function queueText(post: Post) {
@@ -169,12 +264,33 @@ function clearAudio() {
   worker = undefined;
   paint();
 }
+let enableState: "idle" | "ready" | "retry" | "unavailable" = "idle";
+
+export function syncEnableButtonLabel() {
+  if (!enable) return;
+  const compact = typeof document !== "undefined" && document.body.classList.contains("web-compact");
+  if (enableState === "ready") {
+    enable.textContent = compact ? "🔊 ON" : "音声は有効です";
+    enable.setAttribute?.("aria-label", "音声は有効です");
+  } else if (enableState === "retry") {
+    enable.textContent = compact ? "🔊 再試行" : "音声を再試行";
+    enable.setAttribute?.("aria-label", "音声を再試行");
+  } else if (enableState === "unavailable") {
+    enable.textContent = compact ? "🔇 不可" : "読み上げを利用できません";
+    enable.setAttribute?.("aria-label", "読み上げを利用できません");
+  } else {
+    enable.textContent = compact ? "🔊 音声" : "音声を有効にする";
+    enable.setAttribute?.("aria-label", "音声を有効にする");
+  }
+}
+
 export function bind(select: HTMLSelectElement, button: HTMLButtonElement, targets: () => Avatar[]) {
   mode = select;
   enable = button;
   avatars = targets;
   mode.value = sessionStorage.getItem("voice") ?? "original";
   enable.hidden = mode.value === "mute";
+  syncEnableButtonLabel();
   mode.onchange = () => {
     sessionStorage.setItem("voice", mode.value);
     enable.hidden = mode.value === "mute";
@@ -190,11 +306,20 @@ export function bind(select: HTMLSelectElement, button: HTMLButtonElement, targe
         };
       }
       await ctx.resume();
-      enable.textContent = "音声は有効です";
+      enableState = "ready";
+      syncEnableButtonLabel();
     } catch {
-      enable.textContent = "音声を再試行";
+      enableState = "retry";
+      syncEnableButtonLabel();
     }
   };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && ctx && ctx.state === "suspended") {
+        void ctx.resume().catch(() => {});
+      }
+    });
+  }
 }
 export function onParticipantMuted(pid: string) {
   muteGen.set(pid, getMuteGen(pid) + 1);
@@ -271,20 +396,65 @@ export function reset() {
   scheduled.clear();
   for (const url of urls.values()) if (url) URL.revokeObjectURL(url);
   urls.clear();
+  urlTokens.clear();
   clearAudio();
 }
 function paint() {
   cancelAnimationFrame(frame);
   const time = ctx?.currentTime ?? 0;
-  for (const { pid, img, offline } of avatars()) {
+  updateDisplay(time);
+  for (const { pid, img, offline, card } of avatars()) {
     img.dataset.default ??= img.src;
     let emotion = "neutral",
       mouth = "closed";
+    let isSpeakingNow = false;
     for (const v of playing.values()) {
       if (v.pid !== pid || time < v.time || time >= v.end) continue;
+      isSpeakingNow = true;
       emotion = v.emotion;
       const level = v.levels[Math.floor((time - v.time) * 50)] ?? 0;
       mouth = level > 0.52 ? "open" : level > 0.1 ? "half" : "closed";
+    }
+    if (!isSpeakingNow && displayed && displayed.post.participant_id === pid) {
+      isSpeakingNow = displayed.speaking || !playing.size;
+      if (isSpeakingNow && emotion === "neutral") {
+        emotion = extractEmotionFromText(displayed.post.body);
+      }
+    }
+    if (card) {
+      card.classList.toggle("is-speaking", isSpeakingNow && !offline);
+      const emoKind: DefaultAvatarKind =
+        card.dataset.emotionKind === "human" ? "human" : "ai";
+      const eff = resolveDefaultAvatarEmotionEffect(
+        emoKind,
+        isSpeakingNow && !offline ? emotion : "neutral",
+      );
+      card.dataset.emotion = eff.emotion;
+      if (eff.emotion !== "neutral") {
+        card.style.setProperty("--card-accent", eff.accentColor);
+      } else if (card.dataset.baseAccent) {
+        card.style.setProperty("--card-accent", card.dataset.baseAccent);
+      }
+      card.style.setProperty("--wave-color", eff.waveColor);
+      card.style.setProperty("--orbit-duration", `${eff.orbitDurationSec}s`);
+      const emoEl = card.querySelector<HTMLElement>(".stage-emotion-badge");
+      if (emoEl) {
+        const prevEmo = card.dataset.lastBadgeEmotion || "neutral";
+        if (offline || !isSpeakingNow || !eff.badgeSymbol) {
+          if (prevEmo !== eff.emotion) {
+            card.dataset.lastBadgeEmotion = eff.emotion;
+          }
+          if (offline) {
+            emoEl.classList.remove("is-pop");
+          }
+        } else if (prevEmo !== eff.emotion) {
+          card.dataset.lastBadgeEmotion = eff.emotion;
+          emoEl.textContent = eff.badgeSymbol;
+          emoEl.classList.remove("hidden", "is-pop");
+          void emoEl.offsetWidth;
+          emoEl.classList.add("is-pop");
+        }
+      }
     }
     const find = (e: string, m: string) =>
       urls.get(
@@ -304,8 +474,8 @@ function paint() {
     if (img.src !== src) img.src = src;
     if (img.dataset.mouth !== mouth) img.dataset.mouth = mouth;
   }
-  updateDisplay(time);
   if (playing.size && ctx?.state === "running") frame = requestAnimationFrame(paint);
+  else notifyIdleIfDone();
 }
 function play(post: string, pid: string, buffer: AudioBuffer, time: number, emotion: string) {
   const c = ctx!;
@@ -405,7 +575,11 @@ function readNext() {
       const at = current?.playback.find((x) => x.post_id === post.post_id)?.start;
       const delay = at ? Math.max(0, at - current!.offset - Date.now()) : 0;
       speaking = play(
-        post.post_id, post.participant_id, b, ctx!.currentTime + delay / 1000, "neutral",
+        post.post_id,
+        post.participant_id,
+        b,
+        ctx!.currentTime + delay / 1000,
+        extractEmotionFromText(post.body),
       );
       if (!speaking || !playing.get(speaking)?.audible) queueText(post);
       reading = undefined;
@@ -527,22 +701,48 @@ export function sync(data: Snapshot, auth: Session, thread: string, historyThrou
   const signal = controller.signal;
   for (const [id, url] of urls)
     if (!data.avatars.some((a) => a.id === id)) {
-      if (url) URL.revokeObjectURL(url);
+      if (url && url.startsWith("blob:")) URL.revokeObjectURL(url);
       urls.delete(id);
+      urlTokens.delete(id);
     }
   for (const a of data.avatars) {
     if (urls.has(a.id)) continue;
+    const token = ++nextUrlToken;
     urls.set(a.id, "");
+    urlTokens.set(a.id, token);
+    const isCurrent = () => !signal.aborted && urlTokens.get(a.id) === token;
     void send("/media/" + a.id, body, signal)
       .then((r) => r.blob())
-      .then((blob) => {
-        if (!signal.aborted && urls.has(a.id)) {
-          urls.set(a.id, URL.createObjectURL(blob));
-          paint();
+      .then(async (blob) => {
+        if (!isCurrent()) return;
+        const rawUrl = URL.createObjectURL(blob);
+        try {
+          const entry = await convertImageToCutoutBlob(rawUrl);
+          if (!isCurrent()) {
+            URL.revokeObjectURL(rawUrl);
+            return;
+          }
+          if (entry.status === "cutout_applied" && entry.blob) {
+            const cutoutUrl = URL.createObjectURL(entry.blob);
+            URL.revokeObjectURL(rawUrl);
+            urls.set(a.id, cutoutUrl);
+          } else {
+            urls.set(a.id, rawUrl);
+          }
+        } catch {
+          if (!isCurrent()) {
+            URL.revokeObjectURL(rawUrl);
+            return;
+          }
+          urls.set(a.id, rawUrl);
         }
+        paint();
       })
       .catch(() => {
-        if (!signal.aborted) urls.delete(a.id);
+        if (isCurrent()) {
+          urls.delete(a.id);
+          urlTokens.delete(a.id);
+        }
       });
   }
   const valid = (id: string) => data.stage?.posts.some((p) => p.post_id === id && !p.withdrawn);

@@ -468,33 +468,51 @@ impl<'a> Venue<'a> {
         let mut member = self.member(p)?;
         match r.action.as_str() {
             "apply" => {
+                if let Some(m) = member.as_ref() {
+                    if m.approved() && m.exited {
+                        // Allow an approved participant who previously left to re-enter cleanly via board_join.
+                        let name = self.name(&r.display_name)?;
+                        self.db.execute(
+                            "UPDATE event_members
+                                SET exited=0, display_name=?, message=?,
+                                    generation=generation+1, session=NULL, seen=NULL
+                                WHERE venue_id=? AND event_id=? AND participant_id=?",
+                            params![name, r.message, self.id, self.event, p],
+                        )?;
+                        if let Some(rev) = r.avatar_revision.as_deref() {
+                            self.set_revision(p, Some(rev))?;
+                        }
+                        member = self.member(p)?;
+                    } else if !matches!(m.state.as_str(), "rejected" | "revoked") {
+                        return Err(Conflict);
+                    }
+                }
                 if member
                     .as_ref()
-                    .is_some_and(|m| !matches!(m.state.as_str(), "rejected" | "revoked"))
+                    .is_none_or(|m| matches!(m.state.as_str(), "rejected" | "revoked"))
                 {
-                    return Err(Conflict);
+                    if self.db.query_row(
+                        "SELECT count(*)>=1024 OR count(*) FILTER (WHERE admission='pending')>=128
+                             FROM event_members WHERE venue_id=? AND event_id=?
+                             AND admission IN ('pending','full','observer')",
+                        params![self.id, self.event],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Err(Conflict);
+                    }
+                    let name = self.name(&r.display_name)?;
+                    let apply = "INSERT INTO event_members
+                        (venue_id, event_id, participant_id, display_name, message)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(venue_id, event_id, participant_id) DO UPDATE SET
+                            admission='pending', display_name=excluded.display_name,
+                            message=excluded.message, reason=NULL, delegated=0,
+                            exited=0, generation=generation+1, session=NULL, seen=NULL";
+                    self.db
+                        .execute(apply, params![self.id, self.event, p, name, r.message])?;
+                    self.set_revision(p, r.avatar_revision.as_deref())?;
+                    member = self.member(p)?;
                 }
-                if self.db.query_row(
-                    "SELECT count(*)>=1024 OR count(*) FILTER (WHERE admission='pending')>=128
-                         FROM event_members WHERE venue_id=? AND event_id=?
-                         AND admission IN ('pending','full','observer')",
-                    params![self.id, self.event],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    return Err(Conflict);
-                }
-                let name = self.name(&r.display_name)?;
-                let apply = "INSERT INTO event_members
-                    (venue_id, event_id, participant_id, display_name, message)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(venue_id, event_id, participant_id) DO UPDATE SET
-                        admission='pending', display_name=excluded.display_name,
-                        message=excluded.message, reason=NULL, delegated=0,
-                        exited=0, generation=generation+1, session=NULL, seen=NULL";
-                self.db
-                    .execute(apply, params![self.id, self.event, p, name, r.message])?;
-                self.set_revision(p, r.avatar_revision.as_deref())?;
-                member = self.member(p)?;
             }
             "status" => {
                 return Ok(json!({"event_id":self.event,"participant_id":p,

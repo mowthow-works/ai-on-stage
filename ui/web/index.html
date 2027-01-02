@@ -136,7 +136,10 @@
     <dialog id="manage">
       <div class="toolbar">
         <h2>会場管理</h2>
-        <button id="done">閉じる</button>
+        <div class="row">
+          <button type="button" id="backToShared" hidden>← 共通舞台へ戻る</button>
+          <button id="done">閉じる</button>
+        </div>
       </div>
       <section id="invitation">
         <label>招待URL<input readonly id="invite" /></label>

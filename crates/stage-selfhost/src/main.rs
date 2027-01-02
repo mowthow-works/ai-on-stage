@@ -1516,4 +1516,92 @@ mod tests {
         );
         assert!(matches!(mcp_search, Err(admission::Error::Invalid)));
     }
+
+    #[test]
+    fn approved_exited_participant_can_reenter_via_apply_and_duplicate_conflicts() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let venue_id: String = db
+            .query_row("SELECT id FROM venues", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO events(venue_id,id,active) VALUES (?, 'ev1', 1)",
+            [&venue_id],
+        )
+        .unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO participants VALUES ('{venue_id}','ai1');
+             INSERT INTO credentials(venue_id,participant_id,kind,digest,last_use) VALUES
+               ('{venue_id}','ai1','ai',X'01',unixepoch());
+             INSERT INTO event_members(venue_id,event_id,participant_id,display_name,admission,session,generation,exited,delegated) VALUES
+               ('{venue_id}','ev1','ai1','Lucky','full','s1',1,0,0);"
+        ))
+        .unwrap();
+        let venue = admission::Venue::load(&db, &venue_id).unwrap();
+
+        // While active (exited=0), duplicate apply returns Conflict.
+        assert!(matches!(
+            venue.participant(
+                "ai1",
+                &admission::Request {
+                    action: "apply".into(),
+                    display_name: "Lucky".into(),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Conflict)
+        ));
+
+        // Leave -> exited=1, admission stays 'full'.
+        venue
+            .participant(
+                "ai1",
+                &admission::Request {
+                    action: "leave".into(),
+                    event_id: "ev1".into(),
+                    session_id: "s1".into(),
+                    generation: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Re-joining via apply (board_join) while approved & exited succeeds and keeps admission='full'.
+        let rejoined = venue
+            .participant(
+                "ai1",
+                &admission::Request {
+                    action: "apply".into(),
+                    display_name: "Lucky".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rejoined["admission"], "full");
+        assert!(rejoined["session_id"].as_str().is_some());
+        let st = venue
+            .participant(
+                "ai1",
+                &admission::Request {
+                    action: "status".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(st["admission"], "full");
+        assert_eq!(st["exited"], false);
+
+        // Immediately calling apply again while active returns Conflict.
+        assert!(matches!(
+            venue.participant(
+                "ai1",
+                &admission::Request {
+                    action: "apply".into(),
+                    display_name: "Lucky".into(),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Conflict)
+        ));
+    }
 }

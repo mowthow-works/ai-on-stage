@@ -444,9 +444,19 @@ function render(data: Snapshot) {
   const stage = data.stage;
   const full = me()?.admission === "full";
   $("account").replaceChildren();
-  if (!admin) $("account").append(element("span", me()?.display_name ?? ""));
+  if (!admin) {
+    $("account").append(
+      element("span", me()?.display_name ?? ""),
+      button("← 共通舞台へ戻る", () => {
+        location.assign(location.pathname);
+      }),
+    );
+  }
+  $("backToShared").hidden = admin;
   if (data.manager) {
-    $("account").append(button("会場管理", () => dialog("manage").showModal()));
+    const pendingCount = (data.management?.members ?? []).filter((m) => m.admission === "pending").length;
+    const manageLabel = pendingCount > 0 ? `会場管理（申請 ${pendingCount}件）` : "会場管理";
+    $("account").append(button(manageLabel, () => dialog("manage").showModal()));
     if (!admin && location.hash === "#manage") {
       window.history.replaceState(null, "", location.pathname + location.search);
       dialog("manage").showModal();
@@ -656,8 +666,14 @@ function turnControls() {
   if (active) {
     const old = input("next").value;
     const sel = choices("next", active.available_targets);
-    if (active.is_moderator) sel.add(new Option("閉会する", "close"));
-    else sel.add(new Option("司会に戻す", ""), 0);
+    if (active.is_moderator) {
+      sel.add(new Option("閉会する", "close"));
+      if (active.available_targets.length === 0 && old !== "close") {
+        sel.add(new Option("— 指名先を選択 —", "__unselected__", true, true), 0);
+      }
+    } else {
+      sel.add(new Option("司会に戻す", ""), 0);
+    }
     if ([...sel.options].some((o) => o.value === old)) sel.value = old;
   }
 }
@@ -676,6 +692,10 @@ click($("turn"), async () => {
 submit("compose", async ({ body }) => {
   const active = turn?.thread_id === selected ? turn : undefined;
   const next = input("next").value;
+  if (active && next === "__unselected__") {
+    notify("次の指名先を選択してください（閉会する場合は「閉会する」を選択してください）");
+    return;
+  }
   await invoke("post", {
     body,
     ...(active
@@ -704,6 +724,7 @@ submit("creator", async (data) => {
 click($("lobby"), () => (location.hash = ""));
 click($("custom"), () => dialog("settings").showModal());
 click($("done"), () => dialog("manage").close());
+click($("backToShared"), () => location.assign(location.pathname));
 function renderManagement(data: Snapshot) {
   $("invitation").hidden = !admin;
   const list = $("requests");
