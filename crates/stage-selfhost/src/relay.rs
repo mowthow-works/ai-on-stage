@@ -23,6 +23,8 @@ pub const ACTIONS: &[&str] = &[
     "start_recording",
     "heartbeat_recording",
     "stop_recording",
+    "pass_turn",
+    "close_thread",
 ];
 pub fn is_action(action: &str) -> bool {
     ACTIONS.contains(&action)
@@ -59,13 +61,14 @@ struct Thread {
     history_revision: i64,
     scene_json: Option<String>,
     scene_revision: i64,
+    consecutive_passes: i64,
 }
 
 impl Venue<'_> {
     fn thread(&self, id: &str) -> Result<Thread> {
         self.db
             .query_row(
-                "SELECT topic,memo,creator,moderator,state,reason,possible_sent,round,res_no,archived,history_revision,scene_json,scene_revision
+                "SELECT topic,memo,creator,moderator,state,reason,possible_sent,round,res_no,archived,history_revision,scene_json,scene_revision,consecutive_passes
             FROM threads WHERE venue_id=? AND id=?",
                 params![self.id, id],
                 |r| {
@@ -84,6 +87,7 @@ impl Venue<'_> {
                         history_revision:r.get(10)?,
                         scene_json:r.get(11)?,
                         scene_revision:r.get(12)?,
+                        consecutive_passes:r.get(13)?,
                     })
                 },
             )
@@ -136,7 +140,7 @@ impl Venue<'_> {
             |row| row.get(0),
         )?;
         let actions = if control && !t.archived && t.state == "stopped" {
-            vec!["assign_moderator", "resume_relay"]
+            vec!["assign_moderator", "resume_relay", "close_thread"]
         } else {
             vec![]
         };
@@ -179,6 +183,78 @@ impl Venue<'_> {
         self.db.execute("UPDATE threads SET state='stopped',reason=?,
             possible_sent=coalesce((SELECT delivered FROM turns WHERE venue_id=threads.venue_id AND thread_id=threads.id),0)
             WHERE venue_id=? AND id=? AND state='running'",params![reason,self.id,id])?;
+        Ok(())
+    }
+
+    pub(crate) fn my_turn(&self, p: &str, current_thread: &str) -> Result<Value> {
+        let Some(event) = &self.event else {
+            return Ok(Value::Null);
+        };
+        let row: Option<(String, String, bool, Option<i64>)> = self
+            .db
+            .query_row(
+                "SELECT t.thread_id, t.turn_id, t.delivered, t.deadline
+                 FROM turns t
+                 JOIN threads th ON th.venue_id=t.venue_id AND th.id=t.thread_id
+                 WHERE t.venue_id=?1 AND t.event_id=?2 AND t.speaker=?3
+                   AND th.state='running' AND th.archived=0
+                   AND (t.deadline IS NULL OR t.deadline>unixepoch())
+                 ORDER BY CASE WHEN t.thread_id=?4 THEN 0 ELSE 1 END, t.queue_no
+                 LIMIT 1",
+                params![self.id, event, p, current_thread],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((tid, turn_id, delivered, deadline)) = row else {
+            return Ok(Value::Null);
+        };
+        let t = self.thread(&tid)?;
+        if !self.eligible(&tid, p)? || !self.eligible(&tid, &t.moderator)? {
+            return Ok(Value::Null);
+        }
+        let targets = self.cast(&tid, Some(p))?;
+        Ok(json!({
+            "thread_id": tid,
+            "topic": t.topic,
+            "turn_id": turn_id,
+            "delivered": delivered,
+            "deadline": deadline,
+            "round": t.round,
+            "moderator_id": t.moderator,
+            "is_moderator": p == t.moderator,
+            "available_targets": targets,
+        }))
+    }
+
+    fn turn_valid(&self, thread_id: &str, turn_id: &str, speaker: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM turns t
+                JOIN credentials c ON c.venue_id=t.venue_id AND c.participant_id=t.speaker
+                WHERE t.venue_id=?1 AND t.thread_id=?2 AND t.event_id=?3
+                  AND t.turn_id=?4 AND t.speaker=?5
+                  AND (c.kind='human' OR t.delivered<>0)
+                  AND (t.deadline IS NULL OR t.deadline>unixepoch())
+            )",
+            params![self.id, thread_id, self.event, turn_id, speaker],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn begin_relay(&self, t: &Thread) -> Result<()> {
+        if self.db.query_row(
+            "SELECT count(*)>=128 FROM threads WHERE venue_id=? AND state='running'",
+            [self.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Conflict);
+        }
+        self.nominate(t, &t.moderator)?;
+        self.db.execute(
+            "UPDATE threads SET state='running',round=1,reason=NULL,possible_sent=0,consecutive_passes=0
+             WHERE venue_id=? AND id=?",
+            params![self.id, t.id],
+        )?;
         Ok(())
     }
 
@@ -287,9 +363,7 @@ impl Venue<'_> {
         let close = r.relay_action.as_deref() == Some("close");
         let next = r.next_speaker.as_deref().unwrap_or(&t.moderator);
         if answer {
-            let valid:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM turns
-                WHERE venue_id=? AND thread_id=? AND event_id=? AND turn_id=? AND speaker=? AND delivered
-                AND (deadline IS NULL OR deadline>unixepoch()))",params![self.id,t.id,self.event,r.turn_id,p],|row|row.get(0))?;
+            let valid = self.turn_valid(&t.id, &r.turn_id, p)?;
             if !valid || t.state != "running" {
                 return Err(Stale);
             }
@@ -327,12 +401,12 @@ impl Venue<'_> {
                 .execute("DELETE FROM turns WHERE turn_id=?", [&r.turn_id])?;
             if close {
                 self.db.execute(
-                    "UPDATE threads SET state='closed' WHERE venue_id=? AND id=?",
+                    "UPDATE threads SET state='closed', consecutive_passes=0 WHERE venue_id=? AND id=?",
                     params![self.id, t.id],
                 )?;
             } else {
                 self.db.execute(
-                    "UPDATE threads SET round=round+1 WHERE venue_id=? AND id=?",
+                    "UPDATE threads SET round=round+1, consecutive_passes=0 WHERE venue_id=? AND id=?",
                     params![self.id, t.id],
                 )?;
                 if next_unavailable {
@@ -430,6 +504,10 @@ impl Venue<'_> {
                 for member in [p, moderator] {
                     self.db.execute("INSERT OR IGNORE INTO cast_members(venue_id,thread_id,participant_id) VALUES (?,?,?)",
                         params![self.id,id,member])?;
+                }
+                if r.start_immediately {
+                    let created = self.thread(&id)?;
+                    self.begin_relay(&created)?;
                 }
                 return self.summary(&self.thread(&id)?, true);
             }
@@ -602,6 +680,90 @@ impl Venue<'_> {
                 .unwrap_or(Value::Null);
             return Ok(data);
         }
+        if action == "pass_turn" {
+            let p = speaker()?;
+            if r.turn_id.trim().is_empty() {
+                return Err(Invalid);
+            }
+            if t.archived || t.state != "running" || !self.turn_valid(&t.id, &r.turn_id, p)? {
+                return Err(Stale);
+            }
+            let is_mod = p == t.moderator;
+            let requested = r.next_speaker.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let mut next_target: Option<String> = None;
+            let mut stop_unavailable = false;
+
+            if let Some(target) = requested {
+                if target == p || !self.eligible(&t.id, target)? {
+                    return Err(Invalid);
+                }
+                next_target = Some(target.to_owned());
+            } else if !is_mod {
+                if self.eligible(&t.id, &t.moderator)? {
+                    next_target = Some(t.moderator.clone());
+                } else {
+                    stop_unavailable = true;
+                }
+            } else {
+                let others = self.cast(&t.id, Some(p))?;
+                if others.is_empty() {
+                    stop_unavailable = true;
+                } else {
+                    return Err(Invalid);
+                }
+            }
+
+            self.db.execute("DELETE FROM turns WHERE turn_id=?", [&r.turn_id])?;
+            if stop_unavailable {
+                self.stop(&t.id, "next_speaker_unavailable")?;
+            } else {
+                let eligible_count = (self.cast(&t.id, Some(p))?.len() + 1) as i64;
+                let max_passes = eligible_count.max(2).min(12);
+                let next_passes = t.consecutive_passes + 1;
+                self.db.execute(
+                    "UPDATE threads SET consecutive_passes=? WHERE venue_id=? AND id=?",
+                    params![next_passes, self.id, t.id],
+                )?;
+                if next_passes >= max_passes {
+                    self.stop(&t.id, "consecutive_pass_limit")?;
+                } else if let Some(target) = next_target {
+                    self.nominate(&t, &target)?;
+                }
+            }
+            return self.summary(&self.thread(&t.id)?, control);
+        }
+        if action == "close_thread" {
+            if t.archived || t.state == "closed" {
+                return Err(Conflict);
+            }
+            if t.state == "running" {
+                let p = speaker()?;
+                if r.turn_id.trim().is_empty() {
+                    return Err(Invalid);
+                }
+                if p != t.moderator {
+                    return Err(Forbidden);
+                }
+                if !self.turn_valid(&t.id, &r.turn_id, p)? {
+                    return Err(Stale);
+                }
+            } else if t.state == "stopped" {
+                if !r.turn_id.trim().is_empty() {
+                    return Err(Stale);
+                }
+                if !control {
+                    return Err(Forbidden);
+                }
+            } else {
+                return Err(Conflict);
+            }
+            self.db.execute(
+                "UPDATE threads SET state='closed',reason=NULL,possible_sent=0,consecutive_passes=0
+                 WHERE venue_id=? AND id=?",
+                params![self.id, t.id],
+            )?;
+            return self.summary(&self.thread(&t.id)?, control);
+        }
         if t.archived || (t.state == "closed" && action != "post") {
             return Err(Conflict);
         }
@@ -655,16 +817,7 @@ impl Venue<'_> {
                 {
                     return Err(Conflict);
                 }
-                if self.db.query_row(
-                    "SELECT count(*)>=128 FROM threads WHERE venue_id=? AND state='running'",
-                    [self.id],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    return Err(Conflict);
-                }
-                self.nominate(&t, &t.moderator)?;
-                self.db.execute("UPDATE threads SET state='running',round=1,reason=NULL,possible_sent=0 WHERE venue_id=? AND id=?",
-                    params![self.id,t.id])?;
+                self.begin_relay(&t)?;
             }
             _ => return Err(Conflict),
         }

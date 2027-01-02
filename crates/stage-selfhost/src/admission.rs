@@ -69,6 +69,7 @@ pub struct Request {
     pub scene: Option<Value>,
     pub expected_scene_revision: Option<i64>,
     pub recording_id: String,
+    pub start_immediately: bool,
     #[serde(skip)]
     pub promoting: Option<String>,
 }

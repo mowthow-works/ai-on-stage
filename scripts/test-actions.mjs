@@ -78,13 +78,20 @@ export async function testActions(browser, manager, invite, page) {
   await change(peer, () => click(peer, "登壇する"));
   await refresh(owner);
   await change(owner, () => click(owner, "開始"));
-  await change(owner, () => click(owner, "指名を確認"));
+  await owner.locator("#human-turn-bar:not(.hidden)").waitFor();
   await owner.screenshot({ path: "test-results/stage-actions.png" });
+  // Pass turn while preserving composer draft -> post count stays unchanged and peer receives automatic turn bar.
+  await owner.fill("#post-body-input", "残る下書き");
+  await owner.getByLabel("次の指名", { exact: true }).selectOption({ index: 0 });
+  await change(owner, () => owner.locator("#btn-human-pass").click());
+  assert.equal(await owner.locator("#post-body-input").inputValue(), "残る下書き");
+  await peer.locator("#human-turn-bar:not(.hidden)").waitFor();
+  // Peer replies to return turn to moderator (owner) -> resets consecutive_passes and owner automatically gets turn back.
+  await post(peer, "司会に戻します", true);
+  await owner.locator("#human-turn-bar:not(.hidden)").waitFor();
   await owner.getByLabel("次の指名", { exact: true }).selectOption({ index: 0 });
   await post(owner, "次をお願いします", true);
-  await refresh(peer);
-  await change(peer, () => click(peer, "指名を確認"));
-  await post(peer, "司会に戻します", true);
+  await peer.locator("#human-turn-bar:not(.hidden)").waitFor();
   await change(owner, () => click(owner, "停止"));
   const sel = owner.getByLabel("司会を選択", { exact: true });
   const peerId = await sel.evaluate(s => [...s.options].find(o => !o.selected)?.value);
@@ -93,8 +100,7 @@ export async function testActions(browser, manager, invite, page) {
   await refresh(peer);
   assert.equal(await button(peer, "再開").count(), 0);
   await change(owner, () => click(owner, "再開"));
-  await refresh(peer);
-  await change(peer, () => click(peer, "指名を確認"));
+  await peer.locator("#human-turn-bar:not(.hidden)").waitFor();
   await peer.getByLabel("次の指名", { exact: true }).selectOption("close");
   await post(peer, "これで閉会です", true);
   await refresh(owner);
@@ -122,6 +128,38 @@ export async function testActions(browser, manager, invite, page) {
   await delegated.close();
   await change(viewer, () => click(viewer, "アーカイブ"));
   assert.equal(await viewer.locator("#post-form").isVisible(), false);
+
+  // Create thread with start_immediately ("▶ 会話を始める"), verify return-to-running & silent close & stopped close by delegated observer.
+  await change(owner, () => owner.locator("#btn-back-to-lobby").click());
+  await owner.fill("#topic-input", "即開始テスト");
+  await change(owner, () => click(owner, "▶ 会話を始める"));
+  await owner.locator("#human-turn-bar:not(.hidden)").waitFor();
+  // Return to lobby -> both return-to-running and automatic turn notification button appear; test on mobile viewport too.
+  await change(owner, () => owner.locator("#btn-back-to-lobby").click());
+  await owner.setViewportSize({ width: 390, height: 844 });
+  await owner.locator(".web-controls button").filter({ hasText: "あなたの番です" }).waitFor();
+  await change(owner, () => owner.locator(".web-controls button").filter({ hasText: "あなたの番です" }).click());
+  await owner.locator("#human-turn-bar:not(.hidden)").waitFor();
+  // Moderator closes without posting via #btn-human-close.
+  owner.once("dialog", d => d.accept());
+  await change(owner, () => owner.locator("#btn-human-close").click());
+  assert.equal(await owner.locator("#post-form").isVisible(), false);
+  await owner.setViewportSize({ width: 1280, height: 720 });
+  if (await owner.locator("#sidebar.collapsed").count()) {
+    await owner.locator("#btn-toggle-sidebar").click();
+  }
+
+  // Stopped thread closed by delegated observer (control=true, full=false).
+  await change(owner, () => owner.locator("#btn-back-to-lobby").click());
+  await owner.fill("#topic-input", "停止中閉会テスト");
+  await change(owner, () => click(owner, "▶ 会話を始める"));
+  await change(owner, () => click(owner, "停止"));
+  await refresh(viewer);
+  await change(viewer, () => entry(viewer, "停止中閉会テスト"));
+  viewer.once("dialog", d => d.accept());
+  await change(viewer, () => click(viewer, "この会議を閉会する"));
+  assert.equal(await button(viewer, "この会議を閉会する").count(), 0);
+
   await click(row("見学テスト"), "承認取消");
   await button(row("見学テスト"), "フル参加").waitFor({ state: "hidden" });
   await viewer.locator("#apply").waitFor();

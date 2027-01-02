@@ -44,9 +44,21 @@ export type Thread = {
   possible_sent: boolean;
   posts: Post[];
 };
+export type MyTurn = {
+  thread_id: string;
+  topic: string;
+  turn_id: string;
+  delivered: boolean;
+  deadline?: number | null;
+  round: number;
+  moderator_id: string;
+  is_moderator: boolean;
+  available_targets: { participant_id: string; display_name: string }[];
+};
 export type Snapshot = {
   venue_id?: string;
   event_id?: string;
+  my_turn?: MyTurn | null;
   server_ms: number;
   offset: number;
   avatars: { id: string; participant_id: string; emotion: string; mouth: string }[];

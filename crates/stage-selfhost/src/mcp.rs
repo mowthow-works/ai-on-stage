@@ -151,7 +151,16 @@ pub fn dispatch(v: &Venue, p: &str, body: &Value) -> Result<Option<Value>> {
                 Some(name)
                     if name.starts_with("board_")
                         && crate::relay::is_action(&name[6..])
-                        && name != "board_relay_settings" =>
+                        && !matches!(
+                            &name[6..],
+                            "relay_settings"
+                                | "set_thread_scene"
+                                | "start_recording"
+                                | "heartbeat_recording"
+                                | "stop_recording"
+                                | "pass_turn"
+                                | "close_thread"
+                        ) =>
                 {
                     &name[6..]
                 }

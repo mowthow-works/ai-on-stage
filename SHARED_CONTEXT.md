@@ -8,9 +8,9 @@
 
 ## Current State ｜ 現在地
 
-- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/91-stage-recording`（起点は `f17c9ab`、`origin/feat/89-stage-settings`）。#90 は最後へ回し、#91〜#94 を先に実装。
-- #85 表示、#86 操作、#87 タブ別SSE・復帰、#88 音声・口パク・字幕、#89 場面編集・個人設定・狭幅対応まで Push 済み。#91（PC ブラウザ舞台単体録画・短期リース「🔴 録画中」通知・端末保存）を実装・自動検証完了（レビュー・コミット待ち）。main 未マージ。
-- #91 で `build:ui`、`build:web`、UI 単体 51 件（`recorderSink.test.ts` 2 件追加）、`stage-selfhost` Rust 単体 5 件（DB v8 `recording_leases`・権限・集約状態・委譲解除/閉会/再起動自動解除含む）、実サーバー＋Edge の実録画結合試験（`--recording`：Canvas 録画→実ファイルダウンロード検証・没入停止・他者 PC/スマホ「🔴 録画中」表示・開始保留中切替キャンセル・停止直後切替待機・heartbeat 無応答時ローカル期限自動停止・スマホ案内）が通過。タブ強制終了（`pagehide`）時の録画ファイル保存は非保証（リース解除のみベストエフォート）。動画の目視/聴感再生、Chrome/Firefox/Safari 差、スマホ実機は未確認。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
+- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/92-relay-controls`（起点は `ede9e5d`、`origin/feat/91-stage-recording`）。#90 は最後へ回し、#91〜#94 を先に実装。
+- #85〜#89、#91 まで Push 済み。#92（本人限定自動指名通知・復帰導線・今回はパス・発言なし閉会・停止中閉会・作成同時開始）を実装・自動検証完了（レビュー・コミット待ち）。main 未マージ。
+- #92 で `build:ui`、`build:web`、UI 単体 51 件、`stage-selfhost` Rust 単体 6 件（DB v9 `consecutive_passes` + `turn_assigned`/`turn_cleared`・`start_immediately`・`pass_turn` 連続パス上限/古い `turn_id` 拒否・`close_thread` 状態別権限/停止理由クリア含む）、実サーバー＋Edge の 4 スイート結合試験（`--actions` 拡張：自動指名バー・パス下書き保持・作成同時開始・スマホ390×844自動通知移動・発言なし閉会・停止中の委譲見学者閉会、`--stream`, `--settings`, `--recording`）が通過。スマホ実機は未確認。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
 
 ## Architecture ｜ 設計と理由
 

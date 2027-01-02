@@ -184,6 +184,10 @@ impl Subscription {
         data["server_ms"] = json!(crate::media::now_ms());
         data["venue_id"] = json!(v.id);
         data["event_id"] = json!(v.event);
+        data["my_turn"] = match (access.participant.as_deref(), access.full) {
+            (Some(p), true) => v.my_turn(p, &r.thread_id)?,
+            _ => Value::Null,
+        };
         Ok(data)
     }
 
@@ -214,6 +218,28 @@ impl Subscription {
             let participant: Option<String> = row.get(3)?;
             let reference: Option<String> = row.get(4)?;
             let lobby = self.req.thread_id.is_empty();
+            if matches!(kind.as_str(), "turn_assigned" | "turn_cleared") {
+                let is_target = access.full
+                    && access.participant.is_some()
+                    && access.participant.as_deref() == participant.as_deref();
+                if !is_target {
+                    continue;
+                }
+                if kind == "turn_assigned" {
+                    let alive: bool = v.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE venue_id=? AND event_id=? AND turn_id=? AND speaker=? AND (deadline IS NULL OR deadline>unixepoch()))",
+                        params![v.id, v.event, reference, participant],
+                        |r| r.get(0),
+                    )?;
+                    if !alive {
+                        continue;
+                    }
+                }
+                return Ok(Delivery::Change(
+                    seq,
+                    json!({"kind":kind,"thread_id":thread,"participant_id":participant,"turn_id":reference}),
+                ));
+            }
             if lobby && matches!(kind.as_str(), "prefetch" | "discard" | "scene" | "recording_changed") {
                 continue;
             }

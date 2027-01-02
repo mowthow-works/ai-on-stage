@@ -10,9 +10,9 @@ body.reader-error .top-info > :not([role=status]) { display: none !important; }
 #participant-list button, .voice-chip, .stage-card-voice, .stage-voice-wave,
 #participant-connection-status, #invite-empty-state, #bulk-leave-sidebar-area,
 #stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
-.top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-toggle-edit, #btn-toggle-log, #btn-toggle-immersive, #btn-live-record-toggle, #btn-web-more),
+.top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-return-running-thread, #btn-toggle-edit, #btn-toggle-log, #btn-toggle-immersive, #btn-live-record-toggle, #btn-web-more),
 #create-thread-form[hidden], #post-form[hidden], #btn-export-html:disabled,
-#relay-advanced-details, .create-thread-sub-row, #relay-ready-hint, .human-turn-actions,
+#relay-advanced-details, #relay-ready-hint,
 .stop-banner-actions, .lobby-open-history-btn,
 #btn-immersive-stop,
 .stage-empty-step, .lobby-intro-desc,
@@ -173,7 +173,14 @@ body.web-compact .web-controls > * {
 }
 body.web-compact #post-form {
   padding: 6px 8px;
-  gap: 4px;
+  gap: 6px;
+}
+body.web-compact .human-turn-bar {
+  padding: 6px 8px;
+  gap: 6px;
+}
+body.web-compact .human-turn-actions {
+  gap: 8px;
 }
 body.web-compact .composer-row {
   gap: 6px;

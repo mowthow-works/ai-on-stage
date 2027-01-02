@@ -25,7 +25,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(include_str!("002.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
-        2..=8 => {}
+        2..=9 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 3 {
@@ -51,6 +51,10 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if version < 8 {
         tx.execute_batch(include_str!("008.sql"))?;
         tx.pragma_update(None, "user_version", 8)?;
+    }
+    if version < 9 {
+        tx.execute_batch(include_str!("009.sql"))?;
+        tx.pragma_update(None, "user_version", 9)?;
     }
     tx.commit()
 }
@@ -131,7 +135,7 @@ mod tests {
     #[test]
     fn refuses_newer_schema() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", 9).unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
         assert!(migrate(&mut db).is_err());
     }
 
@@ -395,5 +399,157 @@ mod tests {
             .query_row("SELECT count(*) FROM recording_leases", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn relay_controls_support_start_immediately_pass_turn_and_close_thread() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let venue_id: String = db
+            .query_row("SELECT id FROM venues", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO events(venue_id,id,active) VALUES (?, 'ev1', 1)",
+            [&venue_id],
+        )
+        .unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO participants VALUES ('{venue_id}','alice'),('{venue_id}','bob'),('{venue_id}','obs');
+             INSERT INTO credentials(venue_id,participant_id,kind,digest,last_use) VALUES
+               ('{venue_id}','alice','human',X'01',unixepoch()),
+               ('{venue_id}','bob','human',X'02',unixepoch()),
+               ('{venue_id}','obs','human',X'03',unixepoch());
+             INSERT INTO event_members(venue_id,event_id,participant_id,display_name,admission,session,generation,exited,delegated) VALUES
+               ('{venue_id}','ev1','alice','Alice','full','s1',1,0,0),
+               ('{venue_id}','ev1','bob','Bob','full','s2',1,0,0),
+               ('{venue_id}','ev1','obs','Obs','observer','s3',1,0,1);"
+        ))
+        .unwrap();
+        let venue = admission::Venue::load(&db, &venue_id).unwrap();
+
+        // Create thread with start_immediately=true -> running with alice's initial turn.
+        let created = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "create_thread".into(),
+                    topic: "進行テスト".into(),
+                    moderator_id: "alice".into(),
+                    start_immediately: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tid = created["thread_id"].as_str().unwrap().to_owned();
+        assert_eq!(created["state"], "running");
+
+        // Bob joins stage.
+        venue
+            .relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "join_thread".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Human my_turn is read-only and readable without delivered=1.
+        let alice_turn = venue.my_turn("alice", &tid).unwrap();
+        let t1_id = alice_turn["turn_id"].as_str().unwrap().to_owned();
+        assert_eq!(alice_turn["is_moderator"], true);
+        assert_eq!(alice_turn["delivered"], false);
+
+        // Alice passes to Bob -> round & res_no unchanged, turn moves to Bob.
+        let passed = venue
+            .relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "pass_turn".into(),
+                    thread_id: tid.clone(),
+                    turn_id: t1_id.clone(),
+                    next_speaker: Some("bob".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(passed["round"], 1);
+        assert_eq!(passed["latest_res_no"], 0);
+
+        // Stale turn_id is rejected as Stale.
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "pass_turn".into(),
+                    thread_id: tid.clone(),
+                    turn_id: t1_id.clone(),
+                    next_speaker: Some("bob".into()),
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Stale)
+        ));
+
+        // Bob passes back -> consecutive_passes reaches cast_count (2) -> safely stops.
+        let bob_turn = venue.my_turn("bob", &tid).unwrap();
+        let t2_id = bob_turn["turn_id"].as_str().unwrap().to_owned();
+        let stopped = venue
+            .relay(
+                Some("bob"),
+                false,
+                true,
+                &admission::Request {
+                    action: "pass_turn".into(),
+                    thread_id: tid.clone(),
+                    turn_id: t2_id.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(stopped["stop_reason"], "consecutive_pass_limit");
+
+        // Stale turn_id on stopped thread is rejected as Stale even for control.
+        assert!(matches!(
+            venue.relay(
+                Some("alice"),
+                false,
+                true,
+                &admission::Request {
+                    action: "close_thread".into(),
+                    thread_id: tid.clone(),
+                    turn_id: t2_id,
+                    ..Default::default()
+                },
+            ),
+            Err(admission::Error::Stale)
+        ));
+
+        // Delegated observer (manager=true, full=false) can close stopped thread without turn_id; reason is cleared.
+        let closed = venue
+            .relay(
+                Some("obs"),
+                true,
+                false,
+                &admission::Request {
+                    action: "close_thread".into(),
+                    thread_id: tid.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(closed["state"], "closed");
+        assert!(closed["stop_reason"].is_null());
+        assert_eq!(closed["latest_res_no"], 0);
     }
 }
