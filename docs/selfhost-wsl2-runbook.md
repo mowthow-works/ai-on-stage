@@ -93,3 +93,95 @@ sudo docker ps --format '{{.Names}} {{.Image}} {{.Status}} {{.Ports}}'
 ```
 
 `stage-83-android` は `--rm` 付きなので停止時に削除される。既存会場のコンテナ、データボリューム、Tunnel プロセスはそのまま運用する。
+
+---
+
+## 5. Docker を使わない軽量起動・停止手順（WSL2 直接実行・高速検証用）
+
+フロントエンド修正を繰り返しながら実機（PC・Android・マスコット）で素早く検証する場合は、Docker イメージの再ビルドを省き、WSL2 上で `stage-selfhost` バイナリを直接起動できる。
+
+> **重要**: `cloudflared` が WSL2 内で動作している場合、Windows ホスト側で起動したサーバーには WSL2 内の `127.0.0.1:<PORT>` から到達できず `502 Bad Gateway` になる。必ず **WSL2 側で起動** する（WSL2 側で起動すれば Windows の PC ブラウザからも `http://127.0.0.1:<PORT>/admin` へアクセスできる）。
+
+### 5-1. かんたん起動・停止（PowerShell 1 行コマンド・推奨）
+
+リポジトリルートで [scripts/selfhost-dev.ps1](../scripts/selfhost-dev.ps1) を実行するだけで、初回ビルド・パスワード入力（非表示）・WSL2 起動・疎通確認まで自動で行う。
+
+```powershell
+# 起動（初回は自動で dist-web と WSL2 バイナリをビルド。管理パスワードをプロンプト入力）
+.\scripts\selfhost-dev.ps1 start
+
+# コード修正後に再ビルドして起動したい場合
+.\scripts\selfhost-dev.ps1 stop
+.\scripts\selfhost-dev.ps1 start -Rebuild
+
+# 状態確認（ポートと直近ログ表示）
+.\scripts\selfhost-dev.ps1 status
+
+# 停止（会場データは /tmp に残るため、再起動しても同じ招待 URL を維持）
+.\scripts\selfhost-dev.ps1 stop
+
+# 停止＋一時会場データも完全削除
+.\scripts\selfhost-dev.ps1 stop -Clean
+```
+
+- 起動後、PC ブラウザで `http://127.0.0.1:18090/admin` を開いてログイン・開場し、招待 URL を発行する（別ポートにしたい場合は `-Port 18091` のように指定）。
+- Cloudflare Tunnel 経由でスマホ・マスコットから接続する場合は、招待 URL のホスト部分を公開ドメイン（`https://<your-dev-domain>/venue/...`）に読み替える。
+
+### 5-2. 手動で実行する場合（参考）
+
+#### ビルド（初回・コード変更時）
+
+1. **Web フロントエンドのビルド**（リポジトリルートで実行）
+   ```powershell
+   npm.cmd run build:web
+   ```
+   `dist-web/` に最新の共通舞台・管理画面アセットが出力される。
+2. **WSL2 用 Linux バイナリのビルド**（Rust コードを変更したときのみ）
+   ```bash
+   # WSL2 Ubuntu 側（リポジトリルートへ移動して実行）
+   CARGO_TARGET_DIR=/tmp/stage-selfhost-wsl-target \
+     cargo build --locked -p stage-selfhost
+   ```
+
+#### サーバーの起動手順
+
+管理パスワードはコマンド履歴や Git に残さないようプロンプトから入力する（例：ポート `18090`、使い捨てデータ `/tmp/aionstage-selfhost-verify`）。
+
+```bash
+# WSL2 Ubuntu 側（リポジトリルートで実行）
+mkdir -p /tmp/aionstage-selfhost-verify
+read -rs -p 'Test admin password: ' STAGE_ADMIN_PW; printf '\n'
+
+STAGE_BIND=127.0.0.1:18090 \
+STAGE_DATA=/tmp/aionstage-selfhost-verify \
+STAGE_WEB="$PWD/dist-web" \
+AI_ON_STAGE_ADMIN_PASSWORD="$STAGE_ADMIN_PW" \
+/tmp/stage-selfhost-wsl-target/debug/stage-selfhost
+```
+
+別端末（または Windows PowerShell）で疎通確認：
+
+```powershell
+curl.exe -s -o NUL -w "%{http_code}`n" http://127.0.0.1:18090/admin
+# 200 が返れば起動完了
+```
+
+- PC のブラウザで `http://127.0.0.1:18090/admin` を開いてログイン・開場し、招待 URL を発行する。
+- Cloudflare Tunnel 経由でスマホ・マスコットから接続する場合は、招待 URL のホスト部分を公開ドメイン（`https://<your-dev-domain>/venue/...`）に読み替える。
+- フロントエンドのみ修正した場合は `npm.cmd run build:web` 後にサーバーを再起動すれば、同じ `STAGE_DATA` の会場・招待 URL を維持したままブラウザのリロードで最新ビルドが反映される。
+
+#### サーバーの停止・後片付け手順
+
+1. **フォアグラウンド起動中の場合**: 実行中の端末で `Ctrl + C`。
+2. **バックグラウンド起動中の場合**: WSL2 側からプロセスを停止してポート解放を確認する。
+   ```bash
+   pkill -f '/stage-selfhost$' || true
+   ss -ltn | grep 18090 || echo "stopped"
+   ```
+3. **使い捨てデータ・ビルドキャッシュの削除（任意）**:
+   ```bash
+   rm -rf /tmp/aionstage-selfhost-verify
+   # ビルドキャッシュも空にしたい場合
+   rm -rf /tmp/stage-selfhost-wsl-target
+   ```
+
