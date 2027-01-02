@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../platform/desktop";
 
 export interface StageRecordingSnapshot {
   topic: string;
@@ -35,11 +35,69 @@ export class RecordingCancelledError extends Error {
   }
 }
 
+export interface RecordingSink {
+  start(params: {
+    threadId: string | null;
+    mode: StageRecordingMode;
+    mimeType: string;
+    extension: "mp4" | "webm";
+    topic: string;
+  }): Promise<{ recording_id: string; file_name: string; extension: string }>;
+  append(recordingId: string, blob: Blob): Promise<void>;
+  finish(params: {
+    recordingId: string;
+    discard: boolean;
+    durationMs: number;
+    mimeType: string;
+    extension: "mp4" | "webm";
+  }): Promise<{
+    saved: boolean;
+    file_path: string | null;
+    file_name: string | null;
+    bytes_written: number;
+  }>;
+}
+
+const defaultTauriRecordingSink: RecordingSink = {
+  async start({ threadId, mode, extension }) {
+    return invoke<{
+      recording_id: string;
+      file_name: string;
+      extension: string;
+    }>("start_stage_recording", {
+      threadId: threadId ?? null,
+      mode,
+      extension,
+    });
+  },
+  async append(recordingId, blob) {
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    await invoke("append_stage_recording_chunk", {
+      recordingId,
+      chunk: Array.from(bytes),
+    });
+  },
+  async finish({ recordingId, discard, durationMs }) {
+    return invoke<{
+      saved: boolean;
+      file_path: string | null;
+      file_name: string | null;
+      bytes_written: number;
+    }>("finish_stage_recording", {
+      recordingId,
+      discard,
+      durationMs,
+    });
+  },
+};
+
 export interface StageRecorderCallbacks {
   getSnapshot: () => StageRecordingSnapshot;
   getQualityPreset?: () => RecordingQualityPreset;
   acquireAudioStream: () => MediaStream;
   releaseAudioStream: () => void;
+  sink?: RecordingSink;
   onTick?: (elapsedSecs: number) => void;
   onExternalStop?: () => void;
   onError?: (detail: string) => void;
@@ -107,11 +165,36 @@ const CANVAS_W = 1280;
 const CANVAS_H = 720;
 const TARGET_FPS = 30;
 const CHUNK_TIMESLICE_MS = 2000;
+const MAX_ANIMATED_DECODE_BYTES = 64 * 1024 * 1024;
 
 /**
  * オフスクリーン Canvas 合成（背景動画/画像＋立ち絵＋口パク＋字幕）＋ AudioContext 音声分岐による
  * ステージ専用 MP4/WebM ストリーミングレコーダー（Issue #51）。
  */
+type AnimatedFrameEntry = { bitmap: ImageBitmap; endMs: number };
+type AnimatedWebpState =
+  | "loading"
+  | "static"
+  | { frames: AnimatedFrameEntry[]; totalMs: number };
+
+interface ActiveDecodeJob {
+  abort: AbortController;
+  decoder: WebCodecsImageDecoder | null;
+  bitmaps: AnimatedFrameEntry[];
+  reservedBytes: number;
+  cancelled: boolean;
+}
+
+interface WebCodecsImageDecoder {
+  tracks: { ready: Promise<void>; selectedTrack?: { frameCount: number } | null };
+  decode(opts: { frameIndex: number }): Promise<{ image: VideoFrame & { duration?: number | null } }>;
+  close(): void;
+}
+type WebCodecsImageDecoderCtor = new (init: {
+  data: ArrayBuffer;
+  type: string;
+}) => WebCodecsImageDecoder;
+
 export class StageRecorder {
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -122,11 +205,21 @@ export class StageRecorder {
   private tickTimer: number | null = null;
   private recordingId: string | null = null;
   private extension: "mp4" | "webm" = "mp4";
+  private activeMimeType = "";
   private mode: StageRecordingMode = "live";
   private startedAtMs = 0;
+  private startedAtPerfMs = 0;
   private writeChain: Promise<void> = Promise.resolve();
   private stopping = false;
   private writeFailed = false;
+  private animatedWebpCache = new Map<string, AnimatedWebpState>();
+  private animatedCacheGen = 0;
+  private animatedCacheBytes = 0;
+  private activeDecodeJobs = new Set<ActiveDecodeJob>();
+
+  private get sink(): RecordingSink {
+    return this.callbacks.sink ?? defaultTauriRecordingSink;
+  }
 
   constructor(private readonly callbacks: StageRecorderCallbacks) {}
 
@@ -195,15 +288,14 @@ export class StageRecorder {
     }
 
     let startRes: { recording_id: string; file_name: string; extension: string };
+    const topic = this.callbacks.getSnapshot().topic ?? "";
     try {
-      startRes = await invoke<{
-        recording_id: string;
-        file_name: string;
-        extension: string;
-      }>("start_stage_recording", {
+      startRes = await this.sink.start({
         threadId: threadId ?? null,
         mode,
+        mimeType: picked.mimeType,
         extension: picked.extension,
+        topic,
       });
     } catch (err) {
       for (const t of videoStream.getTracks()) {
@@ -222,20 +314,37 @@ export class StageRecorder {
     this.ctx = ctx;
     this.recordingId = startRes.recording_id;
     this.extension = picked.extension;
+    this.activeMimeType = picked.mimeType;
     this.mode = mode;
     this.stopping = false;
     this.writeFailed = false;
     this.writeChain = Promise.resolve();
     this.startedAtMs = Date.now();
+    this.startedAtPerfMs = performance.now();
+    this.videoStream = videoStream;
 
-    const audioStream = this.callbacks.acquireAudioStream();
+    let audioStream: MediaStream;
+    try {
+      audioStream = this.callbacks.acquireAudioStream();
+    } catch (err) {
+      const recId = startRes.recording_id;
+      this.cleanupResources();
+      await this.sink
+        .finish({
+          recordingId: recId,
+          discard: true,
+          durationMs: 0,
+          mimeType: picked.mimeType,
+          extension: picked.extension,
+        })
+        .catch(() => {});
+      throw err;
+    }
     const tracks: MediaStreamTrack[] = [
       ...videoStream.getVideoTracks(),
       ...audioStream.getAudioTracks(),
     ];
     const combinedStream = new MediaStream(tracks);
-
-    this.videoStream = videoStream;
     this.combinedStream = combinedStream;
 
     if (mode === "window") {
@@ -264,26 +373,43 @@ export class StageRecorder {
       recorder = new MediaRecorder(combinedStream, options);
     } catch (err) {
       this.cleanupResources();
-      await invoke("finish_stage_recording", {
-        recordingId: startRes.recording_id,
-        discard: true,
-      }).catch(() => {});
+      await this.sink
+        .finish({
+          recordingId: startRes.recording_id,
+          discard: true,
+          durationMs: 0,
+          mimeType: this.activeMimeType,
+          extension: this.extension,
+        })
+        .catch(() => {});
       throw new Error(`MediaRecorder の起動に失敗しました: ${String(err)}`);
+    }
+
+    const actualMime = recorder.mimeType || picked.mimeType;
+    this.activeMimeType = actualMime;
+    if (actualMime.toLowerCase().includes("webm")) {
+      this.extension = "webm";
+    } else if (actualMime.toLowerCase().includes("mp4")) {
+      this.extension = "mp4";
     }
 
     const recId = startRes.recording_id;
     recorder.ondataavailable = (ev: BlobEvent) => {
       if (!ev.data || ev.data.size === 0 || this.writeFailed) return;
       const blob = ev.data;
+      if (blob.type) {
+        this.activeMimeType = blob.type;
+        const lower = blob.type.toLowerCase();
+        if (lower.includes("webm")) {
+          this.extension = "webm";
+        } else if (lower.includes("mp4")) {
+          this.extension = "mp4";
+        }
+      }
       this.writeChain = this.writeChain
         .then(async () => {
           if (this.writeFailed) return;
-          const buf = await blob.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          await invoke("append_stage_recording_chunk", {
-            recordingId: recId,
-            chunk: Array.from(bytes),
-          });
+          await this.sink.append(recId, blob);
         })
         .catch((err) => {
           this.writeFailed = true;
@@ -297,7 +423,21 @@ export class StageRecorder {
     };
 
     this.recorder = recorder;
-    recorder.start(CHUNK_TIMESLICE_MS);
+    try {
+      recorder.start(CHUNK_TIMESLICE_MS);
+    } catch (err) {
+      this.cleanupResources();
+      await this.sink
+        .finish({
+          recordingId: startRes.recording_id,
+          discard: true,
+          durationMs: 0,
+          mimeType: this.activeMimeType,
+          extension: this.extension,
+        })
+        .catch(() => {});
+      throw new Error(`MediaRecorder の開始に失敗しました: ${String(err)}`);
+    }
 
     if (mode !== "window") {
       // バックグラウンド／最小化時でもフレームが止まらないよう setInterval で描画
@@ -340,18 +480,16 @@ export class StageRecorder {
           window.setTimeout(resolve, 5000);
         });
       }
-      // 最終チャンクの Tauri 書込完了まで確実に待機
+      // 最終チャンクの書込完了まで確実に待機
       await this.writeChain;
+      const finalExt = this.extension;
 
-      const res = await invoke<{
-        saved: boolean;
-        file_path: string | null;
-        file_name: string | null;
-        bytes_written: number;
-      }>("finish_stage_recording", {
+      const res = await this.sink.finish({
         recordingId: recId,
         discard: discard || this.writeFailed,
         durationMs,
+        mimeType: this.activeMimeType,
+        extension: finalExt,
       });
 
       return {
@@ -359,7 +497,7 @@ export class StageRecorder {
         file_path: res.file_path,
         file_name: res.file_name,
         bytes_written: res.bytes_written,
-        extension: ext,
+        extension: finalExt,
         durationMs,
       };
     } finally {
@@ -392,7 +530,190 @@ export class StageRecorder {
     this.recordingId = null;
     this.canvas = null;
     this.ctx = null;
+    this.animatedCacheGen++;
+    for (const job of this.activeDecodeJobs) {
+      job.cancelled = true;
+      try {
+        job.abort.abort();
+      } catch {
+        // ignore
+      }
+      try {
+        job.decoder?.close();
+      } catch {
+        // ignore
+      }
+      job.decoder = null;
+      for (const b of job.bitmaps) {
+        try {
+          b.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      job.bitmaps.length = 0;
+    }
+    this.activeDecodeJobs.clear();
+    for (const entry of this.animatedWebpCache.values()) {
+      if (typeof entry !== "string") {
+        for (const f of entry.frames) {
+          try {
+            f.bitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    this.animatedWebpCache.clear();
+    this.animatedCacheBytes = 0;
     this.callbacks.releaseAudioStream();
+  }
+
+  private resolveAnimatedWebpFrame(src: string, elapsedMs: number): ImageBitmap | null {
+    if (!src) return null;
+    const isWebp = /\.webp(?:[?#]|$)/i.test(src) || src.startsWith("data:image/webp");
+    if (!isWebp) return null;
+    const DecoderCtor = (globalThis as unknown as { ImageDecoder?: WebCodecsImageDecoderCtor })
+      .ImageDecoder;
+    if (typeof DecoderCtor !== "function") return null;
+
+    const cached = this.animatedWebpCache.get(src);
+    if (cached && typeof cached !== "string") {
+      const t = cached.totalMs > 0 ? elapsedMs % cached.totalMs : 0;
+      for (const f of cached.frames) {
+        if (t < f.endMs) return f.bitmap;
+      }
+      return cached.frames[cached.frames.length - 1]?.bitmap ?? null;
+    }
+    if (cached === "loading" || cached === "static") return null;
+
+    this.animatedWebpCache.set(src, "loading");
+    const gen = this.animatedCacheGen;
+    const job: ActiveDecodeJob = {
+      abort: new AbortController(),
+      decoder: null,
+      bitmaps: [],
+      reservedBytes: 0,
+      cancelled: false,
+    };
+    this.activeDecodeJobs.add(job);
+
+    const releaseJobResources = () => {
+      for (const b of job.bitmaps) {
+        try {
+          b.bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+      job.bitmaps.length = 0;
+      if (job.reservedBytes > 0 && gen === this.animatedCacheGen) {
+        this.animatedCacheBytes = Math.max(0, this.animatedCacheBytes - job.reservedBytes);
+      }
+      job.reservedBytes = 0;
+    };
+
+    void (async () => {
+      try {
+        const resp = await fetch(src, { signal: job.abort.signal });
+        if (!resp.ok || job.cancelled || gen !== this.animatedCacheGen) return;
+        const buf = await resp.arrayBuffer();
+        if (job.cancelled || gen !== this.animatedCacheGen) return;
+        const decoder = new DecoderCtor({ data: buf, type: "image/webp" });
+        job.decoder = decoder;
+        await decoder.tracks.ready;
+        if (job.cancelled || gen !== this.animatedCacheGen) return;
+        const frameCount = decoder.tracks.selectedTrack?.frameCount ?? 0;
+        if (frameCount <= 1 || frameCount > 300) {
+          if (!job.cancelled && gen === this.animatedCacheGen) {
+            this.animatedWebpCache.set(src, "static");
+          }
+          return;
+        }
+        let cursorMs = 0;
+        let exceededBudget = false;
+        for (let i = 0; i < frameCount; i++) {
+          if (job.cancelled || gen !== this.animatedCacheGen) break;
+          const { image } = await decoder.decode({ frameIndex: i });
+          let bitmap: ImageBitmap | null = null;
+          let frameReserved = 0;
+          try {
+            if (job.cancelled || gen !== this.animatedCacheGen) break;
+            const w = Math.max(1, image.displayWidth || image.codedWidth || 1);
+            const h = Math.max(1, image.displayHeight || image.codedHeight || 1);
+            const frameBytes = w * h * 4;
+            if (
+              (i === 0 && this.animatedCacheBytes + frameBytes * frameCount > MAX_ANIMATED_DECODE_BYTES) ||
+              this.animatedCacheBytes + frameBytes > MAX_ANIMATED_DECODE_BYTES
+            ) {
+              exceededBudget = true;
+              break;
+            }
+            this.animatedCacheBytes += frameBytes;
+            job.reservedBytes += frameBytes;
+            frameReserved = frameBytes;
+
+            const rawDurUs =
+              typeof image.duration === "number" && image.duration > 0 ? image.duration : 50_000;
+            const durMs = Math.max(16, rawDurUs / 1000);
+            bitmap = await createImageBitmap(image);
+            if (job.cancelled || gen !== this.animatedCacheGen) {
+              bitmap.close();
+              bitmap = null;
+              break;
+            }
+            cursorMs += durMs;
+            job.bitmaps.push({ bitmap, endMs: cursorMs });
+            bitmap = null;
+            frameReserved = 0;
+          } finally {
+            if (frameReserved > 0) {
+              if (gen === this.animatedCacheGen) {
+                this.animatedCacheBytes = Math.max(0, this.animatedCacheBytes - frameReserved);
+              }
+              job.reservedBytes = Math.max(0, job.reservedBytes - frameReserved);
+            }
+            try {
+              bitmap?.close();
+            } catch {
+              // ignore
+            }
+            image.close();
+          }
+        }
+        if (job.cancelled || gen !== this.animatedCacheGen) {
+          releaseJobResources();
+          return;
+        }
+        if (exceededBudget || job.bitmaps.length <= 1) {
+          releaseJobResources();
+          this.animatedWebpCache.set(src, "static");
+          return;
+        }
+        // 予約済みバイト数はキャッシュへそのまま引き継ぐ
+        this.animatedWebpCache.set(src, {
+          frames: job.bitmaps.slice(),
+          totalMs: cursorMs,
+        });
+        job.bitmaps.length = 0;
+        job.reservedBytes = 0;
+      } catch {
+        releaseJobResources();
+        if (!job.cancelled && gen === this.animatedCacheGen) {
+          this.animatedWebpCache.set(src, "static");
+        }
+      } finally {
+        this.activeDecodeJobs.delete(job);
+        try {
+          job.decoder?.close();
+        } catch {
+          // ignore
+        }
+        job.decoder = null;
+      }
+    })();
+    return null;
   }
 
   private drawFrame(): void {
@@ -485,23 +806,40 @@ export class StageRecorder {
             ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
             ctx.shadowBlur = 12;
           }
-          drawContainImage(ctx, img, img.naturalWidth, img.naturalHeight, dx, dy, dw, dh);
+          const elapsedMs = Math.max(0, performance.now() - this.startedAtPerfMs);
+          const animFrame = this.resolveAnimatedWebpFrame(img.currentSrc || img.src, elapsedMs);
+          if (animFrame) {
+            drawContainImage(ctx, animFrame, animFrame.width, animFrame.height, dx, dy, dw, dh);
+          } else {
+            drawContainImage(ctx, img, img.naturalWidth, img.naturalHeight, dx, dy, dw, dh);
+          }
           ctx.restore();
         }
 
-        // 感情バッジ（表示中なら実座標へそのまま描画）
+        // 感情バッジ（表示中かつ可視 opacity のとき実座標へそのまま描画）
         const emoEl = card.querySelector<HTMLElement>(".stage-emotion-badge");
         const emoText = (emoEl?.textContent ?? "").trim();
-        if (emoEl && emoText && !emoEl.classList.contains("hidden")) {
+        const emoOpacity = emoEl ? parseFloat(window.getComputedStyle(emoEl).opacity || "0") : 0;
+        if (emoEl && emoText && !emoEl.classList.contains("hidden") && emoOpacity > 0.08) {
           const emoRect = emoEl.getBoundingClientRect();
           if (emoRect.width > 0 && emoRect.height > 0) {
             const ex = (emoRect.left - paneRect.left + emoRect.width / 2) * scaleX;
             const ey = (emoRect.top - paneRect.top + emoRect.height / 2) * scaleY;
             ctx.save();
-            ctx.font = "700 28px 'Segoe UI Emoji', 'Yu Gothic UI', sans-serif";
+            ctx.globalAlpha = Math.max(0, Math.min(1, emoOpacity));
+            ctx.font = "700 22px 'Segoe UI Emoji', 'Yu Gothic UI', sans-serif";
+            const bw = Math.max(34, ctx.measureText(emoText).width + 18);
+            const bh = 32;
+            drawRoundedRect(ctx, ex - bw / 2, ey - bh / 2, bw, bh, bh / 2);
+            ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+            ctx.fill();
+            ctx.strokeStyle = card.style.getPropertyValue("--card-accent") || "#38bdf8";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.fillStyle = "#f8fafc";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
-            ctx.fillText(emoText, ex, ey);
+            ctx.fillText(emoText, ex, ey + 1);
             ctx.restore();
           }
         }
@@ -543,14 +881,68 @@ export class StageRecorder {
         if (bRect.width <= 0 || bRect.height <= 0) continue;
 
         ctx.save();
-        const bx = Math.max(16, (bRect.left - paneRect.left) * scaleX);
-        const bw = Math.min(CANVAS_W - 32, Math.max(220, bRect.width * scaleX));
-        const clampedBx = Math.min(bx, CANVAS_W - bw - 16);
+        let bw = Math.min(CANVAS_W - 32, Math.max(280, bRect.width * scaleX));
+        const bCenterX = (bRect.left + bRect.width / 2 - paneRect.left) * scaleX;
         ctx.font = "600 19px 'Yu Gothic UI', 'Meiryo', sans-serif";
-        const lines = wrapText(ctx, bText, bw - 32, 5);
         const lineH = 26;
-        const bh = Math.max(bRect.height * scaleY, lines.length * lineH + 26);
-        const by = Math.max(16, Math.min(CANVAS_H - bh - 24, (bRect.top - paneRect.top) * scaleY));
+        const domBottom = (bRect.bottom - paneRect.top) * scaleY;
+        const cardImg = bubble.closest<HTMLElement>(".stage-card")?.querySelector<HTMLImageElement>("img");
+        const imgRect = cardImg?.getBoundingClientRect();
+        const imgTop = imgRect && imgRect.height > 0 ? (imgRect.top - paneRect.top) * scaleY : null;
+        const targetBottom = imgTop !== null ? Math.min(domBottom, imgTop - 12) : domBottom;
+
+        let lines = wrapText(ctx, bText, bw - 32, 5);
+        let bh = Math.max(bRect.height * scaleY, lines.length * lineH + 26);
+        let drawTail = true;
+        let clampedBx = Math.max(16, Math.min(CANVAS_W - bw - 16, bCenterX - bw / 2));
+        let by = targetBottom - bh;
+
+        if (by < 16) {
+          const availTop = targetBottom - 16;
+          const fitLines = Math.floor((availTop - 26) / lineH);
+          if (fitLines >= 1) {
+            // 上端余白に収まるよう横幅を少し広げて行数を合わせる
+            bw = Math.min(CANVAS_W - 32, Math.max(bw, 480));
+            lines = wrapText(ctx, bText, bw - 32, Math.min(5, fitLines));
+            bh = Math.min(availTop, lines.length * lineH + 26);
+            clampedBx = Math.max(16, Math.min(CANVAS_W - bw - 16, bCenterX - bw / 2));
+            by = Math.max(16, targetBottom - bh);
+          } else if (imgRect && imgRect.width > 0) {
+            // アバターが画面上端ギリギリの場合は顔を避けて左右の空きスペースへ退避
+            const imgLeft = (imgRect.left - paneRect.left) * scaleX;
+            const imgRight = (imgRect.right - paneRect.left) * scaleX;
+            const rightSpace = CANVAS_W - 16 - (imgRight + 12);
+            const leftSpace = imgLeft - 12 - 16;
+            const sideSpace = Math.max(rightSpace, leftSpace);
+            if (sideSpace >= 200) {
+              bw = Math.min(sideSpace, Math.max(260, bw));
+              lines = wrapText(ctx, bText, bw - 32, 5);
+              bh = lines.length * lineH + 26;
+              clampedBx = rightSpace >= leftSpace ? imgRight + 12 : Math.max(16, imgLeft - 12 - bw);
+              by = Math.max(16, Math.min(CANVAS_H - bh - 24, imgTop ?? 16));
+              drawTail = false;
+            } else {
+              const bottomTop = (imgRect.bottom - paneRect.top) * scaleY + 42;
+              const availBottom = CANVAS_H - 24 - bottomTop;
+              const fitBottomLines = Math.floor((availBottom - 26) / lineH);
+              if (fitBottomLines >= 1) {
+                bw = Math.min(CANVAS_W - 32, Math.max(bw, 480));
+                lines = wrapText(ctx, bText, bw - 32, Math.min(5, fitBottomLines));
+                bh = Math.min(availBottom, lines.length * lineH + 26);
+                clampedBx = Math.max(16, Math.min(CANVAS_W - bw - 16, bCenterX - bw / 2));
+                by = bottomTop;
+                drawTail = false;
+              } else {
+                // 上・左右・下のいずれにも重ならない余白が無い場合は顔被りを避けてスキップ（字幕へフォールバック可）
+                ctx.restore();
+                continue;
+              }
+            }
+          } else {
+            by = 16;
+          }
+        }
+        by = Math.max(16, Math.min(CANVAS_H - bh - 24, by));
 
         ctx.shadowColor = "rgba(15, 23, 42, 0.35)";
         ctx.shadowBlur = 16;
@@ -562,15 +954,17 @@ export class StageRecorder {
         ctx.lineWidth = 2.5;
         ctx.stroke();
 
-        // 下向きしっぽ
-        const tailX = clampedBx + bw / 2;
-        ctx.beginPath();
-        ctx.moveTo(tailX - 9, by + bh - 1);
-        ctx.lineTo(tailX, by + bh + 10);
-        ctx.lineTo(tailX + 9, by + bh - 1);
-        ctx.closePath();
-        ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
-        ctx.fill();
+        // 下向きしっぽ（頭上配置時のみ）
+        if (drawTail) {
+          const tailX = Math.max(clampedBx + 20, Math.min(clampedBx + bw - 20, bCenterX));
+          ctx.beginPath();
+          ctx.moveTo(tailX - 9, by + bh - 1);
+          ctx.lineTo(tailX, by + bh + 10);
+          ctx.lineTo(tailX + 9, by + bh - 1);
+          ctx.closePath();
+          ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+          ctx.fill();
+        }
 
         ctx.fillStyle = "#0f172a";
         ctx.textAlign = "left";

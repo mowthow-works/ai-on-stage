@@ -1,0 +1,33 @@
+services:
+  stage:
+    init: true
+    restart: "on-failure:3"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3; grep -qE '^HTTP/1[.][01] 200 ' <&3"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    environment:
+      AI_ON_STAGE_ADMIN_PASSWORD: "${AI_ON_STAGE_ADMIN_PASSWORD:?Set AI_ON_STAGE_ADMIN_PASSWORD}"
+    build:
+      context: .
+      dockerfile: crates/stage-selfhost/Dockerfile
+    ports:
+      - "127.0.0.1:${STAGE_PORT:-8080}:8080"
+    volumes:
+      - stage-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  stage-data:

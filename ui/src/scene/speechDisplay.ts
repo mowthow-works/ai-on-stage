@@ -1,5 +1,63 @@
 import type { LogDrawerPlacement, SpeechDisplayMode } from "../types/stage";
 
+export interface StageSpeechDisplayView {
+  speakerId: string | null;
+  speakerName: string;
+  accentColor: string;
+  text: string;
+  mode: SpeechDisplayMode;
+  overflowed: boolean;
+  speaking: boolean;
+}
+
+interface StageSpeechDisplayElements {
+  stageGrid: HTMLElement;
+  stageSubtitle: HTMLElement;
+  stageSubtitleSpeaker: HTMLElement;
+  stageSubtitleTag: HTMLElement;
+  stageSubtitleText: HTMLElement;
+}
+
+export function renderStageSpeechDisplay(
+  els: StageSpeechDisplayElements,
+  display: StageSpeechDisplayView | null,
+): void {
+  const allBubbles = els.stageGrid.querySelectorAll<HTMLElement>(".char-bubble");
+  for (const b of allBubbles) {
+    b.classList.add("hidden");
+  }
+
+  if (!display) {
+    els.stageSubtitle.classList.add("hidden");
+    els.stageSubtitle.classList.remove("speaking");
+    return;
+  }
+
+  if (display.mode === "bubble" && display.speakerId) {
+    const bubble = els.stageGrid.querySelector<HTMLElement>(
+      `.char-bubble[data-bubble-for="${CSS.escape(display.speakerId)}"]`,
+    );
+    if (bubble) {
+      const textEl = bubble.querySelector<HTMLElement>(".char-bubble-text");
+      if (textEl) {
+        textEl.textContent = display.text;
+      }
+      bubble.classList.remove("hidden");
+      els.stageSubtitle.classList.add("hidden");
+      els.stageSubtitle.classList.remove("speaking");
+      return;
+    }
+  }
+
+  els.stageSubtitle.style.setProperty("--subtitle-accent", display.accentColor || "#fb923c");
+  els.stageSubtitle.classList.remove("hidden");
+  els.stageSubtitle.classList.toggle("speaking", display.speaking);
+  els.stageSubtitleSpeaker.style.color = display.accentColor || "#fb923c";
+  els.stageSubtitleSpeaker.textContent = display.speakerName;
+  els.stageSubtitleTag.classList.toggle("hidden", !display.overflowed);
+  els.stageSubtitleText.textContent = display.text;
+}
+
 export interface SpeechDisplayResolution {
   mode: SpeechDisplayMode;
   overflowedToSubtitle: boolean;

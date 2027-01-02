@@ -290,22 +290,26 @@ function decodeImage(url: string): Promise<HTMLImageElement> {
   });
 }
 
-async function convertDataUrlToCutout(rawDataUrl: string): Promise<CutoutCacheEntry> {
+async function renderCutoutCanvas(rawDataUrl: string): Promise<{
+  canvas: HTMLCanvasElement | null;
+  status: CutoutStatus;
+  transparentRatio: number;
+}> {
   if (typeof document === "undefined") {
-    return { url: rawDataUrl, status: "native_transparent", transparentRatio: 0 };
+    return { canvas: null, status: "native_transparent", transparentRatio: 0 };
   }
   const img = await decodeImage(rawDataUrl);
   const w = img.naturalWidth || img.width;
   const h = img.naturalHeight || img.height;
   if (w < 4 || h < 4) {
-    return { url: rawDataUrl, status: "unsuitable_opaque", transparentRatio: 0 };
+    return { canvas: null, status: "unsuitable_opaque", transparentRatio: 0 };
   }
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) {
-    return { url: rawDataUrl, status: "unsuitable_opaque", transparentRatio: 0 };
+    return { canvas: null, status: "unsuitable_opaque", transparentRatio: 0 };
   }
   ctx.drawImage(img, 0, 0, w, h);
   const imageData = ctx.getImageData(0, 0, w, h);
@@ -313,17 +317,66 @@ async function convertDataUrlToCutout(rawDataUrl: string): Promise<CutoutCacheEn
 
   if (analysis.status === "native_transparent" || analysis.status === "unsuitable_opaque") {
     return {
-      url: rawDataUrl,
+      canvas: null,
       status: analysis.status,
       transparentRatio: analysis.transparentRatio,
     };
   }
   ctx.putImageData(imageData, 0, 0);
-  const outUrl = canvas.toDataURL("image/png");
+  return {
+    canvas,
+    status: "cutout_applied",
+    transparentRatio: analysis.transparentRatio,
+  };
+}
+
+export async function convertDataUrlToCutout(rawDataUrl: string): Promise<CutoutCacheEntry> {
+  const rendered = await renderCutoutCanvas(rawDataUrl);
+  if (!rendered.canvas) {
+    return {
+      url: rawDataUrl,
+      status: rendered.status,
+      transparentRatio: rendered.transparentRatio,
+    };
+  }
+  const outUrl = rendered.canvas.toDataURL("image/png");
   return {
     url: outUrl,
     status: "cutout_applied",
-    transparentRatio: analysis.transparentRatio,
+    transparentRatio: rendered.transparentRatio,
+  };
+}
+
+/**
+ * CSP (`img-src 'self' blob:`) 下でも安全に表示できるよう、切り抜き結果を PNG Blob として返す。
+ */
+export async function convertImageToCutoutBlob(rawUrl: string): Promise<{
+  blob: Blob | null;
+  status: CutoutStatus;
+  transparentRatio: number;
+}> {
+  const rendered = await renderCutoutCanvas(rawUrl);
+  if (!rendered.canvas) {
+    return {
+      blob: null,
+      status: rendered.status,
+      transparentRatio: rendered.transparentRatio,
+    };
+  }
+  const blob = await new Promise<Blob | null>((resolve) => {
+    rendered.canvas!.toBlob((b) => resolve(b), "image/png");
+  });
+  if (!blob) {
+    return {
+      blob: null,
+      status: "unsuitable_opaque",
+      transparentRatio: 0,
+    };
+  }
+  return {
+    blob,
+    status: "cutout_applied",
+    transparentRatio: rendered.transparentRatio,
   };
 }
 

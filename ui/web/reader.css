@@ -1,0 +1,505 @@
+/* Loaded only by the browser entry for the desktop stage. */
+body, .center { height: 100dvh; }
+body:not(.reader-ready) { visibility: hidden; }
+body.reader-error .topbar { visibility: visible; }
+body.reader-error .top-actions > :not(.reader-refresh):not(.web-more-wrap),
+body.reader-error .top-info > :not([role=status]) { display: none !important; }
+
+/* Device and recording controls are only available on desktop. */
+#btn-open-settings, #data-dir-details, #btn-open-thread-history,
+.participant-head-actions, .participant-row-actions, .participant-perms-row,
+#participant-list button:not(.web-participant-controls button), .voice-chip, .stage-card-voice, .stage-voice-wave,
+#participant-connection-status, #invite-empty-state, #bulk-leave-sidebar-area,
+#stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
+.top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-return-running-thread, #btn-toggle-edit, #btn-toggle-log, #btn-toggle-immersive, #btn-live-record-toggle, #btn-web-more),
+#create-thread-form[hidden], #post-form[hidden], #btn-export-html:disabled,
+#relay-prefetch-label, label:has(> #relay-auto-record-checkbox), .relay-prompt-shortcut-row, #relay-ready-hint,
+.stop-banner-actions, .lobby-open-history-btn,
+#btn-immersive-stop,
+.stage-empty-step, .lobby-intro-desc,
+.stage-empty-guide > :not(.stage-empty-title) {
+  display: none !important;
+}
+.top-actions a { text-decoration: none; }
+.top-actions #enableVoice[hidden],
+#btn-live-record-toggle[hidden],
+#btn-immersive-record[hidden],
+#web-rec-quality[hidden] { display: none !important; }
+.web-mobile-rec-hint {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  padding: 4px 2px 0;
+  border-top: 1px solid var(--border);
+}
+
+.web-account, .web-controls, #history .row, #history .toolbar, .web-scene-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.web-account strong { overflow-wrap: anywhere; }
+.web-account a { margin-right: auto; }
+.web-controls:not(:empty), .web-notice:not(:empty) { padding: 6px 14px; }
+.web-controls select, #human-target-chips select { max-width: 16em; padding: 4px; }
+.web-notice:not(:empty) { background: #fff4d7; color: #724304; }
+.web-scene-banner {
+  padding: 6px 14px;
+  background: #e0f2fe;
+  color: #0c4a6e;
+  font-size: 12.5px;
+  border-bottom: 1px solid #bae6fd;
+}
+.web-scene-banner[hidden] { display: none !important; }
+.web-sending :is(.web-controls, .web-account, #create-thread-form, #post-form, #res-list) {
+  pointer-events: none;
+  opacity: .7;
+}
+body.immersive-mode .web-controls,
+body.immersive-mode .web-scene-banner { display: none; }
+
+/* Overflow menu ("⋯") is shown only in compact viewport mode. */
+.web-more-wrap {
+  position: relative;
+  display: none;
+}
+body.web-compact .web-more-wrap { display: inline-flex; }
+.web-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 45;
+  min-width: 200px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.web-more-menu.hidden { display: none !important; }
+.web-more-menu > * {
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  box-sizing: border-box;
+}
+
+#history {
+  width: min(760px, 94vw);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+#history::backdrop { background: #0f172a80; }
+#history .toolbar { justify-content: space-between; }
+#historyQuery { flex: 1; min-width: 140px; }
+#historyRows { max-height: 48dvh; overflow: auto; }
+#historyRows article { border-top: 1px solid var(--border); padding: 10px 0; }
+#historyRows small { margin-left: 12px; }
+#historyRows p { white-space: pre-wrap; }
+#history :is(button, input) { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; }
+#history button { cursor: pointer; }
+.res-head .btn-mini { margin-left: auto; }
+.web-relay-prompt-wrap { margin-top: 8px; }
+.web-relay-prompt-wrap textarea, #web-thread-settings textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
+}
+.web-char-count { font-size: 11px; color: var(--text-sub); text-align: right; }
+.web-limit-hint { font-size: 12px; color: #9a3412; font-weight: 600; }
+#web-thread-settings {
+  width: min(520px, 94vw);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  color: var(--text-main);
+}
+#web-thread-settings::backdrop { background: #0f172a80; }
+#web-thread-settings .toolbar, #web-thread-settings .row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+#web-thread-settings input[type="number"] { width: 72px; margin-left: 6px; padding: 4px; }
+
+/* Coarse-pointer wide tablet: keep button-based scene controls, hide mouse-heavy drag/resize editing. */
+body.web-coarse-edit [data-layout-preset="custom"],
+body.web-coarse-edit #scene-grid-toggle,
+body.web-coarse-edit #scene-snap-toggle,
+body.web-coarse-edit label:has(> #scene-grid-toggle),
+body.web-coarse-edit label:has(> #scene-snap-toggle),
+body.web-coarse-edit #btn-align-horizontal,
+body.web-coarse-edit #btn-align-distribute,
+body.web-coarse-edit #btn-align-scale,
+body.web-coarse-edit [data-log-mode="floating"],
+body.web-coarse-edit #log-dock-resizer,
+body.web-coarse-edit #log-float-resizer,
+body.web-coarse-edit .card-resize-handle {
+  display: none !important;
+}
+
+/* Compact phone / narrow-or-short viewport: prioritize viewing stage and participating in chat. */
+body.web-compact #btn-toggle-edit,
+body.web-compact #btn-immersive-edit,
+body.web-compact #scene-edit-bar,
+body.web-compact #log-dock-resizer,
+body.web-compact #log-float-resizer,
+body.web-compact .card-resize-handle,
+body.web-compact .top-info > :not(#btn-toggle-sidebar):not(#rec-status-pill),
+body.web-compact #composer-hint {
+  display: none !important;
+}
+body.web-compact:not(.web-recording-active) #btn-live-record-toggle,
+body.web-compact:not(.web-recording-active) #btn-immersive-record,
+body.web-compact #web-rec-quality {
+  display: none !important;
+}
+body.web-compact .topbar {
+  padding: 6px 8px;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-height: 44px;
+}
+body.web-compact .top-info {
+  flex: 0 0 auto;
+  gap: 4px;
+}
+body.web-compact .top-actions {
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+body.web-compact .top-actions > .btn-secondary,
+body.web-compact .top-actions > .web-more-wrap > .btn-secondary {
+  padding: 5px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+body.web-compact .web-controls:not(:empty) {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 4px 8px;
+  gap: 6px;
+  white-space: nowrap;
+  -webkit-overflow-scrolling: touch;
+}
+body.web-compact .web-controls > * {
+  flex: 0 0 auto;
+}
+/* Keep PC composer width comfortable (~150 half-width chars across 2 lines) so submit button stays close on wide monitors. */
+body:not(.web-compact) #post-form .human-turn-bar,
+body:not(.web-compact) #post-form .composer-row,
+body:not(.web-compact) #post-form .composer-hint {
+  max-width: 960px;
+  width: 100%;
+}
+body.web-compact #post-form {
+  padding: 6px 8px;
+  gap: 6px;
+}
+body.web-compact .human-turn-bar {
+  padding: 6px 8px;
+  gap: 6px;
+}
+body.web-compact .human-turn-actions {
+  gap: 8px;
+}
+body.web-compact .composer-row {
+  gap: 6px;
+  align-items: center;
+}
+body.web-compact #human-speaker-badge {
+  display: none;
+}
+body.web-compact #post-body-input {
+  min-height: 36px;
+  max-height: 88px;
+  padding: 6px 8px;
+  font-size: 14px;
+}
+body.web-compact #btn-submit-post {
+  padding: 8px 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+body.web-compact .stage-subtitle {
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+body.web-compact .stage-location-plate {
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  max-width: none;
+  padding: 6px 10px;
+}
+/* Force floating log back to docked drawer in compact mode so it never covers the stage uncontrollably. */
+body.web-compact .workspace[data-log-mode="floating"] .log-drawer {
+  position: static !important;
+  inset: auto !important;
+  width: 100% !important;
+  height: auto !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+body.web-compact .workspace[data-drawer-placement="bottom"][data-drawer-open="true"] .log-drawer {
+  height: min(38dvh, 280px) !important;
+  min-height: 150px;
+}
+body.web-compact .workspace[data-drawer-placement="right"][data-drawer-open="true"] .log-drawer {
+  width: min(42vw, 300px) !important;
+  min-width: 210px;
+}
+/* Ultra-narrow 320px phone: prevent topbar overflow while keeping lobby/log/immersive/more reachable. */
+@media (max-width: 360px) {
+  body.web-compact .topbar {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  body.web-compact .top-actions > .btn-secondary,
+  body.web-compact .top-actions > .web-more-wrap > .btn-secondary {
+    padding: 4px 6px;
+    font-size: 11px;
+  }
+}
+/* Landscape short-height phones and software-keyboard viewports: keep controls reachable without blocking composer. */
+@media (max-height: 540px) {
+  body.web-compact .stage-avatar {
+    width: 72px;
+    height: 72px;
+  }
+  body.web-compact .stage-card {
+    width: 132px;
+  }
+  body.web-compact .stage-card.mode-bust {
+    width: 146px;
+  }
+  body.web-compact .stage-card.mode-bust .stage-avatar {
+    width: 96px;
+    height: 100px;
+  }
+  body.web-compact .stage-card-name,
+  body.web-compact .stage-name {
+    font-size: 11px;
+    padding: 2px 6px;
+    max-width: 110px;
+  }
+  body.web-compact .stage-location-plate {
+    left: 8px;
+    right: 8px;
+    top: 8px;
+    transform: none;
+    max-width: calc(100% - 16px);
+    width: auto;
+    box-sizing: border-box;
+    padding: 5px 10px;
+  }
+  body.web-compact .stage-location-badge {
+    font-size: 14px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  body.web-compact .stage-subtitle {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  body.web-compact .stage-location-sub {
+    display: none;
+  }
+  body.web-compact #post-form {
+    padding: 4px 6px;
+  }
+  body.web-compact #post-body-input {
+    min-height: 32px;
+    max-height: 64px;
+  }
+}
+
+@media (max-width: 960px) {
+  #sidebar { max-width: calc(100vw - 58px); }
+  #sidebar:not(.collapsed) ~ .center #btn-toggle-sidebar {
+    position: fixed;
+    top: 10px;
+    right: 10px;
+    z-index: 31;
+  }
+}
+
+/* #94 per-participant personal controls & badges */
+.web-participant-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+.web-participant-controls .btn-mini {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.web-participant-controls .btn-mini.active {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+.web-voice-select {
+  font-size: 11px;
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel, #ffffff);
+  color: var(--text-main);
+  max-width: 110px;
+}
+.web-manager-badge {
+  background: #fef3c7 !important;
+  color: #92400e !important;
+  border-color: #fcd34d !important;
+}
+.stage-card-avatar img,
+.stage-avatar img {
+  object-fit: contain;
+}
+.web-rec-mute-hint {
+  font-size: 11px;
+  color: #991b1b;
+  background: #fee2e2;
+  border: 1px solid #fca5a5;
+  border-radius: 999px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+.web-rec-mute-hint[hidden] { display: none !important; }
+.web-local-prefs-foot {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--text-sub);
+}
+.web-orphan-cast-row {
+  opacity: 0.85;
+  border-style: dashed !important;
+  font-size: 12px;
+}
+
+/* #95 history search filters & retract reason panel */
+.history-scope-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+.history-scope-tabs .btn-mini.active,
+.history-date-presets .btn-mini.active {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #2563eb;
+}
+.history-filters,
+.history-date-row {
+  margin-top: 8px;
+  gap: 6px;
+}
+.history-filters select,
+.history-date-row input[type="date"] {
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.history-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.history-date-presets {
+  display: inline-flex;
+  gap: 4px;
+}
+.history-thread-chip {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+}
+.history-jump-btn {
+  margin-right: 6px;
+}
+.history-retract-panel {
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid #fca5a5;
+  border-radius: 8px;
+  background: #fef2f2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.history-retract-panel[hidden] { display: none !important; }
+.history-retract-meta { font-size: 12.5px; font-weight: 600; color: #7f1d1d; }
+.history-retract-hint {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #7f1d1d;
+}
+.history-retract-error { font-size: 12px; color: #b91c1c; font-weight: 600; }
+
+/* Mobile compact layout refinements (real-device verified) */
+body.web-compact .stage-location-plate {
+  left: 8px !important;
+  right: 8px !important;
+  top: 8px !important;
+  transform: none !important;
+  width: auto !important;
+  max-width: calc(100% - 16px) !important;
+  box-sizing: border-box !important;
+  padding: 5px 10px !important;
+  align-items: flex-start !important;
+}
+body.web-compact .stage-location-badge {
+  font-size: 14px !important;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.web-compact #immersive-esc-hint {
+  display: none !important;
+}
+body.web-compact #rec-status-pill {
+  position: fixed;
+  right: 8px;
+  top: 52px;
+  z-index: 35;
+  pointer-events: none;
+  font-size: 11px;
+  padding: 2px 8px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.25);
+}
+body.web-compact .topbar {
+  gap: 6px;
+}
+body.web-compact .top-actions {
+  gap: 4px;
+}

@@ -114,7 +114,7 @@ pub fn inspect_wav_bytes(bytes: &[u8]) -> Result<ValidatedWavMeta, String> {
     }
 
     let mut pos = 12usize;
-    let mut fmt_info: Option<(u16, u16, u32, u32, u16)> = None;
+    let mut fmt_info = None;
     let mut data_size: Option<u32> = None;
 
     while pos + 8 <= bytes.len() {
@@ -132,6 +132,9 @@ pub fn inspect_wav_bytes(bytes: &[u8]) -> Result<ValidatedWavMeta, String> {
         }
 
         if chunk_id == b"fmt " {
+            if fmt_info.is_some() {
+                return Err("WAV の fmt チャンクが重複しています".into());
+            }
             if chunk_size < 16 {
                 return Err("WAV fmt チャンクが不正です".to_string());
             }
@@ -153,9 +156,12 @@ pub fn inspect_wav_bytes(bytes: &[u8]) -> Result<ValidatedWavMeta, String> {
             ]);
             let bits_per_sample =
                 u16::from_le_bytes([bytes[payload_start + 14], bytes[payload_start + 15]]);
-            fmt_info = Some((audio_format, channels, sample_rate, byte_rate, bits_per_sample));
+            let align = u16::from_le_bytes([bytes[payload_start + 12], bytes[payload_start + 13]]);
+            fmt_info = Some((audio_format, channels, sample_rate, byte_rate, bits_per_sample, align));
         } else if chunk_id == b"data" {
-            data_size = Some(chunk_size as u32);
+            if data_size.replace(chunk_size as u32).is_some() {
+                return Err("WAV の data チャンクが重複しています".into());
+            }
         }
 
         // RIFF チャンクは奇数長の場合 1 バイトパディング
@@ -163,7 +169,7 @@ pub fn inspect_wav_bytes(bytes: &[u8]) -> Result<ValidatedWavMeta, String> {
         pos = payload_start.saturating_add(padded);
     }
 
-    let Some((audio_format, channels, sample_rate, byte_rate, bits_per_sample)) = fmt_info else {
+    let Some((audio_format, channels, sample_rate, byte_rate, bits_per_sample, align)) = fmt_info else {
         return Err("WAV に fmt チャンクが見つかりません".to_string());
     };
     let Some(data_bytes) = data_size else {
@@ -191,19 +197,15 @@ pub fn inspect_wav_bytes(bytes: &[u8]) -> Result<ValidatedWavMeta, String> {
     if !matches!(bits_per_sample, 8 | 16 | 24 | 32) {
         return Err(format!("非対応のビット深度です（{} bit）", bits_per_sample));
     }
-    let expected_byte_rate = sample_rate
-        .saturating_mul(channels as u32)
-        .saturating_mul((bits_per_sample / 8) as u32);
-    let effective_byte_rate = if byte_rate > 0 {
-        byte_rate
-    } else {
-        expected_byte_rate
-    };
-    if effective_byte_rate == 0 || data_bytes == 0 {
-        return Err("WAV の音声データが空です".to_string());
+    let frame_bytes = channels * (bits_per_sample / 8);
+    let rate = sample_rate * u32::from(frame_bytes);
+    if align != frame_bytes || byte_rate != rate || (audio_format == 3 && bits_per_sample != 32) {
+        return Err("WAV の形式とフレーム幅・転送レートが一致しません".into());
     }
-
-    let duration_ms = ((data_bytes as u128).saturating_mul(1000) / effective_byte_rate as u128) as u64;
+    if data_bytes == 0 || !data_bytes.is_multiple_of(u32::from(frame_bytes)) {
+        return Err("WAV の音声データが空または不完全です".into());
+    }
+    let duration_ms = (u64::from(data_bytes) * 1000).div_ceil(u64::from(rate));
     if duration_ms < MIN_PUSHED_WAV_DURATION_MS {
         return Err(format!(
             "WAV が短すぎます（{} ms < 最小 {} ms）",
@@ -340,6 +342,25 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn duration_requires_consistent_complete_frames() {
+        let mut wav = make_pcm_wav(8000, 2, 16, 60_000);
+        assert_eq!(inspect_wav_bytes(&wav).unwrap().duration_ms, 60_000);
+        for offset in [28, 32, 40] {
+            let mut bad = wav.clone();
+            bad[offset] ^= 1;
+            assert!(inspect_wav_bytes(&bad).is_err());
+        }
+        wav.extend_from_slice(&[0; 4]);
+        let len = wav.len() as u32;
+        wav[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+        wav[40..44].copy_from_slice(&(len - 44).to_le_bytes());
+        assert_eq!(inspect_wav_bytes(&wav).unwrap().duration_ms, 60_001);
+        assert!(validate_pushed_audio_segments(&[PushedAudioSegment {
+            emotion: "neutral".into(), text: "x".into(), wav_base64: encode_b64(&wav),
+        }]).is_err());
     }
 
     #[test]

@@ -1,0 +1,14 @@
+**
+!package.json
+!package-lock.json
+!vite.web.config.ts
+!ui/web/**
+!ui/index.html
+!ui/src/**
+!ui/public/**
+!Cargo.toml
+!Cargo.lock
+!crates/*/Cargo.toml
+!crates/*/src/**
+!src-tauri/Cargo.toml
+!src-tauri/src/**

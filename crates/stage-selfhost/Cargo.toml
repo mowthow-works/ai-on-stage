@@ -1,0 +1,18 @@
+[package]
+name = "stage-selfhost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stage-core = { path = "../stage-core" }
+tower-http = { version = "0.6", features = ["fs"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+stage-participants = { path = "../stage-participants" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio.workspace = true
+uuid.workspace = true
