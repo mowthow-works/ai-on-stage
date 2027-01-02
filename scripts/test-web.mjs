@@ -285,7 +285,7 @@ async function run() {
   await visible(a, "#items article:first-child");
   await a.locator("#items article").last().getByRole("button", { name: "撤回", exact: true }).click();
   await observer.locator("#items article").last().getByText("（撤回済み）").waitFor();
-  await observer.locator("#historyCount").filter({ hasText: "0 件 / 全" }).waitFor();
+  await observer.locator("#historyCount").filter({ hasText: /^0 件一致$/ }).waitFor();
   assert.equal(await observer.locator("#historyRows article").count(), 0);
   const downloading = observer.waitForEvent("download");
   await click(observer, "全件をHTML保存");

@@ -410,6 +410,9 @@ function cancelAllSharedSaveQueues() {
 
 export const reader: StageReader = {
   select(id) {
+    if (id && window.innerWidth <= 960) {
+      document.getElementById("sidebar")?.classList.add("collapsed");
+    }
     location.hash = id ? "stage/" + id : "";
   },
 

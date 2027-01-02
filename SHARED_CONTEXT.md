@@ -8,9 +8,9 @@
 
 ## Current State ｜ 現在地
 
-- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/95-history-search`（起点は `0be0074`、`origin/feat/94-participant-controls`）。#91〜#95 の実装が完了し、次はいよいよ最後の #90 へ進む。
-- #85〜#89、#91〜#94 まで Push 済み。#95（DB v11 `withdraw_reason`、会場内スレッド横断検索 `search_posts`・絞り込み・任意撤回理由最大 120 文字・管理者削除種別区別・ロビー横断検索＆即時撤回無効化・静的 HTML 保存維持）は実装・自動検証・Codex 最終 LGTM 完了（コミット・Push 待ち）。main 未マージ。
-- #95 で `build:ui`、`build:web`、UI 単体 57 件、`stage-selfhost` Rust 単体 9 件（DB v11・同一秒タイブレーク・`100%_` リテラル検索・感情フィルタ・絵文字 120/121 境界・管理者削除区別・MCP 除外含む）、実サーバー＋Edge の拡張 `--actions`（撤回理由付き撤回・HTML保存への理由出力・撤回済みフィルタ・全スレッド横断切替・ロビー横断検索中の他セッション撤回自動反映）が通過。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
+- 実装担当 Antigravity、次のレビュー担当 Codex、仕様判断はもじゃもじゃ。作業枝 `feat/90-regression-verification`（起点は `383e275`、`origin/feat/95-history-search`）。#85〜#89・#91〜#95 の実装および #90 の全自動回帰検証が完了。
+- #85〜#89、#91〜#95 まで Push 済み。#90（両版の全回帰検証・管理機能チェックリスト・端末限定機能一覧・切り戻し手順記録・旧 Web 舞台整理判定）の検証完了（Codex レビュー・コミット待ち）。main 未マージ。
+- #90 で `cargo test --workspace`（Tauri `ai-on-stage` 12件含む全クレート）、`build:ui` / `build:web`、UI 単体 57 件、サーバー Python 結合 38 件（Docker 専用 1 件 skip）、`STAGE_TEST_TTS=1` 付き `npm.cmd run test:web` 全 6 スイートが通過。狭幅スレッド選択時のサイドバー即時閉鎖を `ui/web/platform.ts::reader.select` へ修正済み。詳細は[検証履歴](docs/selfhost-ui-handoff.md)。
 
 ## Architecture ｜ 設計と理由
 
@@ -48,8 +48,8 @@
 
 ## Next ｜ 最初の作業
 
-1. ユーザー承認後に `#95`（`feat/95-history-search`）をコミット・Push。
-2. 最後の `#90` へ進み、Tauri と Web の回帰試験および[管理機能の回帰項目](https://github.com/mowthow-works/ai-on-stage/issues/90#issuecomment-8290388577)を確認したうえで旧 Web 舞台の重複整理を判断する。
+1. ユーザー承認・Codex レビュー後に `#90`（`feat/90-regression-verification`）をコミット・Push。
+2. 実機スマホ・Docker コンテナ配信・隔離 Tauri GUI の最終手動確認を行い、問題なければ旧 Web 舞台の重複整理および `main` へのマージ方針を決定する。
 
 ## Compare ｜ 判断が割れる場合だけ
 

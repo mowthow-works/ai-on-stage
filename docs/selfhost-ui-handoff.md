@@ -2,7 +2,52 @@
 
 再開時は [AI on Stage の設計思想](design-principles.md) と以下の実装状況を合わせて確認する。
 
-**次は [#89](https://github.com/mowthow-works/ai-on-stage/issues/89) から。** Windows の作業ツリーは `E:\Project\DesktopGadgets\AIonStage\target\selfhost-58`。起点は `origin/feat/88-stage-media` の先端。資料更新時点で main には未マージ。
+**[#89](https://github.com/mowthow-works/ai-on-stage/issues/89)・[#91](https://github.com/mowthow-works/ai-on-stage/issues/91)〜[#95](https://github.com/mowthow-works/ai-on-stage/issues/95) 実装完了、[#90](https://github.com/mowthow-works/ai-on-stage/issues/90) 自動回帰検証合格。** Windows の作業ツリーは `E:\Project\DesktopGadgets\AIonStage\target\selfhost-58`。作業枝は `feat/90-regression-verification`（起点 `383e275`、`origin/feat/95-history-search`）。資料更新時点で main には未マージ。
+
+## #90 回帰検証結果と切り替え判定（#89・#91〜#95 統合後）
+
+### 1. 自動回帰テスト結果（すべて PASS）
+- **全 Rust ワークスペース（ローカル Tauri + ホスティング）**: `cargo test --workspace` 全件通過（`ai-on-stage` 12件、`stage-audio` 5件、`stage-core` 38件、`stage-selfhost` 9件ほか全クレート）。
+- **両版フロントエンドビルド・単体テスト**: `npm.cmd run build:ui`、`npm.cmd run build:web`、`npm.cmd run test:unit -- --maxWorkers=3`（9 ファイル 57 件すべて通過）。
+- **サーバー側 Python 結合テスト（6 スイート）**: `test_admission.py` / `test_events.py` / `test_history.py` / `test_media.py` / `test_operations.py` / `test_threads.py`（38 件通過、Docker Compose 専用の `ContainerRestart` 1 件のみ skip）。
+- **Web 共通画面＋従来管理画面 E2E（`STAGE_TEST_TTS=1`）**: `npm.cmd run test:web` 全 6 スイート通過（`--stream` / `--actions` / `--media` / `--settings` / `--recording` / 既定フルスイート）。
+  - `#90` 回帰検証中に検知した 2 点（スマホ幅でのスレッド選択直後のサイドバー即時閉鎖を `ui/web/platform.ts::reader.select` へ追加、`scripts/test-web.mjs` の `#historyCount` 待機条件を `#95` 新表記 `/0 件/` へ追従）を修正し再通過を確認。
+
+### 2. 管理機能回帰チェックリスト（#90 コメント確認）
+- 開閉場、招待 URL、AI 参加トークン発行、承認（フル参加）・見学・拒否・承認取消、管理権限の委譲・解除、AI 一時退出（`exit_ai`、承認取消との違いをツールチップ明記）: すべて維持・通過を確認。
+- アーカイブ・解除、管理者の投稿削除（`（管理者が削除）` 種別区別＋任意理由対応）、アーカイブ後のスレッド削除、一般参加者と委譲者の権限差: すべて維持・通過を確認。
+
+### 3. ローカル版限定機能とホスティング版の位置づけ
+| 機能 | ローカル版（Tauri） | ホスティング版（Web 共有舞台） |
+| --- | :---: | :---: |
+| 場面編集・個人設定 | ✅ | ✅ PC/マウス付きタブレット（スマホは表示専用、持込素材は端末 IndexedDB 限定） |
+| 舞台録画 | ✅（Tauri 保存＋振り返り再生） | ✅ PC のスレッド舞台限定・端末ダウンロード保存（サーバー保存・振り返りは見送り、スマホは OS 収録案内） |
+| 履歴横断検索・絞り込み・撤回理由 | ✅ | ✅ 会場内横断・絞り込み・最大 120 文字任意理由・静的 HTML 保存（会話ログ音声再生は見送り） |
+| 参加者別ミュート・代替話者・個人画像 | ✅ | ✅ 閲覧者個人の `localStorage` / IndexedDB のみ保存（共有端末向け一括消去あり） |
+| マスコット探索・D&D・ローカル音声エンジン（irodori-cpu/VOICEVOX） | ✅ | 対象外（端末専用） |
+| PiP | — | 別 Issue（#67） |
+
+### 4. 未検証端末・手動確認項目
+- **実機 Android / iOS 端末** での表示・操作・聴感（自動試験は Windows Edge の狭幅ビューポート 390×844 / 844×390 / 320px および CDP 回線模擬で検証済み）。
+- **Docker コンテナ配信** での最新ビルド起動・再起動確認（`ContainerRestart` 含む）。
+- **隔離プロファイルの Tauri GUI 実アプリ** での手動操作確認（Rust 単体・UI ビルド・単体 57 件は通過済み）。
+
+### 5. 旧 Web 舞台の整理判定と切り戻し手順
+- **判定**: 自動回帰試験は全件合格したものの、実機スマホ・コンテナ配信・隔離 Tauri GUI の最終手動確認を残しているため、**現時点では入場画面（`#gate`）・会場管理モーダル（`#manage`）および比較・切り戻し用の `?view=classic` を維持**し、旧 Web 舞台描画の削除は実機確認完了後に判断する。
+- **切り戻し手順**:
+  1. **参加者単位の即時切り戻し**: 共通画面上部の「従来画面」リンク、または URL に `?view=classic` を付与して即座に従来 Web 舞台へ切り替え可能。
+  2. **配信全体の切り戻し**:
+     - 新規入場時の既定遷移を戻す：`ui/web/main.ts` の承認後リダイレクト先（`?view=stage`）を差し戻す。
+     - 既存の `?view=stage` ブックマーク・開いているタブも含めて従来画面へ戻す：`crates/stage-selfhost/src/api.rs` の `?view=stage` 配信分岐を従来画面側へ差し戻す。
+     - **再配備**: ローカル実行は `npm.cmd run build:web` と `cargo build --locked -p stage-selfhost` 後にサーバーを再起動する。Docker 配信は Web ビルド（`dist-web`）がイメージに同梱されるため、`crates/stage-selfhost/Dockerfile` のイメージを再ビルドしてコンテナを再配備する（DB スキーマ v7〜v11 はすべて後方互換のカラム・テーブル追加のみのためロールバック不要）。
+
+## #89・#91〜#95 の到達点（要約）
+- **#89 (`f17c9ab`)**: DB v7 `threads.scene_json` / `scene_revision`、楽観ロック、個人設定 `localStorage` / 持込素材 IndexedDB 分離、スマホ/タブレット最適レイアウト。
+- **#91 (`ede9e5d`)**: DB v8 `recording_leases`、PC 限定舞台録画＋端末ダウンロード＋他参加者への `🔴 録画中` 表示。
+- **#92 (`b08e0c7`)**: DB v9 連続パス上限、人間用 `snapshot.my_turn`、指名通知、パス、即時開始、停止中閉会。
+- **#93 (`723643f`)**: DB v10 `max_rounds` (1..50)・`wait_for_speech`・`relay_prompt` (1000文字)、`max_rounds_reached` 最終 WAV 保持・スケジュール直列化。
+- **#94 (`0be0074`)**: 閲覧者個人の個別ミュート・chibi-tts 話者・IndexedDB カスタム画像（マジックヘッダ＆デコード前 16MP 検証）・種別/管理バッジ・他者登壇/降壇・全員降壇 `clear_thread_cast`・共有端末向け個人設定消去。
+- **#95 (`383e275`)**: DB v11 `withdraw_reason`（最大 120 文字・管理者削除区別維持）、会場内横断検索 `search_posts`、ロビー横断検索＆撤回 SSE 即時無効化、静的 HTML 保存維持。
 
 ## #88 の到達点
 
