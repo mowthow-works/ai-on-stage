@@ -7,7 +7,7 @@
   "type": "module",
   "scripts": {
     "build:web": "vite build --config vite.web.config.ts",
-    "test:web": "node scripts/test-web.mjs --stream && node scripts/test-web.mjs --actions && node scripts/test-web.mjs --media && node scripts/test-web.mjs --settings && node scripts/test-web.mjs",
+    "test:web": "node scripts/test-web.mjs --stream && node scripts/test-web.mjs --actions && node scripts/test-web.mjs --media && node scripts/test-web.mjs --settings && node scripts/test-web.mjs --recording && node scripts/test-web.mjs",
     "dev": "vite",
     "build:ui": "tsc --noEmit && vite build",
     "tauri:dev": "cargo build --bin ai-on-stage-bridge && tauri dev",

@@ -5,6 +5,7 @@ import { stageView } from "./stageView";
 import { mountActions } from "./actions";
 import { entrance, stopEffects } from "./entrance";
 import * as media from "./media";
+import { mountWebRecording, type WebRecordingController } from "./recording";
 import {
   buildServerSceneFromPatch,
   clearPersonalScene,
@@ -720,6 +721,11 @@ export const reader: StageReader = {
     sceneBanner.hidden = true;
     document.querySelector(".topbar")!.after(sceneBanner);
 
+    const mobileRecHint = document.createElement("div");
+    mobileRecHint.className = "web-mobile-rec-hint";
+    mobileRecHint.id = "web-mobile-rec-hint";
+    mobileRecHint.textContent = "📱 録画は端末の画面収録をご利用ください";
+
     const syncViewportLayout = () => {
       const compact = isCompactViewport();
       const coarseOnly = isCoarseOnlyPointer();
@@ -729,10 +735,11 @@ export const reader: StageReader = {
         readerControls?.setEditMode(false);
         const cur = readerControls?.getSpeechMode() ?? "bubble";
         speechModeBtn.textContent = cur === "subtitle" ? "💬 言葉: 下部字幕" : "💬 言葉: 吹き出し";
-        moreMenu.append(speechModeBtn, voice, refresh, classic);
+        moreMenu.append(speechModeBtn, voice, refresh, classic, mobileRecHint);
       } else {
         setMoreOpen(false);
         speechModeBtn.remove();
+        mobileRecHint.remove();
         topActions.prepend(voice, enable, classic, refresh);
       }
     };
@@ -769,13 +776,24 @@ export const reader: StageReader = {
     let timer: number | undefined;
     let loadedMediaScope = "";
     const actions = mountActions(() => void load(), id => reader.select(id), () => {
-      reset();
-      gate();
+      void recording.stopForTransition().finally(() => {
+        reset();
+        gate();
+      });
+    });
+    const recording: WebRecordingController = mountWebRecording({
+      getSnapshot: () => controls!.getRecordingSnapshot(),
+      showNotice: (msg) => {
+        const noticeEl = document.querySelector<HTMLElement>(".web-notice");
+        if (noticeEl) noticeEl.textContent = msg;
+      },
     });
     const panels = document.querySelectorAll<HTMLElement>(".center, #sidebar");
 
     function reset() {
       cancelAllSharedSaveQueues();
+      void recording.stopForTransition();
+      recording.sync(undefined, undefined);
       stopEffects();
       stopPlayback();
       actions.clear();
@@ -836,9 +854,14 @@ export const reader: StageReader = {
       const { signal } = active = new AbortController();
       const id = selected();
       const current = () => !signal.aborted && selected() === id;
+      if (playback?.id !== id) {
+        // Stop and download any active recording BEFORE clearing playback or switching stage DOM.
+        await recording.stopForTransition("舞台を切り替えたため録画を停止し、ダウンロードを開始しました");
+        if (!current()) return;
+        stopPlayback();
+      }
       panels.forEach(panel => panel.inert = true);
       classic.href = location.pathname + "?view=classic" + location.hash;
-      if (playback?.id !== id) stopPlayback();
       status.textContent = "読み込み中";
       let resume = !session;
       while (current()) {
@@ -876,6 +899,7 @@ export const reader: StageReader = {
           actions.render(auth, data);
           syncPlayback(data, auth, id);
           syncSceneFromSnapshot(prevRevision, data, id, !wasSameThread);
+          recording.sync(auth, data);
           status.textContent = "接続中 • LIVE";
           document.body.classList.remove("reader-error");
           document.body.classList.add("reader-ready");
@@ -915,6 +939,7 @@ export const reader: StageReader = {
             actions.render(auth, data);
             syncPlayback(data, auth, id);
             syncSceneFromSnapshot(previous.stage?.scene_revision, data, id, false);
+            recording.sync(auth, data);
             if (!id && previous.members !== data.members) {
               const newcomer = data.members.find(m => m.online && !m.exited &&
                 !previous.members.some(old => old.participant_id === m.participant_id && !old.exited));
@@ -922,6 +947,8 @@ export const reader: StageReader = {
             }
           }
         } catch (e) {
+          if (!current()) return;
+          await recording.stopForTransition("通信状態が変わったため録画を停止し、ダウンロードを開始しました");
           if (!current()) return;
           stopEffects();
           stopPlayback();
@@ -951,7 +978,10 @@ export const reader: StageReader = {
     document.getElementById("btn-back-to-lobby")!.onclick = () => reader.select("");
     refresh.onclick = document.getElementById("btn-refresh-threads")!.onclick = () => void load();
     window.addEventListener("hashchange", load);
-    window.addEventListener("pagehide", reset);
+    window.addEventListener("pagehide", () => {
+      recording.handlePageHide();
+      reset();
+    });
     window.addEventListener("pageshow", e => { if (e.persisted) void load(); });
     await load();
   },

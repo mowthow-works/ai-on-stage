@@ -32,6 +32,10 @@ pub fn maintain(db: &Connection, id: &str) -> rusqlite::Result<()> {
         "DELETE FROM venue_changes WHERE created_at<=unixepoch()-86400",
         [],
     )?;
+    db.execute(
+        "DELETE FROM recording_leases WHERE expires_at<=unixepoch()",
+        [],
+    )?;
     Ok(())
 }
 
@@ -210,7 +214,7 @@ impl Subscription {
             let participant: Option<String> = row.get(3)?;
             let reference: Option<String> = row.get(4)?;
             let lobby = self.req.thread_id.is_empty();
-            if lobby && matches!(kind.as_str(), "prefetch" | "discard" | "scene") {
+            if lobby && matches!(kind.as_str(), "prefetch" | "discard" | "scene" | "recording_changed") {
                 continue;
             }
             if kind == "application" && !access.manager {
@@ -218,6 +222,9 @@ impl Subscription {
             }
             if let Some(id) = &thread {
                 let other = !lobby && id != &self.req.thread_id;
+                if kind == "recording_changed" && (lobby || other) {
+                    continue;
+                }
                 if other
                     && !self.req.thread_summaries
                     && !matches!(kind.as_str(), "thread_created" | "closed")

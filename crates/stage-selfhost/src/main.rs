@@ -25,7 +25,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch(include_str!("002.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
-        2..=7 => {}
+        2..=8 => {}
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     if version < 3 {
@@ -47,6 +47,10 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if version < 7 {
         tx.execute_batch(include_str!("007.sql"))?;
         tx.pragma_update(None, "user_version", 7)?;
+    }
+    if version < 8 {
+        tx.execute_batch(include_str!("008.sql"))?;
+        tx.pragma_update(None, "user_version", 8)?;
     }
     tx.commit()
 }
@@ -127,7 +131,7 @@ mod tests {
     #[test]
     fn refuses_newer_schema() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", 8).unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
         assert!(migrate(&mut db).is_err());
     }
 
@@ -267,5 +271,129 @@ mod tests {
             venue.relay(Some("creator"), false, true, &req),
             Err(admission::Error::Conflict)
         ));
+    }
+
+    #[test]
+    fn recording_leases_enforce_control_aggregate_state_and_auto_cleanup() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let venue_id: String = db
+            .query_row("SELECT id FROM venues", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO events(venue_id,id,active) VALUES (?, 'ev1', 1)",
+            [&venue_id],
+        )
+        .unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO participants VALUES ('{venue_id}','creator'),('{venue_id}','delegate'),('{venue_id}','viewer');
+             INSERT INTO credentials(venue_id,participant_id,kind,digest,last_use) VALUES
+               ('{venue_id}','creator','human',X'01',unixepoch()),
+               ('{venue_id}','delegate','human',X'02',unixepoch()),
+               ('{venue_id}','viewer','human',X'03',unixepoch());
+             INSERT INTO event_members(venue_id,event_id,participant_id,display_name,admission,session,generation,exited,delegated) VALUES
+               ('{venue_id}','ev1','creator','Creator','full','s1',1,0,1),
+               ('{venue_id}','ev1','delegate','Delegate','full','s2',1,0,1),
+               ('{venue_id}','ev1','viewer','Viewer','full','s3',1,0,0);
+             INSERT INTO threads(venue_id,id,topic,memo,creator,moderator) VALUES
+               ('{venue_id}','t1','Topic','','creator','creator');"
+        ))
+        .unwrap();
+        let venue = admission::Venue::load(&db, &venue_id).unwrap();
+
+        // Viewer without control cannot start recording.
+        let mut req = admission::Request {
+            action: "start_recording".into(),
+            thread_id: "t1".into(),
+            recording_id: "rec-v".into(),
+            session_id: "s3".into(),
+            generation: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            venue.relay(Some("viewer"), false, true, &req),
+            Err(admission::Error::Forbidden)
+        ));
+
+        // Creator and delegated manager both start recording -> aggregate stays active when one stops.
+        req.recording_id = "rec-c".into();
+        req.session_id = "s1".into();
+        assert_eq!(
+            venue.relay(Some("creator"), true, true, &req).unwrap()["recording_active"],
+            true
+        );
+        // Idempotent retry with same recording_id succeeds.
+        assert_eq!(
+            venue.relay(Some("creator"), true, true, &req).unwrap()["recording_active"],
+            true
+        );
+
+        req.recording_id = "rec-d".into();
+        req.session_id = "s2".into();
+        assert_eq!(
+            venue.relay(Some("delegate"), true, true, &req).unwrap()["recording_active"],
+            true
+        );
+
+        // Revoking delegation removes delegate's lease (not creator), while creator keeps theirs!
+        db.execute(
+            "UPDATE event_members SET delegated=0 WHERE participant_id IN ('creator','delegate')",
+            [],
+        )
+        .unwrap();
+        let remaining: Vec<String> = db
+            .prepare("SELECT recording_id FROM recording_leases")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(remaining, vec!["rec-c".to_string()]);
+
+        // Heartbeat with wrong session fails Stale; right session succeeds.
+        let mut hb = admission::Request {
+            action: "heartbeat_recording".into(),
+            thread_id: "t1".into(),
+            recording_id: "rec-c".into(),
+            session_id: "wrong".into(),
+            generation: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            venue.relay(Some("creator"), false, true, &hb),
+            Err(admission::Error::Stale)
+        ));
+        hb.session_id = "s1".into();
+        assert_eq!(
+            venue.relay(Some("creator"), false, true, &hb).unwrap()["recording_active"],
+            true
+        );
+
+        // Stop recording clears aggregate and heartbeat cannot resurrect it.
+        let stop = admission::Request {
+            action: "stop_recording".into(),
+            thread_id: "t1".into(),
+            recording_id: "rec-c".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            venue.relay(Some("creator"), false, true, &stop).unwrap()["recording_active"],
+            false
+        );
+        assert!(matches!(
+            venue.relay(Some("creator"), false, true, &hb),
+            Err(admission::Error::Stale)
+        ));
+
+        // Closing thread clears active lease immediately.
+        req.recording_id = "rec-c2".into();
+        req.session_id = "s1".into();
+        venue.relay(Some("creator"), false, true, &req).unwrap();
+        db.execute("UPDATE threads SET state='closed' WHERE id='t1'", [])
+            .unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM recording_leases", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

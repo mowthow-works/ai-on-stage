@@ -20,6 +20,9 @@ pub const ACTIONS: &[&str] = &[
     "post",
     "relay_settings",
     "set_thread_scene",
+    "start_recording",
+    "heartbeat_recording",
+    "stop_recording",
 ];
 pub fn is_action(action: &str) -> bool {
     ACTIONS.contains(&action)
@@ -457,6 +460,12 @@ impl Venue<'_> {
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .unwrap_or(Value::Null);
+            let recording_active: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM recording_leases WHERE venue_id=? AND thread_id=? AND expires_at>?)",
+                params![self.id, t.id, self.now],
+                |row| row.get(0),
+            )?;
+            data["recording_active"] = json!(recording_active);
             data["posts"] = json!(self.history(&t.id, r.after_res_no.unwrap_or(0), false)?);
             let mut stmt = self.db.prepare(
                 "SELECT seq,kind,moderator,reason,possible_sent FROM thread_log
@@ -485,6 +494,73 @@ impl Venue<'_> {
                 params![archived, self.id, t.id],
             )?;
             return Ok(json!({"archived":archived}));
+        }
+        if action == "stop_recording" {
+            let owner = actor.ok_or(Forbidden)?;
+            let rec_id = r.recording_id.trim();
+            if rec_id.is_empty() || rec_id.len() > 128 {
+                return Err(Invalid);
+            }
+            self.db.execute(
+                "DELETE FROM recording_leases WHERE venue_id=? AND thread_id=? AND participant_id=? AND recording_id=?",
+                params![self.id, t.id, owner, rec_id],
+            )?;
+            let active: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM recording_leases WHERE venue_id=? AND thread_id=? AND expires_at>?)",
+                params![self.id, t.id, self.now],
+                |row| row.get(0),
+            )?;
+            return Ok(json!({"recording_active": active}));
+        }
+        if action == "start_recording" || action == "heartbeat_recording" {
+            let owner = actor.ok_or(Forbidden)?;
+            if !control {
+                return Err(Forbidden);
+            }
+            if t.archived || t.state == "closed" {
+                return Err(Conflict);
+            }
+            let rec_id = r.recording_id.trim();
+            if rec_id.is_empty() || rec_id.len() > 128 {
+                return Err(Invalid);
+            }
+            let event = self.event()?;
+            let expires = self.now + 20;
+            if action == "start_recording" {
+                let existing: Option<(String, String)> = self.db.query_row(
+                    "SELECT thread_id, participant_id FROM recording_leases WHERE venue_id=? AND recording_id=?",
+                    params![self.id, rec_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?;
+                match existing {
+                    Some((eth, ep)) if eth == t.id && ep == owner => {
+                        self.db.execute(
+                            "UPDATE recording_leases SET expires_at=?, session_id=?, generation=?
+                             WHERE venue_id=? AND recording_id=?",
+                            params![expires, r.session_id, r.generation, self.id, rec_id],
+                        )?;
+                    }
+                    Some(_) => return Err(Conflict),
+                    None => {
+                        self.db.execute(
+                            "INSERT INTO recording_leases(venue_id,event_id,thread_id,participant_id,recording_id,session_id,generation,expires_at)
+                             VALUES(?,?,?,?,?,?,?,?)",
+                            params![self.id, event, t.id, owner, rec_id, r.session_id, r.generation, expires],
+                        )?;
+                    }
+                }
+            } else {
+                let updated = self.db.execute(
+                    "UPDATE recording_leases SET expires_at=?1
+                     WHERE venue_id=?2 AND event_id=?3 AND thread_id=?4 AND participant_id=?5
+                       AND recording_id=?6 AND session_id=?7 AND generation=?8 AND expires_at>?9",
+                    params![expires, self.id, event, t.id, owner, rec_id, r.session_id, r.generation, self.now],
+                )?;
+                if updated != 1 {
+                    return Err(Stale);
+                }
+            }
+            return Ok(json!({"recording_id": rec_id, "recording_active": true, "ttl_seconds": 20}));
         }
         if action == "set_thread_scene" {
             if !control {

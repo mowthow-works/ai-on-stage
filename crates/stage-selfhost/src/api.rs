@@ -30,6 +30,7 @@ pub fn router(db: Connection, password: String) -> rusqlite::Result<Router> {
     let id: String = db.query_row("SELECT id FROM venues", [], |r| r.get(0))?;
     crate::relay::stop_all(&db, &id, "server_restart")?;
     db.execute("DELETE FROM playback WHERE pending IS NOT NULL", [])?;
+    db.execute("DELETE FROM recording_leases", [])?;
     db.execute_batch(
         "CREATE TEMP TABLE admins(digest BLOB PRIMARY KEY,expires INTEGER NOT NULL);
         UPDATE event_members SET session=NULL,seen=NULL WHERE session IS NOT NULL;

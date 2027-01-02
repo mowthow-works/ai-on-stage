@@ -68,6 +68,7 @@ pub struct Request {
     pub audio_segments: Option<Vec<stage_core::pushed_audio::PushedAudioSegment>>,
     pub scene: Option<Value>,
     pub expected_scene_revision: Option<i64>,
+    pub recording_id: String,
     #[serde(skip)]
     pub promoting: Option<String>,
 }

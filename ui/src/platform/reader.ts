@@ -6,6 +6,7 @@ import type {
   ThreadDetail,
   ThreadSummary,
 } from "../types/stage";
+import type { StageRecordingSnapshot } from "../stage/stageRecorder";
 
 export interface StageView {
   participants: Participant[];
@@ -18,6 +19,7 @@ export interface StageReaderControls {
   setSpeechMode(mode: SpeechDisplayMode): void;
   getSpeechMode(): SpeechDisplayMode;
   getLogOpen(): boolean;
+  getRecordingSnapshot(): StageRecordingSnapshot;
   setEditMode(open: boolean): void;
   setBackgrounds(items: BackgroundItem[]): void;
 }

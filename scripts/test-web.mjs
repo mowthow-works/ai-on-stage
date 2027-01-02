@@ -133,6 +133,12 @@ async function run() {
     assert.deepEqual(errors, []);
     return;
   }
+  if (process.argv.includes("--recording")) {
+    const { testRecording } = await import("./test-recording.mjs");
+    await testRecording(browser, manager, invite, page);
+    assert.deepEqual(errors, []);
+    return;
+  }
   const venue = invite + "?view=classic";
   const ctx = await browser.newContext();
   const a = await page(ctx, venue);

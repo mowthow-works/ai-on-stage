@@ -35,11 +35,69 @@ export class RecordingCancelledError extends Error {
   }
 }
 
+export interface RecordingSink {
+  start(params: {
+    threadId: string | null;
+    mode: StageRecordingMode;
+    mimeType: string;
+    extension: "mp4" | "webm";
+    topic: string;
+  }): Promise<{ recording_id: string; file_name: string; extension: string }>;
+  append(recordingId: string, blob: Blob): Promise<void>;
+  finish(params: {
+    recordingId: string;
+    discard: boolean;
+    durationMs: number;
+    mimeType: string;
+    extension: "mp4" | "webm";
+  }): Promise<{
+    saved: boolean;
+    file_path: string | null;
+    file_name: string | null;
+    bytes_written: number;
+  }>;
+}
+
+const defaultTauriRecordingSink: RecordingSink = {
+  async start({ threadId, mode, extension }) {
+    return invoke<{
+      recording_id: string;
+      file_name: string;
+      extension: string;
+    }>("start_stage_recording", {
+      threadId: threadId ?? null,
+      mode,
+      extension,
+    });
+  },
+  async append(recordingId, blob) {
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    await invoke("append_stage_recording_chunk", {
+      recordingId,
+      chunk: Array.from(bytes),
+    });
+  },
+  async finish({ recordingId, discard, durationMs }) {
+    return invoke<{
+      saved: boolean;
+      file_path: string | null;
+      file_name: string | null;
+      bytes_written: number;
+    }>("finish_stage_recording", {
+      recordingId,
+      discard,
+      durationMs,
+    });
+  },
+};
+
 export interface StageRecorderCallbacks {
   getSnapshot: () => StageRecordingSnapshot;
   getQualityPreset?: () => RecordingQualityPreset;
   acquireAudioStream: () => MediaStream;
   releaseAudioStream: () => void;
+  sink?: RecordingSink;
   onTick?: (elapsedSecs: number) => void;
   onExternalStop?: () => void;
   onError?: (detail: string) => void;
@@ -122,11 +180,16 @@ export class StageRecorder {
   private tickTimer: number | null = null;
   private recordingId: string | null = null;
   private extension: "mp4" | "webm" = "mp4";
+  private activeMimeType = "";
   private mode: StageRecordingMode = "live";
   private startedAtMs = 0;
   private writeChain: Promise<void> = Promise.resolve();
   private stopping = false;
   private writeFailed = false;
+
+  private get sink(): RecordingSink {
+    return this.callbacks.sink ?? defaultTauriRecordingSink;
+  }
 
   constructor(private readonly callbacks: StageRecorderCallbacks) {}
 
@@ -195,15 +258,14 @@ export class StageRecorder {
     }
 
     let startRes: { recording_id: string; file_name: string; extension: string };
+    const topic = this.callbacks.getSnapshot().topic ?? "";
     try {
-      startRes = await invoke<{
-        recording_id: string;
-        file_name: string;
-        extension: string;
-      }>("start_stage_recording", {
+      startRes = await this.sink.start({
         threadId: threadId ?? null,
         mode,
+        mimeType: picked.mimeType,
         extension: picked.extension,
+        topic,
       });
     } catch (err) {
       for (const t of videoStream.getTracks()) {
@@ -222,20 +284,36 @@ export class StageRecorder {
     this.ctx = ctx;
     this.recordingId = startRes.recording_id;
     this.extension = picked.extension;
+    this.activeMimeType = picked.mimeType;
     this.mode = mode;
     this.stopping = false;
     this.writeFailed = false;
     this.writeChain = Promise.resolve();
     this.startedAtMs = Date.now();
+    this.videoStream = videoStream;
 
-    const audioStream = this.callbacks.acquireAudioStream();
+    let audioStream: MediaStream;
+    try {
+      audioStream = this.callbacks.acquireAudioStream();
+    } catch (err) {
+      const recId = startRes.recording_id;
+      this.cleanupResources();
+      await this.sink
+        .finish({
+          recordingId: recId,
+          discard: true,
+          durationMs: 0,
+          mimeType: picked.mimeType,
+          extension: picked.extension,
+        })
+        .catch(() => {});
+      throw err;
+    }
     const tracks: MediaStreamTrack[] = [
       ...videoStream.getVideoTracks(),
       ...audioStream.getAudioTracks(),
     ];
     const combinedStream = new MediaStream(tracks);
-
-    this.videoStream = videoStream;
     this.combinedStream = combinedStream;
 
     if (mode === "window") {
@@ -264,26 +342,43 @@ export class StageRecorder {
       recorder = new MediaRecorder(combinedStream, options);
     } catch (err) {
       this.cleanupResources();
-      await invoke("finish_stage_recording", {
-        recordingId: startRes.recording_id,
-        discard: true,
-      }).catch(() => {});
+      await this.sink
+        .finish({
+          recordingId: startRes.recording_id,
+          discard: true,
+          durationMs: 0,
+          mimeType: this.activeMimeType,
+          extension: this.extension,
+        })
+        .catch(() => {});
       throw new Error(`MediaRecorder の起動に失敗しました: ${String(err)}`);
+    }
+
+    const actualMime = recorder.mimeType || picked.mimeType;
+    this.activeMimeType = actualMime;
+    if (actualMime.toLowerCase().includes("webm")) {
+      this.extension = "webm";
+    } else if (actualMime.toLowerCase().includes("mp4")) {
+      this.extension = "mp4";
     }
 
     const recId = startRes.recording_id;
     recorder.ondataavailable = (ev: BlobEvent) => {
       if (!ev.data || ev.data.size === 0 || this.writeFailed) return;
       const blob = ev.data;
+      if (blob.type) {
+        this.activeMimeType = blob.type;
+        const lower = blob.type.toLowerCase();
+        if (lower.includes("webm")) {
+          this.extension = "webm";
+        } else if (lower.includes("mp4")) {
+          this.extension = "mp4";
+        }
+      }
       this.writeChain = this.writeChain
         .then(async () => {
           if (this.writeFailed) return;
-          const buf = await blob.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          await invoke("append_stage_recording_chunk", {
-            recordingId: recId,
-            chunk: Array.from(bytes),
-          });
+          await this.sink.append(recId, blob);
         })
         .catch((err) => {
           this.writeFailed = true;
@@ -297,7 +392,21 @@ export class StageRecorder {
     };
 
     this.recorder = recorder;
-    recorder.start(CHUNK_TIMESLICE_MS);
+    try {
+      recorder.start(CHUNK_TIMESLICE_MS);
+    } catch (err) {
+      this.cleanupResources();
+      await this.sink
+        .finish({
+          recordingId: startRes.recording_id,
+          discard: true,
+          durationMs: 0,
+          mimeType: this.activeMimeType,
+          extension: this.extension,
+        })
+        .catch(() => {});
+      throw new Error(`MediaRecorder の開始に失敗しました: ${String(err)}`);
+    }
 
     if (mode !== "window") {
       // バックグラウンド／最小化時でもフレームが止まらないよう setInterval で描画
@@ -340,18 +449,16 @@ export class StageRecorder {
           window.setTimeout(resolve, 5000);
         });
       }
-      // 最終チャンクの Tauri 書込完了まで確実に待機
+      // 最終チャンクの書込完了まで確実に待機
       await this.writeChain;
+      const finalExt = this.extension;
 
-      const res = await invoke<{
-        saved: boolean;
-        file_path: string | null;
-        file_name: string | null;
-        bytes_written: number;
-      }>("finish_stage_recording", {
+      const res = await this.sink.finish({
         recordingId: recId,
         discard: discard || this.writeFailed,
         durationMs,
+        mimeType: this.activeMimeType,
+        extension: finalExt,
       });
 
       return {
@@ -359,7 +466,7 @@ export class StageRecorder {
         file_path: res.file_path,
         file_name: res.file_name,
         bytes_written: res.bytes_written,
-        extension: ext,
+        extension: finalExt,
         durationMs,
       };
     } finally {

@@ -6,6 +6,34 @@ let avatars: () => Avatar[];
 let mode: HTMLSelectElement;
 let enable: HTMLButtonElement;
 let ctx: AudioContext | undefined, worker: Worker | undefined, current: Snapshot | undefined;
+let masterGain: GainNode | undefined;
+let recordDest: MediaStreamAudioDestinationNode | undefined;
+
+function ensureAudioRouting(c: AudioContext) {
+  if (!masterGain || masterGain.context !== c) {
+    masterGain = c.createGain();
+    masterGain.gain.value = 1;
+    recordDest = c.createMediaStreamDestination();
+    masterGain.connect(c.destination);
+    masterGain.connect(recordDest);
+  }
+  return { masterGain, recordDest: recordDest! };
+}
+
+export function acquireRecordingAudioStream(): MediaStream {
+  if (!ctx) {
+    ctx = new AudioContext();
+    ctx.onstatechange = () => {
+      readNext();
+      paint();
+    };
+  }
+  return ensureAudioRouting(ctx).recordDest.stream;
+}
+
+export function releaseRecordingAudioStream(): void {
+  // Keep persistent routing intact so ongoing playback is never disrupted.
+}
 let controller = new AbortController();
 const urls = new Map<string, string>();
 type Clip = Snapshot["playback"][number];
@@ -213,7 +241,7 @@ function play(post: string, pid: string, buffer: AudioBuffer, time: number, emot
   if (time + buffer.duration <= c.currentTime) return;
   const node = c.createBufferSource();
   node.buffer = buffer;
-  node.connect(c.destination);
+  node.connect(ensureAudioRouting(c).masterGain);
   const levels = computeLipSyncEnvelope(buffer.getChannelData(0), buffer.sampleRate);
   let audible = false;
   for (let channel = 0; channel < buffer.numberOfChannels && !audible; channel++) {

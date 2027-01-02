@@ -10,17 +10,26 @@ body.reader-error .top-info > :not([role=status]) { display: none !important; }
 #participant-list button, .voice-chip, .stage-card-voice, .stage-voice-wave,
 #participant-connection-status, #invite-empty-state, #bulk-leave-sidebar-area,
 #stage-state-pill, #relay-round-pill, #tts-engine-pill, #queue-pill,
-.top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-toggle-edit, #btn-toggle-log, #btn-toggle-immersive, #btn-web-more),
+.top-actions > button[id]:not(#enableVoice):not(#btn-back-to-lobby, #btn-toggle-edit, #btn-toggle-log, #btn-toggle-immersive, #btn-live-record-toggle, #btn-web-more),
 #create-thread-form[hidden], #post-form[hidden], #btn-export-html:disabled,
 #relay-advanced-details, .create-thread-sub-row, #relay-ready-hint, .human-turn-actions,
 .stop-banner-actions, .lobby-open-history-btn,
-#btn-immersive-record, #btn-immersive-stop,
+#btn-immersive-stop,
 .stage-empty-step, .lobby-intro-desc,
 .stage-empty-guide > :not(.stage-empty-title) {
   display: none !important;
 }
 .top-actions a { text-decoration: none; }
-.top-actions #enableVoice[hidden] { display: none !important; }
+.top-actions #enableVoice[hidden],
+#btn-live-record-toggle[hidden],
+#btn-immersive-record[hidden],
+#web-rec-quality[hidden] { display: none !important; }
+.web-mobile-rec-hint {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  padding: 4px 2px 0;
+  border-top: 1px solid var(--border);
+}
 
 .web-account, .web-controls, #history .row, #history .toolbar, .web-scene-banner {
   display: flex;
@@ -119,8 +128,13 @@ body.web-compact #scene-edit-bar,
 body.web-compact #log-dock-resizer,
 body.web-compact #log-float-resizer,
 body.web-compact .card-resize-handle,
-body.web-compact .top-info > :not(#btn-toggle-sidebar),
+body.web-compact .top-info > :not(#btn-toggle-sidebar):not(#rec-status-pill),
 body.web-compact #composer-hint {
+  display: none !important;
+}
+body.web-compact:not(.web-recording-active) #btn-live-record-toggle,
+body.web-compact:not(.web-recording-active) #btn-immersive-record,
+body.web-compact #web-rec-quality {
   display: none !important;
 }
 body.web-compact .topbar {

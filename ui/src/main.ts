@@ -9379,6 +9379,25 @@ async function bootstrap(): Promise<void> {
         getLogOpen() {
           return state.logDrawer.open;
         },
+        getRecordingSnapshot() {
+          return {
+            topic: state.currentThread?.meta.topic ?? "AI on Stage",
+            stagePaneEl: els.stagePane,
+            stageBgImgEl: els.stageBgImg,
+            stageBgVideoEl: els.stageBgVideo,
+            stageBgOverlayEl: els.stageBgOverlay,
+            stageGridEl: els.stageGrid,
+            stageSubtitleEl: els.stageSubtitle,
+            activeSpeech: state.activeSpeechDisplay
+              ? {
+                  speakerName: state.activeSpeechDisplay.speakerName,
+                  accentColor: state.activeSpeechDisplay.accentColor,
+                  text: state.activeSpeechDisplay.text,
+                  mode: state.activeSpeechDisplay.mode,
+                }
+              : null,
+          };
+        },
         setEditMode(open) {
           setEditMode(open);
         },

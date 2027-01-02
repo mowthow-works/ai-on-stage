@@ -29,6 +29,7 @@ export type Thread = {
   history_revision: number;
   scene?: Record<string, unknown> | null;
   scene_revision?: number;
+  recording_active?: boolean;
   thread_id: string;
   topic: string;
   memo: string;
